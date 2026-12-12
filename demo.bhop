@@ -62,7 +62,7 @@ fn kmain(info: usize) {
     var busy: u64 = 0;
     let t0 = vga.now();
     let frames = if (record) 64 else FRAMES;
-    if (record) { vga.record_start(64, 67); }
+    if (record) { vga.record_start(64, 15); }   // every fourth frame at 60
     for (k in (0 as usize)..frames) {
         let f = if (record) k * 4 else k;
         let start = vga.now();

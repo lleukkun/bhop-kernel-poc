@@ -161,11 +161,11 @@ pub fn cmdline_has(info: usize, word: str) bool {
 
 // Recording (record.py): announces the frames, then hands over each one on
 // the screen and waits until the recorder has saved it.
-pub fn record_start(frames: usize, delay_ms: usize) {
+pub fn record_start(frames: usize, fps: usize) {
     serial_str("record ");
     serial_u64(frames as u64);
     serial_str(" ");
-    serial_u64(delay_ms as u64);
+    serial_u64(fps as u64);
     serial_str("\n");
 }
 

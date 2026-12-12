@@ -44,6 +44,8 @@ shrinks as it rises. One lap is 16 hops in 12 seconds, and it loops.
 
 ![A bunny hopping round a checkerboard, recorded in QEMU](docs/bunny.gif)
 
+The same lap at 60 frames a second: [docs/bunny.mp4](docs/bunny.mp4) (1280x800, H.264).
+
 **`demo.bhop`**: a plasma with palette cycling, which repeats every 256
 frames.
 
@@ -54,13 +56,15 @@ KERNEL=bunny ./build.sh
 qemu-system-x86_64 -accel kvm -kernel build/bunny.elf      # in a window, until closed
 KERNEL=bunny ./run.sh -append once                         # one lap, serial only
 KERNEL=bunny ./record.py                                   # build/bunny.gif
+KERNEL=bunny FORMAT=mp4 RECORD_ARGS=fps60 ./record.py      # build/bunny.mp4, needs ffmpeg
 ```
 
 `record.py` is a [uv](https://docs.astral.sh/uv/) script. It boots the kernel
 with `record` on its command line: the kernel then runs on exact time instead
 of the clock, announces each frame on the serial port and waits while
-`record.py` takes a screendump, so the GIF is one exact loop. The bunny's
-frames are 1/20 s apart; the plasma's are every fourth of its 256.
+`record.py` takes a screendump, so the GIF or video is one exact loop. The
+bunny's frames are 1/20 s apart, or 1/60 s with `fps60`; the plasma's are
+every fourth of its 256.
 
 ## How
 

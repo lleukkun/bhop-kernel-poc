@@ -6,8 +6,8 @@
 //
 // Everything moves with a period of LOOP seconds, one lap of 16 hops, and it
 // loops until reset. On the command line (QEMU's -append), `once` stops after
-// one lap and `record` hands one lap, at 20 frames a second of exact time,
-// to record.py.
+// one lap and `record` hands one lap, at 20 frames a second of exact time
+// (60 with `fps60`), to record.py.
 
 import "std/math";
 import "vga";
@@ -508,14 +508,15 @@ fn kmain(info: usize) {
     var frame: usize = 0;
     var busy: u64 = 0;
     var tris: u64 = 0;
-    let record_frames = (LOOP as usize) * RECORD_FPS;
-    if (record) { vga.record_start(record_frames, 1000 / RECORD_FPS); }
+    let fps: usize = if (vga.cmdline_has(info, "fps60")) 60 else RECORD_FPS;
+    let record_frames = (LOOP as usize) * fps;
+    if (record) { vga.record_start(record_frames, fps); }
     while (true) {
         let start = vga.now();
         var s = ((start - t0) as f64) / ((tpm * 1000) as f64);
         if (record) {
             if (frame == record_frames) { break; }
-            s = (frame as f64) / (RECORD_FPS as f64);
+            s = (frame as f64) / (fps as f64);
         } else if (once && s >= LOOP) {
             break;
         }
