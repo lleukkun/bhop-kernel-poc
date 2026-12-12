@@ -1,0 +1,245 @@
+// Physical memory and page tables.
+//
+// Physical pages come from a buddy allocator: free blocks of 2^order pages,
+// order 0 to MAX_ORDER (4 KiB to 4 MiB), each kept on a doubly linked list
+// whose links live in the free pages themselves. A freed block merges with
+// its buddy, the block it was split from, whenever that one is free too.
+//
+// The kernel reaches physical memory through the direct map that boot.S
+// sets up at DIRECT, so this works whichever page tables are loaded.
+
+extern fn read_cr3() usize;
+extern fn write_cr3(root: usize);
+
+pub let DIRECT: usize = 0xFFFF800000000000;
+pub let PAGE: usize = 4096;
+pub let USER_END: usize = 0x0000800000000000;
+
+let MAX_ORDER: usize = 10;
+let MAX_PAGES: usize = 262144;          // 1 GiB, all that boot.S maps
+
+// Page table entry bits.
+pub let PRESENT: u64 = 1;
+pub let WRITABLE: u64 = 2;
+pub let USER: u64 = 4;
+pub let NO_EXEC: u64 = 0x8000000000000000;
+let ADDR: u64 = 0x000FFFFFFFFFF000;
+
+var heads: [11]usize;                   // first free block of each order, 0 if none
+var order_of: [262144]u8;               // order + 1 of the free block starting at a page, else 0
+var free_count: usize;
+var total_count: usize;
+var kernel_root: usize;
+
+fn link_next(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa) }; }
+fn link_prev(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa + 8) }; }
+
+fn push(order: usize, pa: usize) {
+    unsafe {
+        let next = heads[order];
+        *link_next(pa) = next;
+        *link_prev(pa) = 0;
+        if (next != 0) { *link_prev(next) = pa; }
+        heads[order] = pa;
+        order_of[pa / PAGE] = (order + 1) as u8;
+    }
+}
+
+fn unlink(order: usize, pa: usize) {
+    unsafe {
+        let next = *link_next(pa);
+        let prev = *link_prev(pa);
+        if (prev != 0) { *link_next(prev) = next; } else { heads[order] = next; }
+        if (next != 0) { *link_prev(next) = prev; }
+        order_of[pa / PAGE] = 0;
+    }
+}
+
+// 2^order contiguous pages, aligned to their size; 0 when there are none.
+pub fn alloc_pages(order: usize) usize {
+    unsafe {
+        var k = order;
+        while (k <= MAX_ORDER && heads[k] == 0) { k += 1; }
+        if (k > MAX_ORDER) { return 0; }
+        let pa = heads[k];
+        unlink(k, pa);
+        while (k > order) {                 // split, keeping the lower half
+            k -= 1;
+            push(k, pa + (PAGE << k));
+        }
+        free_count -= (1 as usize) << order;
+        return pa;
+    }
+}
+
+pub fn free_pages(pa: usize, order: usize) {
+    unsafe {
+        var page = pa / PAGE;
+        var o = order;
+        while (o < MAX_ORDER) {
+            let buddy = page ^ ((1 as usize) << o);
+            if (buddy >= MAX_PAGES || order_of[buddy] != (o + 1) as u8) { break; }
+            unlink(o, buddy * PAGE);
+            page = page & ~((1 as usize) << o);
+            o += 1;
+        }
+        push(o, page * PAGE);
+        free_count += (1 as usize) << order;
+    }
+}
+
+// Hands the allocator the free physical memory in [start, end).
+pub fn add_memory(start: usize, end: usize) {
+    var pa = (start + PAGE - 1) & ~(PAGE - 1);
+    while (pa + PAGE <= end && pa / PAGE < MAX_PAGES) {
+        free_pages(pa, 0);
+        unsafe { total_count += 1; }
+        pa += PAGE;
+    }
+}
+
+pub fn free_page_count() usize { return unsafe { free_count }; }
+pub fn total_page_count() usize { return unsafe { total_count }; }
+pub fn free_blocks(order: usize) usize {
+    var n: usize = 0;
+    var pa = unsafe { heads[order] };
+    while (pa != 0) {
+        n += 1;
+        pa = unsafe { *link_next(pa) };
+    }
+    return n;
+}
+
+pub fn zero(pa: usize, len: usize) {
+    // len >> 3, not len / 8: bhopc's native backend loses a quotient used as
+    // raw_slice's length.
+    unsafe { zero_words(mut raw_slice_mut(int_to_ptr[u64](DIRECT + pa), len >> 3)); }
+}
+
+fn zero_words(words: []mut u64) {
+    for (i in 0..words.len()) { words[i] = 0; }
+}
+
+// One zeroed page, or 0.
+pub fn alloc_page() usize {
+    let pa = alloc_pages(0);
+    if (pa != 0) { zero(pa, PAGE); }
+    return pa;
+}
+
+// ---- page tables --------------------------------------------------------
+
+pub fn init() {
+    unsafe { kernel_root = read_cr3(); }
+}
+
+fn slot(table: usize, index: usize) *u64 {
+    return unsafe { int_to_ptr[u64](DIRECT + table + index * 8) };
+}
+
+// A new address space: an empty lower half, and the kernel's upper half.
+pub fn new_space() usize {
+    let root = alloc_page();
+    if (root == 0) { return 0; }
+    unsafe {
+        for (i in (256 as usize)..512) { *slot(root, i) = *slot(kernel_root, i); }
+    }
+    return root;
+}
+
+// The entry for va in the lowest-level table, creating tables on the way
+// when create; null when it isn't there (or memory ran out).
+fn leaf(root: usize, va: usize, create: bool) ?*u64 {
+    var table = root;
+    for (shift in [3]usize{ 39, 30, 21 }) {
+        let e = slot(table, (va >> shift) & 511);
+        let v = unsafe { *e };
+        if ((v & PRESENT) == 0) {
+            if (!create) { return null; }
+            let t = alloc_page();
+            if (t == 0) { return null; }
+            unsafe { *e = (t as u64) | PRESENT | WRITABLE | USER; }
+            table = t;
+        } else {
+            table = (v & ADDR) as usize;
+        }
+    }
+    return slot(table, (va >> 12) & 511);
+}
+
+pub fn map(root: usize, va: usize, pa: usize, flags: u64) bool {
+    if let (e = leaf(root, va, true)) {
+        unsafe { *e = (pa as u64) | flags | PRESENT; }
+        return true;
+    }
+    return false;
+}
+
+// The page table entry of va, or 0.
+pub fn lookup(root: usize, va: usize) u64 {
+    if (va >= USER_END) { return 0; }
+    if let (e = leaf(root, va, false)) { return unsafe { *e }; }
+    return 0;
+}
+
+pub fn set_flags(root: usize, va: usize, flags: u64) {
+    if let (e = leaf(root, va, false)) {
+        unsafe {
+            if ((*e & PRESENT) != 0) { *e = (*e & ADDR) | flags | PRESENT; }
+        }
+    }
+}
+
+pub fn frame_of(entry: u64) usize { return (entry & ADDR) as usize; }
+
+// Maps fresh zeroed pages over [start, end) where nothing is mapped yet;
+// false if memory ran out.
+pub fn map_fresh(root: usize, start: usize, end: usize, flags: u64) bool {
+    var va = start & ~(PAGE - 1);
+    while (va < end) {
+        if ((lookup(root, va) & PRESENT) == 0) {
+            let pa = alloc_page();
+            if (pa == 0 || !map(root, va, pa, flags)) { return false; }
+        }
+        va += PAGE;
+    }
+    return true;
+}
+
+// Unmaps [start, end) and frees its pages.
+pub fn unmap(root: usize, start: usize, end: usize) {
+    var va = start & ~(PAGE - 1);
+    while (va < end) {
+        if let (e = leaf(root, va, false)) {
+            unsafe {
+                if ((*e & PRESENT) != 0) {
+                    free_pages(frame_of(*e), 0);
+                    *e = 0;
+                }
+            }
+        }
+        va += PAGE;
+    }
+    unsafe { write_cr3(read_cr3()); }       // forget the old translations
+}
+
+// Frees an address space: every page and table of its lower half.
+pub fn free_space(root: usize) {
+    free_level(root, 3, 256);
+}
+
+fn free_level(table: usize, level: usize, entries: usize) {
+    for (i in 0..entries) {
+        let v = unsafe { *slot(table, i) };
+        if ((v & PRESENT) != 0) {
+            if (level == 0) {
+                free_pages(frame_of(v), 0);
+            } else {
+                free_level(frame_of(v), level - 1, 512);
+            }
+        }
+    }
+    free_pages(table, 0);
+}
+
+pub fn kernel_space() usize { return unsafe { kernel_root }; }

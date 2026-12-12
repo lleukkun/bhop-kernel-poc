@@ -1,0 +1,194 @@
+// Loads ELF64 x86-64 programs, and builds the stack a Linux program starts
+// with: argc, argv, envp and the auxiliary vector.
+//
+// Both run with the new program's page tables loaded (write_cr3(root)), so
+// they write straight to its addresses once the pages are mapped.
+
+import "mm";
+
+pub struct Image {
+    pub err: usize;             // 0, or what was wrong (error_text)
+    pub entry: usize;
+    pub phdr: usize;            // where the program headers are in memory
+    pub phnum: usize;
+    pub phent: usize;
+    pub bias: usize;            // added to every address (position-independent files)
+    pub end: usize;             // the end of the highest segment
+    pub interp_off: usize;      // PT_INTERP: the interpreter's path in the file
+    pub interp_len: usize;
+}
+
+pub fn error_text(err: usize) str {
+    return match (err) {
+        1 => "not an ELF file",
+        2 => "not a 64-bit little-endian x86-64 executable",
+        3 => "a header lies outside the file",
+        4 => "a segment lies outside the address space",
+        5 => "out of memory",
+        _ => "bad ELF file",
+    };
+}
+
+fn min_u(a: usize, b: usize) usize { return if (a < b) a else b; }
+fn max_u(a: usize, b: usize) usize { return if (a > b) a else b; }
+
+fn rd(f: []u8, off: usize, n: usize) usize {
+    var v: usize = 0;
+    for (i in 0..n) { v |= (f[off + i] as usize) << (8 * i); }
+    return v;
+}
+
+fn failed(err: usize) Image {
+    return Image{ err = err, entry = 0, phdr = 0, phnum = 0, phent = 0, bias = 0, end = 0, interp_off = 0, interp_len = 0 };
+}
+
+fn copy_out(dst: []mut u8, src: []u8) {
+    for (i in 0..src.len()) { dst[i] = src[i]; }
+}
+
+fn zero_out(dst: []mut u8) {
+    for (i in 0..dst.len()) { dst[i] = 0; }
+}
+
+// Maps and fills the PT_LOAD segments of f into root (the loaded page
+// tables), a position-independent file at base.
+pub fn load(f: []u8, root: usize, base: usize) Image {
+    if (f.len() < 64 || f[0] != 0x7F || f[1] != 0x45 || f[2] != 0x4C || f[3] != 0x46) { return failed(1); }
+    let kind = rd(f, 16, 2);
+    if (f[4] != 2 || f[5] != 1 || rd(f, 18, 2) != 62 || (kind != 2 && kind != 3)) { return failed(2); }
+    let phoff = rd(f, 32, 8);
+    let phent = rd(f, 54, 2);
+    let phnum = rd(f, 56, 2);
+    if (phent < 56 || phnum > 64 || phoff > f.len() || phnum * phent > f.len() - phoff) { return failed(3); }
+    let bias = if (kind == 3) base else 0;
+    var img = Image{ err = 0, entry = rd(f, 24, 8) + bias, phdr = 0, phnum = phnum, phent = phent,
+                     bias = bias, end = 0, interp_off = 0, interp_len = 0 };
+    for (i in 0..phnum) {
+        let h = phoff + i * phent;
+        let kind = rd(f, h, 4);
+        let flags = rd(f, h + 4, 4);
+        let off = rd(f, h + 8, 8);
+        let va = rd(f, h + 16, 8) + bias;
+        let filesz = rd(f, h + 32, 8);
+        let memsz = rd(f, h + 40, 8);
+        if (kind == 3) {                                    // PT_INTERP
+            if (off > f.len() || filesz > f.len() - off || filesz == 0) { return failed(3); }
+            img.interp_off = off;
+            img.interp_len = filesz - 1;                    // without its NUL
+        } else if (kind == 6) {                             // PT_PHDR
+            img.phdr = va;
+        } else if (kind == 1) {                             // PT_LOAD
+            if (off > f.len() || filesz > f.len() - off || filesz > memsz) { return failed(3); }
+            if (va >= mm.USER_END || memsz > mm.USER_END - va || va < mm.PAGE) { return failed(4); }
+            var pte = mm.USER;
+            if ((flags & 2) != 0) { pte |= mm.WRITABLE; }
+            if ((flags & 1) == 0) { pte |= mm.NO_EXEC; }
+            var page = va & ~(mm.PAGE - 1);
+            while (page < va + memsz) {
+                let old = mm.lookup(root, page);
+                if ((old & mm.PRESENT) == 0) {
+                    let pa = mm.alloc_page();
+                    if (pa == 0 || !mm.map(root, page, pa, pte)) { return failed(5); }
+                } else {                                    // shared with another segment: allow both
+                    var both = (old | pte) & ~mm.NO_EXEC;
+                    if ((old & mm.NO_EXEC) != 0 && (pte & mm.NO_EXEC) != 0) { both |= mm.NO_EXEC; }
+                    mm.set_flags(root, page, both);
+                }
+                page += mm.PAGE;
+            }
+            unsafe {
+                copy_out(mut raw_slice_mut(int_to_ptr[u8](va), filesz), f[off..off + filesz]);
+                // The rest is zero; the page it ends in may hold another segment's data before it.
+                let tail = va + filesz;
+                let stop = min_u(va + memsz, (tail + mm.PAGE - 1) & ~(mm.PAGE - 1));
+                zero_out(mut raw_slice_mut(int_to_ptr[u8](tail), stop - tail));
+            }
+            if (img.phdr == 0 && phoff >= off && phoff + phnum * phent <= off + filesz) {
+                img.phdr = va + (phoff - off);
+            }
+            img.end = max_u(img.end, va + memsz);
+        }
+    }
+    return img;
+}
+
+// ---- the initial stack --------------------------------------------------
+
+pub let STACK_TOP: usize = 0x7FFFFFFFF000;
+
+// What goes on the stack besides the program's own facts.
+pub struct Start {
+    pub image: Image;
+    pub base: usize;            // AT_BASE: where the interpreter is, else 0
+    pub entry: usize;           // AT_ENTRY: the program's entry point
+    pub random: u64;
+}
+
+fn put(sp: usize, v: usize) { unsafe { *int_to_ptr[usize](sp) = v; } }
+
+fn put_str(sp: usize, s: []u8) usize {
+    let at = sp - s.len() - 1;
+    unsafe {
+        copy_out(mut raw_slice_mut(int_to_ptr[u8](at), s.len()), s);
+        *int_to_ptr[u8](at + s.len()) = 0;
+    }
+    return at;
+}
+
+// Lays out argv (words of line, given by starts and lens) and envp below
+// STACK_TOP, already mapped, and returns the stack pointer for _start.
+pub fn build_stack(line: []u8, starts: []usize, lens: []usize, env: []u8, s: Start) usize {
+    var sp = STACK_TOP;
+    var argv = [32]usize{};
+    var envp = [8]usize{};
+    let argc = min_u(starts.len(), 32);
+    // Strings first, at the top.
+    sp -= 16;
+    let random = sp;
+    put(random, s.random as usize);
+    put(random + 8, (s.random ^ 0x9E3779B97F4A7C15) as usize);
+    let platform = put_str(sp, "x86_64".bytes());
+    sp = platform;
+    var i = argc;
+    while (i > 0) {
+        i -= 1;
+        sp = put_str(sp, line[starts[i]..starts[i] + lens[i]]);
+        argv[i] = sp;
+    }
+    // env: NUL-separated
+    var envc: usize = 0;
+    var start: usize = 0;
+    for (k in 0..env.len()) {
+        if (env[k] == 0 && envc < 8) {
+            sp = put_str(sp, env[start..k]);
+            envp[envc] = sp;
+            envc += 1;
+            start = k + 1;
+        }
+    }
+    let execfn = if (argc > 0) argv[0] else 0;
+    sp &= ~(15 as usize);
+    // Then the vectors: argc, argv..., 0, envp..., 0, auxv pairs, AT_NULL.
+    let aux = [18][2]usize{
+        [2]usize{ 3, s.image.phdr }, [2]usize{ 4, s.image.phent }, [2]usize{ 5, s.image.phnum },
+        [2]usize{ 6, mm.PAGE }, [2]usize{ 7, s.base }, [2]usize{ 8, 0 }, [2]usize{ 9, s.entry },
+        [2]usize{ 11, 0 }, [2]usize{ 12, 0 }, [2]usize{ 13, 0 }, [2]usize{ 14, 0 },
+        [2]usize{ 15, platform }, [2]usize{ 16, 0 }, [2]usize{ 17, 100 }, [2]usize{ 23, 0 },
+        [2]usize{ 25, random }, [2]usize{ 31, execfn }, [2]usize{ 0, 0 },
+    };
+    let words = 1 + argc + 1 + envc + 1 + 2 * 18;
+    if (words % 2 == 1) { sp -= 8; }                       // _start finds rsp 16-byte aligned
+    sp -= 8 * words;
+    var w = sp;
+    put(w, argc); w += 8;
+    for (k in 0..argc) { put(w, argv[k]); w += 8; }
+    put(w, 0); w += 8;
+    for (k in 0..envc) { put(w, envp[k]); w += 8; }
+    put(w, 0); w += 8;
+    for (pair in aux) {
+        put(w, pair[0]);
+        put(w + 8, pair[1]);
+        w += 16;
+    }
+    return sp;
+}

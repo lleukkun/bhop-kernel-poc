@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["pillow==10.4.0"]
 # ///
-"""Record one loop of build/$KERNEL.elf (default bunny) as a looping GIF,
+"""Record one loop of build/$KERNEL.bin (default bunny) as a looping GIF,
 build/$KERNEL.gif, or with FORMAT=mp4 as build/$KERNEL.mp4 (ffmpeg, 4x with
 square pixels kept sharp). RECORD_ARGS adds to the kernel's command line:
 `fps60` records the bunny at 60 frames a second.
@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
     monitor_path = os.path.join(tmp, 'monitor.sock')
     qemu = subprocess.Popen([
         'qemu-system-x86_64', '-accel', 'kvm', '-accel', 'tcg', '-cpu', 'max',
-        '-kernel', os.path.join(here, 'build', kernel + '.elf'), '-append', ' '.join(['record'] + extra.split()),
+        '-kernel', os.path.join(here, 'build', kernel + '.bin'), '-append', ' '.join(['record'] + extra.split()),
         '-display', 'none', '-no-reboot',
         '-chardev', f'socket,id=ser,path={serial_path},server=on,wait=off', '-serial', 'chardev:ser',
         '-monitor', f'unix:{monitor_path},server=on,wait=off'])

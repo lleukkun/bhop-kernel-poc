@@ -1,0 +1,1162 @@
+// A small operating system kernel that runs unmodified Linux x86-64
+// programs: static ones, and dynamically linked ones through their
+// interpreter (the musl dynamic loader), one at a time.
+//
+// - mm/mm.bhop: a buddy allocator for physical memory, and page tables;
+// - elf/elf.bhop: the ELF loader and the initial stack;
+// - here: the console, the CPU tables, the Linux system calls, exceptions,
+//   and a shell. os.S has the entry points the CPU jumps to.
+//
+// Programs come as Multiboot modules (QEMU's -initrd), named by the last
+// part of their path. The console is the serial port, mirrored on the VGA
+// text screen.
+
+import "mm";
+import "elf";
+import "vga";
+
+extern fn outb(port: u16, value: u8);
+extern fn inb(port: u16) u8;
+extern fn rdtsc() u64;
+extern fn qemu_exit(code: u8);
+extern fn read_cr2() usize;
+extern fn read_cr3() usize;
+extern fn write_cr3(root: usize);
+extern fn wrmsr(msr: u32, value: u64);
+extern fn rdmsr(msr: u32) u64;
+extern fn ltr(selector: u16);
+extern fn lidt(base: usize, limit: u16);
+extern fn cpu_relax();
+extern fn tss_address() usize;
+extern fn idt_address() usize;
+extern fn gdt_address() usize;
+extern fn isr_address(n: usize) usize;
+extern fn syscall_entry_address() usize;
+extern fn kernel_end() usize;
+extern fn enter_user(rip: usize, rsp: usize, root: usize) i64;
+extern fn user_exit(status: i64);
+
+let COM1: u16 = 0x3F8;
+let PIE_BASE: usize = 0x555555554000;
+let INTERP_BASE: usize = 0x7FFFF7DC0000;
+let MMAP_BASE: usize = 0x7F0000000000;
+let STACK_MAX: usize = 8 << 20;
+let BRK_MAX: usize = 1 << 30;
+let ENV: str = "PATH=/bin\x00HOME=/\x00TERM=linux\x00";
+
+// Linux error numbers, negated in results.
+let EPERM: i64 = 1;
+let ENOENT: i64 = 2;
+let EBADF: i64 = 9;
+let ENOMEM: i64 = 12;
+let EFAULT: i64 = 14;
+let EINVAL: i64 = 22;
+let ENOTTY: i64 = 25;
+let EACCES: i64 = 13;
+let EAGAIN: i64 = 11;
+let ETIMEDOUT: i64 = 110;
+let EMFILE: i64 = 24;
+let ESPIPE: i64 = 29;
+let ERANGE: i64 = 34;
+let EROFS: i64 = 30;
+let ENOSYS: i64 = 38;
+
+// Colours on the text screen.
+let KERNEL: u8 = 0x0A;
+let PROMPT: u8 = 0x0B;
+let TYPED: u8 = 0x0F;
+let OUT: u8 = 0x07;
+let ERR: u8 = 0x0C;
+
+// ---- console ------------------------------------------------------------
+
+var row: usize;
+var col: usize;
+
+fn cell(i: usize) *u16 { return unsafe { int_to_ptr[u16](mm.DIRECT + 0xB8000 + 2 * i) }; }
+
+fn screen_byte(b: u8, colour: u8) {
+    unsafe {
+        if (b == 10) {
+            col = 0;
+            row += 1;
+        } else if (b == 13) {
+            col = 0;
+        } else if (b == 8) {
+            if (col > 0) { col -= 1; }
+        } else if (b == 9) {
+            col = min_u(80, (col + 8) & ~(7 as usize));
+        } else {
+            if (col >= 80) {
+                col = 0;
+                row += 1;
+            }
+            if (row >= 25) { scroll(); }
+            *cell(row * 80 + col) = b as u16 | ((colour as u16) << 8);
+            col += 1;
+        }
+        if (row >= 25) { scroll(); }
+        let at = (row * 80 + min_u(col, 79)) as u16;      // the hardware cursor
+        outb(0x3D4, 0x0F);
+        outb(0x3D5, (at & 0xFF) as u8);
+        outb(0x3D4, 0x0E);
+        outb(0x3D5, (at >> 8) as u8);
+    }
+}
+
+fn scroll() {
+    unsafe {
+        for (i in 0..(24 * 80 as usize)) { *cell(i) = *cell(i + 80); }
+        for (i in (24 * 80 as usize)..(25 * 80)) { *cell(i) = 0x0720; }
+        row = 24;
+    }
+}
+
+// The UART at 115200 8N1. The FIFO stays as it is: switching it on would
+// drop what QEMU has already received.
+fn serial_init() {
+    unsafe {
+        outb(COM1 + 1, 0x00);     // no interrupts
+        outb(COM1 + 3, 0x80);     // DLAB on
+        outb(COM1 + 0, 0x01);     // 115200 baud
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x03);     // 8N1, DLAB off
+        outb(COM1 + 4, 0x0B);
+    }
+}
+
+fn serial_byte(b: u8) {
+    unsafe {
+        while ((inb(COM1 + 5) & 0x20) == 0) {}
+        outb(COM1, b);
+    }
+}
+
+fn put(b: u8, colour: u8) {
+    if (b == 10) { serial_byte(13); }
+    serial_byte(b);
+    screen_byte(b, colour);
+}
+
+fn say(s: str) { write_bytes(s.bytes(), KERNEL); }
+
+fn write_bytes(s: []u8, colour: u8) {
+    for (b in s) { put(b, colour); }
+}
+
+fn say_u64(n: u64) {
+    var buf = [20]u8{};
+    var i: usize = 0;
+    var v = n;
+    while (true) {
+        buf[i] = (48 + v % 10) as u8;
+        i += 1;
+        v /= 10;
+        if (v == 0) { break; }
+    }
+    while (i > 0) {
+        i -= 1;
+        put(buf[i], KERNEL);
+    }
+}
+
+fn say_hex(n: u64) {
+    say("0x");
+    var started = false;
+    var shift: u64 = 64;
+    while (shift > 0) {
+        shift -= 4;
+        let d = ((n >> shift) & 15) as u8;
+        if (d != 0 || started || shift == 0) {
+            started = true;
+            put(if (d < 10) 48 + d else 87 + d, KERNEL);
+        }
+    }
+}
+
+fn min_u(a: usize, b: usize) usize { return if (a < b) a else b; }
+fn max_u(a: usize, b: usize) usize { return if (a > b) a else b; }
+
+fn serial_read() u8 {
+    unsafe {
+        while ((inb(COM1 + 5) & 1) == 0) { cpu_relax(); }
+        return inb(COM1);
+    }
+}
+
+// The line being typed, which read(0) hands out: a terminal in canonical
+// mode, with echo, backspace, Ctrl-D for end of file and Ctrl-C.
+var line: [512]u8;
+var line_len: usize;
+var line_pos: usize;
+
+// Reads a line; false at end of file (Ctrl-D on an empty line). In a
+// program, Ctrl-C ends it; in the shell it drops the line.
+fn read_line(in_program: bool) bool {
+    unsafe {
+        line_len = 0;
+        line_pos = 0;
+        while (true) {
+            let c = serial_read();
+            if (c == 4) {
+                return line_len > 0;
+            } else if (c == 3) {
+                write_bytes("^C\n".bytes(), TYPED);
+                if (in_program) { user_exit(130); }
+                line_len = 0;
+                return true;
+            } else if (c == 13 || c == 10) {
+                put(10, TYPED);
+                line[line_len] = 10;
+                line_len += 1;
+                return true;
+            } else if (c == 8 || c == 127) {
+                if (line_len > 0) {
+                    line_len -= 1;
+                    write_bytes("\x08 \x08".bytes(), TYPED);
+                }
+            } else if ((c >= 32 && c < 127) || c == 9) {
+                if (line_len < 510) {
+                    line[line_len] = c;
+                    line_len += 1;
+                    put(c, TYPED);
+                }
+            }
+        }
+        return false;
+    }
+}
+
+// ---- Multiboot ------------------------------------------------------------
+
+let MAX_MODS: usize = 16;
+var mod_start: [16]usize;
+var mod_end: [16]usize;
+var mod_name: [512]u8;                  // 32 bytes each
+var mod_name_len: [16]usize;
+var mod_count: usize;
+var mods_top: usize;                    // the end of the last module
+
+fn rd32(pa: usize) usize { return unsafe { *int_to_ptr[u32](mm.DIRECT + pa) } as usize; }
+fn rd64(pa: usize) usize { return unsafe { *int_to_ptr[u64](mm.DIRECT + pa) } as usize; }
+
+fn read_modules(info: usize) {
+    if ((rd32(info) & 8) == 0) { return; }
+    let n = min_u(rd32(info + 20), MAX_MODS);
+    let table = rd32(info + 24);
+    for (i in 0..n) {
+        let m = table + 16 * i;
+        let text = rd32(m + 8);
+        // The name is the last part of the path, the first word of the string.
+        var start = text;
+        var end = text;
+        unsafe {
+            while (*int_to_ptr[u8](mm.DIRECT + end) != 0 && *int_to_ptr[u8](mm.DIRECT + end) != 32) {
+                if (*int_to_ptr[u8](mm.DIRECT + end) == 47) { start = end + 1; }
+                end += 1;
+            }
+            let len = min_u(end - start, 32);
+            for (k in 0..len) { mod_name[32 * i + k] = *int_to_ptr[u8](mm.DIRECT + start + k); }
+            mod_name_len[i] = len;
+            mod_start[i] = rd32(m);
+            mod_end[i] = rd32(m + 4);
+            mods_top = max_u(mods_top, mod_end[i]);
+            mod_count = i + 1;
+        }
+    }
+}
+
+fn mod_is(i: usize, name: []u8) bool {
+    unsafe {
+        if (mod_name_len[i] != name.len()) { return false; }
+        for (k in 0..name.len()) {
+            if (mod_name[32 * i + k] != name[k]) { return false; }
+        }
+        return true;
+    }
+}
+
+// The module of that name (or path: only its last part counts), or MAX_MODS.
+fn find_module(path: []u8) usize {
+    var start: usize = 0;
+    for (k in 0..path.len()) {
+        if (path[k] == 47) { start = k + 1; }
+    }
+    for (i in 0..unsafe { mod_count }) {
+        if (mod_is(i, path[start..])) { return i; }
+    }
+    return MAX_MODS;
+}
+
+fn say_module(i: usize) {
+    unsafe {
+        for (k in 0..mod_name_len[i]) { put(mod_name[32 * i + k], KERNEL); }
+    }
+}
+
+// Whether a physical page holds something else: the first MiB, the kernel,
+// or a module.
+fn reserved(pa: usize) bool {
+    if (pa < 0x100000 || pa < unsafe { kernel_end() }) { return true; }
+    // QEMU keeps the module list and command lines next to the modules.
+    if (pa < unsafe { mods_top }) { return true; }
+    for (i in 0..unsafe { mod_count }) {
+        if (pa + mm.PAGE > unsafe { mod_start[i] } && pa < unsafe { mod_end[i] }) { return true; }
+    }
+    return false;
+}
+
+fn read_memory(info: usize) {
+    if ((rd32(info) & 64) == 0) {
+        say("no memory map\n");
+        return;
+    }
+    // Copied first: free pages get written to.
+    let len = rd32(info + 44);
+    let map = rd32(info + 48);
+    var bases = [32]usize{};
+    var ends = [32]usize{};
+    var n: usize = 0;
+    var at = map;
+    while (at < map + len && n < 32) {
+        if (rd32(at + 20) == 1) {                           // available
+            bases[n] = rd64(at + 4);
+            ends[n] = bases[n] + rd64(at + 12);
+            n += 1;
+        }
+        at += rd32(at) + 4;
+    }
+    for (i in 0..n) {
+        var pa = (bases[i] + mm.PAGE - 1) & ~(mm.PAGE - 1);
+        while (pa + mm.PAGE <= ends[i]) {
+            if (!reserved(pa)) { mm.add_memory(pa, pa + mm.PAGE); }
+            pa += mm.PAGE;
+        }
+    }
+}
+
+// ---- the CPU ----------------------------------------------------------------
+
+fn cpu_init() {
+    unsafe {
+        // The TSS: where the stack is when ring 3 is interrupted (enter_user
+        // sets it), and no I/O permission map.
+        let tss = tss_address() as u64;
+        *int_to_ptr[u16](tss as usize + 102) = 104;
+        let gdt = gdt_address();
+        *int_to_ptr[u64](gdt + 0x28) = 103 | ((tss & 0xFFFFFF) << 16) | ((0x89 as u64) << 40) | (((tss >> 24) & 0xFF) << 56);
+        *int_to_ptr[u64](gdt + 0x30) = tss >> 32;
+        ltr(0x28);
+        // CPU exceptions 0-31 go to os.S's isr_N; int3 may come from ring 3.
+        let idt = idt_address();
+        for (i in 0..(32 as usize)) {
+            let at = isr_address(i) as u64;
+            let kind: u64 = if (i == 3) 0xEE else 0x8E;
+            *int_to_ptr[u64](idt + 16 * i) = (at & 0xFFFF) | ((0x08 as u64) << 16) | (kind << 40) | (((at >> 16) & 0xFFFF) << 48);
+            *int_to_ptr[u64](idt + 16 * i + 8) = at >> 32;
+        }
+        lidt(idt, 32 * 16 - 1);
+        // syscall: on in EFER, to syscall_entry in ring 0, back to ring 3's
+        // selectors (0x18 + 8 = data, + 16 = code), with IF, DF, TF and AC cleared.
+        wrmsr(0xC0000080, rdmsr(0xC0000080) | 1);
+        wrmsr(0xC0000081, ((0x10 as u64) << 48) | ((0x08 as u64) << 32));
+        wrmsr(0xC0000082, syscall_entry_address() as u64);
+        wrmsr(0xC0000084, 0x47700);
+    }
+}
+
+// ---- the running program --------------------------------------------------
+
+var root: usize;                // its page tables
+var brk_start: usize;
+var brk_now: usize;
+var mmap_next: usize;
+var running: usize;             // its module
+let MAX_FDS: usize = 16;
+var fd_file: [16]usize;         // module + 1 of an open file descriptor (from 3), 0 if closed
+var fd_pos: [16]usize;
+var tracing: bool;              // strace: print each system call
+var tsc_ms: u64;
+var boot_tsc: u64;
+var seed: u64;
+
+fn random() u64 {
+    unsafe {
+        seed ^= rdtsc();
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return seed;
+    }
+}
+
+// Whether the program may read (or write) [addr, addr + len): every page
+// mapped for ring 3, adding stack pages as the program would on touching them.
+fn user_ok(addr: usize, len: usize, write: bool) bool {
+    if (len == 0) { return true; }
+    if (addr >= mm.USER_END || len > mm.USER_END - addr) { return false; }
+    var va = addr & ~(mm.PAGE - 1);
+    while (va < addr + len) {
+        var e = mm.lookup(unsafe { root }, va);
+        if ((e & mm.PRESENT) == 0 && grow_stack(va)) { e = mm.lookup(unsafe { root }, va); }
+        if ((e & mm.PRESENT) == 0 || (e & mm.USER) == 0 || (write && (e & mm.WRITABLE) == 0)) { return false; }
+        va += mm.PAGE;
+    }
+    return true;
+}
+
+fn grow_stack(va: usize) bool {
+    if (va >= elf.STACK_TOP || va < elf.STACK_TOP - STACK_MAX) { return false; }
+    return mm.map_fresh(unsafe { root }, va, va + 1, mm.USER | mm.WRITABLE | mm.NO_EXEC);
+}
+
+// Runs module m with the words of text as its arguments; its exit status.
+fn run(m: usize, text: []u8, starts: []usize, lens: []usize) i64 {
+    unsafe {
+        return run_file(m, raw_slice(int_to_ptr[u8](mm.DIRECT + mod_start[m]), mod_end[m] - mod_start[m]),
+                        text, starts, lens);
+    }
+}
+
+fn run_file(m: usize, file: []u8, text: []u8, starts: []usize, lens: []usize) i64 {
+    let space = mm.new_space();
+    if (space == 0) {
+        say("out of memory\n");
+        return -1;
+    }
+    unsafe {
+        write_cr3(space);
+        root = space;
+        running = m;
+    }
+    let img = elf.load(file, space, PIE_BASE);
+    var base: usize = 0;
+    var entry = img.entry;
+    var err = img.err;
+    if (err == 0 && img.interp_len > 0) {
+        let i = find_module(file[img.interp_off..img.interp_off + img.interp_len]);
+        if (i == MAX_MODS) {
+            finish(space);
+            write_bytes(file[img.interp_off..img.interp_off + img.interp_len], KERNEL);
+            say(": no such interpreter\n");
+            return 127;
+        }
+        let interp = unsafe { elf.load(raw_slice(int_to_ptr[u8](mm.DIRECT + mod_start[i]), mod_end[i] - mod_start[i]),
+                                       space, INTERP_BASE) };
+        base = INTERP_BASE;
+        entry = interp.entry;
+        err = interp.err;
+    }
+    if (err == 0 && !mm.map_fresh(space, elf.STACK_TOP - 16 * mm.PAGE, elf.STACK_TOP, mm.USER | mm.WRITABLE | mm.NO_EXEC)) {
+        err = 5;
+    }
+    if (err != 0) {
+        finish(space);
+        say_module(m);
+        say(": ");
+        say(elf.error_text(err));
+        say("\n");
+        return 126;
+    }
+    let sp = elf.build_stack(text, starts, lens, ENV.bytes(),
+                             elf.Start{ image = img, base = base, entry = img.entry, random = random() });
+    unsafe {
+        brk_start = (img.end + mm.PAGE - 1) & ~(mm.PAGE - 1);
+        brk_now = brk_start;
+        mmap_next = MMAP_BASE;
+        for (fd in 0..MAX_FDS) { fd_file[fd] = 0; }
+        line_len = 0;
+        line_pos = 0;
+        write_cr3(mm.kernel_space());
+        wrmsr(0xC0000100, 0);                               // FS base: no thread pointer yet
+        let status = enter_user(entry, sp, space);
+        finish(space);
+        return status;
+    }
+}
+
+fn finish(space: usize) {
+    unsafe {
+        write_cr3(mm.kernel_space());
+        mm.free_space(space);
+        root = 0;
+    }
+}
+
+// ---- system calls -----------------------------------------------------------
+
+// What os.S's syscall_entry saved: the program's registers.
+struct SysFrame {
+    r15: u64; r14: u64; r13: u64; r12: u64; rbp: u64; rbx: u64;
+    r9: u64; r8: u64; r10: u64; rdx: u64; rsi: u64; rdi: u64;
+    rax: u64; rip: u64; rflags: u64; rsp: u64;
+}
+
+@export("ksyscall")
+fn ksyscall(frame: usize) {
+    let f = unsafe { int_to_ptr[SysFrame](frame) };
+    let (nr, a, b, c, d) = unsafe { ((*f).rax, (*f).rdi as usize, (*f).rsi as usize, (*f).rdx as usize, (*f).r10 as usize) };
+    let (e, g) = unsafe { ((*f).r8 as usize, (*f).r9 as usize) };
+    if (unsafe { tracing } && (nr == 60 || nr == 231)) {   // exit doesn't return to be traced
+        say("[");
+        say_u64(nr);
+        say("(");
+        say_u64(a as u64);
+        say(")]\n");
+    }
+    let result: i64 = match (nr) {
+        0 => sys_read(a, b, c),
+        1 => sys_write(a, b, c),
+        2 => sys_open(a, b),
+        3 => sys_close(a),
+        4, 6 => sys_stat(a, b),                             // stat, lstat: no links here
+        5 => sys_fstat(a, b),
+        8 => sys_lseek(a, unsafe { bitcast[i64](b) }, c),
+        9 => sys_mmap(a, b, c, d, e, g),
+        17 => sys_pread(a, b, c, d),
+        21 => sys_access(a),
+        79 => sys_getcwd(a, b),
+        89, 267 => -ENOENT,                                 // readlink(at): no links
+        257 => sys_open(b, c),                              // openat: every path is absolute here
+        262 => sys_newfstatat(a, b, c, d),
+        269, 439 => sys_access(b),                          // faccessat(2)
+        10 => 0,                                            // mprotect: no protection beyond the mapping
+        11 => sys_munmap(a, b),
+        12 => sys_brk(a) as i64,
+        13, 14 => 0,                                        // rt_sigaction, rt_sigprocmask: no signals
+        16 => sys_ioctl(a, b, c),
+        19 => sys_readv(a, b, c),
+        20 => sys_writev(a, b, c),
+        24 => 0,                                            // sched_yield
+        35 => sys_nanosleep(a),
+        39, 186 => 1,                                       // getpid, gettid
+        60, 231 => {                                        // exit, exit_group
+            unsafe { user_exit((a & 255) as i64); }
+            0
+        },
+        63 => sys_uname(a),
+        96 => sys_gettimeofday(a),
+        102, 104, 107, 108 => 0,                            // the ids: root
+        110 => 0,                                           // getppid
+        158 => sys_arch_prctl(a, b),
+        62 => sys_kill(b),                                  // kill: only itself
+        201 => sys_time(a),
+        202 => sys_futex(a, b, c, d),
+        234 => sys_kill(c),                                 // tgkill: only itself
+        218 => 1,                                           // set_tid_address
+        228 => sys_clock_gettime(a, b),
+        273 => 0,                                           // set_robust_list
+        302, 334 => -ENOSYS,                                // prlimit64, rseq: optional to glibc
+        318 => sys_getrandom(a, b),
+        _ => {
+            say("[");
+            say_module(unsafe { running });
+            say(": system call ");
+            say_u64(nr);
+            say(" is not implemented]\n");
+            -ENOSYS
+        },
+    };
+    unsafe { (*f).rax = bitcast[u64](result); }          // -errno, as Linux returns it
+    if (unsafe { tracing }) {
+        say("[");
+        say_u64(nr);
+        say("(");
+        say_hex(a as u64);
+        say(", ");
+        say_hex(b as u64);
+        say(", ");
+        say_hex(c as u64);
+        say(")");
+        let path = match (nr) { 2, 4, 6, 21 => a, 257, 262, 269, 439 => b, _ => 0 };
+        if (path != 0 && user_strlen(path) >= 0) {
+            say(" \"");
+            unsafe { write_bytes(raw_slice(int_to_ptr[u8](path), user_strlen(path) as usize), KERNEL); }
+            say("\"");
+        }
+        say(" = ");
+        if (result < 0) {
+            say("-");
+            say_u64((-result) as u64);
+        } else {
+            say_hex(result as u64);
+        }
+        say("]\n");
+    }
+}
+
+fn sys_write(fd: usize, buf: usize, len: usize) i64 {
+    if (fd != 1 && fd != 2) { return -EBADF; }
+    if (!user_ok(buf, len, false)) { return -EFAULT; }
+    unsafe { write_bytes(raw_slice(int_to_ptr[u8](buf), len), if (fd == 2) ERR else OUT); }
+    return len as i64;
+}
+
+fn sys_writev(fd: usize, iov: usize, count: usize) i64 {
+    if (count > 1024 || !user_ok(iov, 16 * count, false)) { return -EFAULT; }
+    var total: i64 = 0;
+    for (i in 0..count) {
+        let (buf, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        let r = sys_write(fd, buf, len);
+        if (r < 0) { return r; }
+        total += r;
+    }
+    return total;
+}
+
+// Copies what is left of the typed line to buf, reading a new line first
+// if none is left; 0 at end of file.
+fn sys_read(fd: usize, buf: usize, len: usize) i64 {
+    if (file_of(fd) != MAX_MODS) {
+        let r = sys_pread(fd, buf, len, unsafe { fd_pos[fd] });
+        if (r > 0) { unsafe { fd_pos[fd] += r as usize; } }
+        return r;
+    }
+    if (fd != 0) { return -EBADF; }
+    if (!user_ok(buf, len, true)) { return -EFAULT; }
+    if (len == 0) { return 0; }
+    unsafe {
+        if (line_pos == line_len && !read_line(true)) { return 0; }
+        let n = min_u(len, line_len - line_pos);
+        for (i in 0..n) { *int_to_ptr[u8](buf + i) = line[line_pos + i]; }
+        line_pos += n;
+        return n as i64;
+    }
+}
+
+fn sys_readv(fd: usize, iov: usize, count: usize) i64 {
+    if (count > 1024 || !user_ok(iov, 16 * count, false)) { return -EFAULT; }
+    var total: i64 = 0;
+    for (i in 0..count) {
+        let (buf, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        if (len == 0) { continue; }
+        if (total > 0 && unsafe { line_pos == line_len }) { break; }   // only what was typed
+        let r = sys_read(fd, buf, len);
+        if (r < 0) { return r; }
+        if (r == 0) { break; }
+        total += r;
+    }
+    return total;
+}
+
+fn sys_ioctl(fd: usize, request: usize, arg: usize) i64 {
+    if (fd > 2) { return if (file_of(fd) != MAX_MODS) -ENOTTY else -EBADF; }
+    if (request == 0x5413) {                                // TIOCGWINSZ: a terminal, 80x25
+        if (!user_ok(arg, 8, true)) { return -EFAULT; }
+        unsafe {
+            *int_to_ptr[u16](arg) = 25;
+            *int_to_ptr[u16](arg + 2) = 80;
+            *int_to_ptr[u32](arg + 4) = 0;
+        }
+        return 0;
+    }
+    return -ENOTTY;
+}
+
+fn sys_brk(want: usize) usize {
+    unsafe {
+        if (want < brk_start || want > brk_start + BRK_MAX) { return brk_now; }
+        let old_end = (brk_now + mm.PAGE - 1) & ~(mm.PAGE - 1);
+        let new_end = (want + mm.PAGE - 1) & ~(mm.PAGE - 1);
+        if (new_end > old_end) {
+            if (!mm.map_fresh(root, old_end, new_end, mm.USER | mm.WRITABLE | mm.NO_EXEC)) { return brk_now; }
+        } else if (new_end < old_end) {
+            mm.unmap(root, new_end, old_end);
+        }
+        brk_now = want;
+        return want;
+    }
+}
+
+// Fresh pages, filled from a file unless MAP_ANONYMOUS: a private copy,
+// which is all a loader needs. PROT_NONE reserves the addresses only.
+fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: usize) i64 {
+    if (len == 0 || len > (1 << 40)) { return -EINVAL; }
+    let anonymous = (flags & 0x20) != 0;
+    let m = file_of(fd);
+    if (!anonymous && m == MAX_MODS) { return -EBADF; }
+    if (!anonymous && (off & (mm.PAGE - 1)) != 0) { return -EINVAL; }
+    let size = (len + mm.PAGE - 1) & ~(mm.PAGE - 1);
+    var at: usize = 0;
+    unsafe {
+        if ((flags & 0x10) != 0) {                          // MAP_FIXED
+            if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || size > mm.USER_END - addr) { return -EINVAL; }
+            at = addr;
+            mm.unmap(root, at, at + size);
+        } else {
+            at = mmap_next;
+            mmap_next += size + mm.PAGE;                    // a gap between mappings
+        }
+        if (prot != 0) {
+            var pte = mm.USER;
+            if ((prot & 2) != 0) { pte |= mm.WRITABLE; }
+            if ((prot & 4) == 0) { pte |= mm.NO_EXEC; }
+            if (!mm.map_fresh(root, at, at + size, pte)) {
+                mm.unmap(root, at, at + size);
+                return -ENOMEM;
+            }
+            if (!anonymous) {
+                let file_len = mod_end[m] - mod_start[m];
+                if (off < file_len) {
+                    let n = min_u(len, file_len - off);
+                    copy_bytes(mut raw_slice_mut(int_to_ptr[u8](at), n),
+                               raw_slice(int_to_ptr[u8](mm.DIRECT + mod_start[m] + off), n));
+                }
+            }
+        }
+    }
+    return at as i64;
+}
+
+fn copy_bytes(dst: []mut u8, src: []u8) {
+    for (i in 0..src.len()) { dst[i] = src[i]; }
+}
+
+// ---- files: the modules, read-only --------------------------------------------
+
+// The module open as fd, or MAX_MODS.
+fn file_of(fd: usize) usize {
+    if (fd < 3 || fd >= MAX_FDS) { return MAX_MODS; }
+    let f = unsafe { fd_file[fd] };
+    return if (f == 0) MAX_MODS else f - 1;
+}
+
+// The length of the NUL-terminated string at addr, or -1 if the program
+// can't read it.
+fn user_strlen(addr: usize) i64 {
+    var n: usize = 0;
+    while (n < 4096) {
+        if ((n == 0 || ((addr + n) & (mm.PAGE - 1)) == 0) && !user_ok(addr + n, 1, false)) { return -1; }
+        if (unsafe { *int_to_ptr[u8](addr + n) } == 0) { return n as i64; }
+        n += 1;
+    }
+    return -1;
+}
+
+// The module a path names, MAX_MODS if none, or MAX_MODS + 1 if the path
+// can't be read.
+fn lookup(path: usize) usize {
+    let n = user_strlen(path);
+    if (n < 0) { return MAX_MODS + 1; }
+    return unsafe { find_module(raw_slice(int_to_ptr[u8](path), n as usize)) };
+}
+
+fn sys_open(path: usize, flags: usize) i64 {
+    let m = lookup(path);
+    if (m > MAX_MODS) { return -EFAULT; }
+    if (m == MAX_MODS) { return -ENOENT; }
+    if ((flags & 3) != 0) { return -EROFS; }               // not O_RDONLY
+    for (fd in (3 as usize)..MAX_FDS) {
+        unsafe {
+            if (fd_file[fd] == 0) {
+                fd_file[fd] = m + 1;
+                fd_pos[fd] = 0;
+                return fd as i64;
+            }
+        }
+    }
+    return -EMFILE;
+}
+
+fn sys_close(fd: usize) i64 {
+    if (fd <= 2) { return 0; }
+    if (file_of(fd) == MAX_MODS) { return -EBADF; }
+    unsafe { fd_file[fd] = 0; }
+    return 0;
+}
+
+fn sys_pread(fd: usize, buf: usize, len: usize, pos: usize) i64 {
+    let m = file_of(fd);
+    if (m == MAX_MODS) { return -EBADF; }
+    if (!user_ok(buf, len, true)) { return -EFAULT; }
+    let size = unsafe { mod_end[m] - mod_start[m] };
+    if (pos >= size) { return 0; }
+    let n = min_u(len, size - pos);
+    unsafe {
+        copy_bytes(mut raw_slice_mut(int_to_ptr[u8](buf), n), raw_slice(int_to_ptr[u8](mm.DIRECT + mod_start[m] + pos), n));
+    }
+    return n as i64;
+}
+
+fn sys_lseek(fd: usize, off: i64, whence: usize) i64 {
+    let m = file_of(fd);
+    if (m == MAX_MODS) { return if (fd <= 2) -ESPIPE else -EBADF; }
+    let size = unsafe { (mod_end[m] - mod_start[m]) as i64 };
+    let base: i64 = match (whence) {
+        0 => 0,
+        1 => unsafe { fd_pos[fd] as i64 },
+        2 => size,
+        _ => -1,
+    };
+    if (base < 0 || base + off < 0) { return -EINVAL; }
+    unsafe { fd_pos[fd] = (base + off) as usize; }
+    return base + off;
+}
+
+// struct stat for module m, or for the console when m is MAX_MODS.
+fn fill_stat(st: usize, m: usize) i64 {
+    if (!user_ok(st, 144, true)) { return -EFAULT; }
+    unsafe {
+        for (i in 0..(18 as usize)) { *int_to_ptr[u64](st + 8 * i) = 0; }
+        if (m == MAX_MODS) {
+            *int_to_ptr[u32](st + 24) = 0x2190;                  // a character device, rw--w----
+            *int_to_ptr[u64](st + 40) = 0x8800;                  // /dev/pts/0
+        } else {
+            let size = (mod_end[m] - mod_start[m]) as u64;
+            *int_to_ptr[u64](st + 8) = (m + 1) as u64;           // inode
+            *int_to_ptr[u64](st + 16) = 1;                       // links
+            *int_to_ptr[u32](st + 24) = 0x81ED;                  // a regular file, rwxr-xr-x
+            *int_to_ptr[u64](st + 48) = size;
+            *int_to_ptr[u64](st + 56) = 4096;
+            *int_to_ptr[u64](st + 64) = (size + 511) / 512;
+        }
+    }
+    return 0;
+}
+
+fn sys_fstat(fd: usize, st: usize) i64 {
+    if (fd <= 2) { return fill_stat(st, MAX_MODS); }
+    let m = file_of(fd);
+    if (m == MAX_MODS) { return -EBADF; }
+    return fill_stat(st, m);
+}
+
+fn sys_stat(path: usize, st: usize) i64 {
+    let m = lookup(path);
+    if (m > MAX_MODS) { return -EFAULT; }
+    if (m == MAX_MODS) { return -ENOENT; }
+    return fill_stat(st, m);
+}
+
+fn sys_newfstatat(dirfd: usize, path: usize, st: usize, flags: usize) i64 {
+    if ((flags & 0x1000) != 0 && user_strlen(path) == 0) { return sys_fstat(dirfd, st); }   // AT_EMPTY_PATH
+    return sys_stat(path, st);
+}
+
+fn sys_access(path: usize) i64 {
+    let m = lookup(path);
+    if (m > MAX_MODS) { return -EFAULT; }
+    return if (m == MAX_MODS) -ENOENT else 0;
+}
+
+fn sys_getcwd(buf: usize, size: usize) i64 {
+    if (size < 2) { return -ERANGE; }
+    if (!user_ok(buf, 2, true)) { return -EFAULT; }
+    unsafe {
+        *int_to_ptr[u8](buf) = 47;
+        *int_to_ptr[u8](buf + 1) = 0;
+    }
+    return 2;
+}
+
+fn sys_munmap(addr: usize, len: usize) i64 {
+    if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || len > mm.USER_END - addr) { return -EINVAL; }
+    mm.unmap(unsafe { root }, addr, addr + len);
+    return 0;
+}
+
+fn sys_arch_prctl(code: usize, addr: usize) i64 {
+    if (code == 0x1002) {                                   // ARCH_SET_FS: the thread pointer
+        if (addr >= mm.USER_END) { return -EPERM; }
+        unsafe { wrmsr(0xC0000100, addr as u64); }
+        return 0;
+    }
+    if (code == 0x1003) {                                   // ARCH_GET_FS
+        if (!user_ok(addr, 8, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u64](addr) = rdmsr(0xC0000100); }
+        return 0;
+    }
+    return -EINVAL;
+}
+
+fn put_field(at: usize, s: str) { put_bytes(at, s.bytes()); }
+
+fn put_bytes(at: usize, b: []u8) {
+    unsafe {
+        for (i in 0..b.len()) { *int_to_ptr[u8](at + i) = b[i]; }
+    }
+}
+
+fn sys_uname(buf: usize) i64 {
+    if (!user_ok(buf, 6 * 65, true)) { return -EFAULT; }
+    unsafe {
+        for (i in 0..(6 * 65 as usize)) { *int_to_ptr[u8](buf + i) = 0; }
+    }
+    put_field(buf, "BunnyHopper");
+    put_field(buf + 65, "bhop");
+    put_field(buf + 130, "0.1");
+    put_field(buf + 195, "#1 a kernel in BunnyHopper");
+    put_field(buf + 260, "x86_64");
+    put_field(buf + 325, "(none)");
+    return 0;
+}
+
+fn nanos() u64 {
+    unsafe { return (rdtsc() - boot_tsc) * 1000000 / tsc_ms; }
+}
+
+fn sys_clock_gettime(clock: usize, ts: usize) i64 {
+    if (!user_ok(ts, 16, true)) { return -EFAULT; }
+    let ns = nanos();
+    unsafe {
+        *int_to_ptr[u64](ts) = ns / 1000000000;
+        *int_to_ptr[u64](ts + 8) = ns % 1000000000;
+    }
+    return 0;
+}
+
+fn sys_gettimeofday(tv: usize) i64 {
+    if (tv == 0) { return 0; }
+    if (!user_ok(tv, 16, true)) { return -EFAULT; }
+    let ns = nanos();
+    unsafe {
+        *int_to_ptr[u64](tv) = ns / 1000000000;
+        *int_to_ptr[u64](tv + 8) = ns % 1000000000 / 1000;
+    }
+    return 0;
+}
+
+fn sys_time(at: usize) i64 {
+    let s = nanos() / 1000000000;
+    if (at != 0) {
+        if (!user_ok(at, 8, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u64](at) = s; }
+    }
+    return s as i64;
+}
+
+fn sys_nanosleep(req: usize) i64 {
+    if (!user_ok(req, 16, false)) { return -EFAULT; }
+    let ns = unsafe { *int_to_ptr[u64](req) * 1000000000 + *int_to_ptr[u64](req + 8) };
+    let until = nanos() + ns;
+    while (nanos() < until) { unsafe { cpu_relax(); } }
+    return 0;
+}
+
+// One thread: there is never anyone to wake, nor anyone to wake a waiter.
+fn sys_futex(addr: usize, op: usize, val: usize, timeout: usize) i64 {
+    let cmd = op & 0x7F;
+    if (cmd == 1) { return 0; }                             // FUTEX_WAKE
+    if (cmd == 0 || cmd == 9) {                             // FUTEX_WAIT(_BITSET)
+        if (!user_ok(addr, 4, false)) { return -EFAULT; }
+        if (unsafe { *int_to_ptr[u32](addr) } as usize != (val & 0xFFFFFFFF)) { return -EAGAIN; }
+        if (timeout != 0) { return -ETIMEDOUT; }
+        say_module(unsafe { running });
+        say(": waits forever on a futex\n");
+        unsafe { user_exit(128 + 9); }
+    }
+    return -ENOSYS;
+}
+
+// A signal to itself: the default action, which ends it for every signal
+// that a program sends itself in practice (SIGABRT, SIGKILL, ...).
+fn sys_kill(signal: usize) i64 {
+    if (signal == 0) { return 0; }
+    unsafe { user_exit(128 + (signal & 127) as i64); }
+    return 0;
+}
+
+fn sys_getrandom(buf: usize, len: usize) i64 {
+    if (!user_ok(buf, len, true)) { return -EFAULT; }
+    for (i in 0..len) { unsafe { *int_to_ptr[u8](buf + i) = (random() & 255) as u8; } }
+    return len as i64;
+}
+
+// ---- exceptions -------------------------------------------------------------
+
+// What os.S's isr_common saved, and what the CPU pushed.
+struct IntFrame {
+    r15: u64; r14: u64; r13: u64; r12: u64; r11: u64; r10: u64; r9: u64; r8: u64;
+    rbp: u64; rdi: u64; rsi: u64; rdx: u64; rcx: u64; rbx: u64; rax: u64;
+    vector: u64; error: u64; rip: u64; cs: u64; rflags: u64; rsp: u64; ss: u64;
+}
+
+fn exception_name(v: u64) str {
+    return match (v) {
+        0 => "division by zero",
+        3 => "breakpoint",
+        6 => "illegal instruction",
+        13 => "general protection fault",
+        14 => "segmentation fault",
+        _ => "CPU exception",
+    };
+}
+
+// A fault in a program ends it, with the status a shell would show for the
+// signal Linux would send; one in the kernel stops the machine.
+@export("kexception")
+fn kexception(frame: usize) {
+    let f = unsafe { int_to_ptr[IntFrame](frame) };
+    let (vector, from_user, rip) = unsafe { ((*f).vector, ((*f).cs & 3) == 3, (*f).rip) };
+    let addr = unsafe { read_cr2() };
+    if (vector == 14 && from_user && unsafe { root } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
+    if (from_user) {
+        say_module(unsafe { running });
+        say(": ");
+        say(exception_name(vector));
+        if (vector == 14) {
+            say(" at ");
+            say_hex(addr as u64);
+        }
+        say(" (rip ");
+        say_hex(rip);
+        say(")\n");
+        let signal: i64 = match (vector) { 0 => 8, 3 => 5, 6 => 4, _ => 11 };
+        unsafe { user_exit(128 + signal); }
+        return;
+    }
+    say("\nKERNEL PANIC: ");
+    say(exception_name(vector));
+    say(" ");
+    say_u64(vector);
+    say(" at rip ");
+    say_hex(rip);
+    say(", address ");
+    say_hex(addr as u64);
+    say(", error ");
+    say_hex(unsafe { (*f).error });
+    say("\n");
+    unsafe { qemu_exit(2); }
+}
+
+// ---- the shell ----------------------------------------------------------------
+
+fn is_space(c: u8) bool { return c == 32 || c == 9 || c == 10; }
+
+fn same(a: []u8, b: str) bool { return same_bytes(a, b.bytes()); }
+
+fn same_bytes(a: []u8, bb: []u8) bool {
+    if (a.len() != bb.len()) { return false; }
+    for (i in 0..a.len()) {
+        if (a[i] != bb[i]) { return false; }
+    }
+    return true;
+}
+
+fn say_memory() {
+    let free = mm.free_page_count();
+    say("memory: ");
+    say_u64((free * 4) as u64);
+    say(" KiB free of ");
+    say_u64((mm.total_page_count() * 4) as u64);
+    say(" KiB; free blocks by size:");
+    for (o in (0 as usize)..11) {
+        let n = mm.free_blocks(o);
+        if (n > 0) {
+            say(" ");
+            say_u64(n as u64);
+            say("x");
+            say_u64(((4 as usize) << o) as u64);
+            say("K");
+        }
+    }
+    say("\n");
+}
+
+fn say_programs() {
+    for (i in 0..unsafe { mod_count }) {
+        say("  ");
+        say_module(i);
+        say(" (");
+        say_u64(unsafe { (mod_end[i] - mod_start[i]) / 1024 } as u64);
+        say(" KiB)\n");
+    }
+}
+
+fn shell() {
+    var text = [512]u8{};
+    var starts = [32]usize{};
+    var lens = [32]usize{};
+    while (true) {
+        write_bytes("bhop$ ".bytes(), PROMPT);
+        if (!read_line(false)) {
+            say("\n");
+            return;
+        }
+        // Split the line into words; quotes ('' or "") keep spaces in one.
+        let n = unsafe { line_len };
+        var count: usize = 0;
+        var i: usize = 0;
+        var out: usize = 0;
+        while (i < n && count < 32) {
+            while (i < n && is_space(unsafe { line[i] })) { i += 1; }
+            if (i == n) { break; }
+            starts[count] = out;
+            var quote: u8 = 0;
+            while (i < n) {
+                let c = unsafe { line[i] };
+                if (quote != 0) {
+                    if (c == quote) { quote = 0; } else { text[out] = c; out += 1; }
+                } else if (c == 34 || c == 39) {
+                    quote = c;
+                } else if (is_space(c)) {
+                    break;
+                } else {
+                    text[out] = c;
+                    out += 1;
+                }
+                i += 1;
+            }
+            lens[count] = out - starts[count];
+            count += 1;
+        }
+        if (count == 0) { continue; }
+        if (!command(text[starts[0]..starts[0] + lens[0]], text[..out], starts[..count], lens[..count])) { return; }
+    }
+}
+
+// Runs a command line; false to halt.
+fn command(cmd: []u8, text: []u8, starts: []usize, lens: []usize) bool {
+    if (same(cmd, "halt") || same(cmd, "exit")) {
+        return false;
+    } else if (same(cmd, "help")) {
+        say("Type a program's name and its arguments. Also: ls, mem, strace PROGRAM ARGS, halt.\n");
+    } else if (same(cmd, "ls")) {
+        say_programs();
+    } else if (same(cmd, "mem")) {
+        say_memory();
+    } else if (same(cmd, "strace") && starts.len() > 1) {
+        unsafe { tracing = true; }
+        let r = command(text[starts[1]..starts[1] + lens[1]], text, starts[1..], lens[1..]);
+        unsafe { tracing = false; }
+        return r;
+    } else {
+        let m = find_module(cmd);
+        if (m == MAX_MODS) {
+            write_bytes(cmd, KERNEL);
+            say(": not found (try ls)\n");
+            return true;
+        }
+        let status = run(m, text, starts, lens);
+        if (status != 0) {
+            say("[exit ");
+            say_u64(status as u64);
+            say("]\n");
+        }
+    }
+    return true;
+}
+
+@export("kmain")
+fn kmain(info_phys: usize) {
+    serial_init();
+    unsafe {
+        for (i in 0..(25 * 80 as usize)) { *cell(i) = 0x0720; }
+        tsc_ms = vga.tsc_per_ms();
+        boot_tsc = rdtsc();
+        seed = boot_tsc | 1;
+    }
+    say("BunnyHopper OS: a kernel in BunnyHopper that runs Linux programs\n");
+    read_modules(info_phys);
+    read_memory(info_phys);
+    mm.init();
+    cpu_init();
+    say_memory();
+    say("programs:\n");
+    say_programs();
+    shell();
+    say("bye\n");
+    unsafe { qemu_exit(0x10); }
+}
+
+pub fn main() {}

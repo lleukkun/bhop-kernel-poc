@@ -1,5 +1,5 @@
 // The kernel proper. boot.S calls kmain in 64-bit long mode, with paging on,
-// interrupts off and a 1 MiB stack. Nothing here allocates: no List, Map or
+// interrupts off and an 8 MiB stack. Nothing here allocates: no List, Map or
 // Box, because there is no heap.
 
 import "pkg/digest";

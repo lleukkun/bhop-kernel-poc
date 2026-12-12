@@ -1,0 +1,10 @@
+// A BunnyHopper program, built the usual way (bhopc build): a dynamically
+// linked glibc executable, which the OS kernel runs through ld.so.
+
+import "std/io";
+
+pub fn main() {
+    var total: u64 = 0;
+    for (i in (1 as u64)..1001) { total += i; }
+    io.print("Hello from a BunnyHopper program! 1 + ... + 1000 = {}\n", total);
+}

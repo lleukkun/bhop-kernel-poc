@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds build/$KERNEL.elf (Multiboot, for qemu-system-x86_64 -kernel) from
-# boot.S, shims.c and $KERNEL.bhop: KERNEL is kernel (the default) or demo.
+# Builds build/$KERNEL.bin, a flat Multiboot image for qemu-system-x86_64
+# -kernel, from boot.S, shims.c, $KERNEL.bhop and, if there is one,
+# $KERNEL.S. KERNEL is kernel (the default), demo, bunny or os.
 # BHOPC selects the compiler (default: bhopc on PATH).
 set -eu
 cd "$(dirname "$0")"
@@ -9,10 +10,14 @@ OPT=${OPT:-3}
 KERNEL=${KERNEL:-kernel}
 mkdir -p build
 "$BHOPC" build --opt="$OPT" --emit-obj "build/$KERNEL.o" "$KERNEL.bhop"
-cc -c -m64 -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mgeneral-regs-only -O2 \
+cc -c -m64 -mcmodel=kernel -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mgeneral-regs-only -O2 \
     -Wall -Wextra -o build/shims.o shims.c
 cc -c -m64 -o build/boot.o boot.S
-ld -n -nostdlib -static --no-warn-rwx-segments -T linker.ld -o "build/${KERNEL}64.elf" build/boot.o build/shims.o "build/$KERNEL.o"
-# QEMU's Multiboot loader takes only 32-bit ELF; the entry point is 32-bit code.
-objcopy -O elf32-i386 "build/${KERNEL}64.elf" "build/$KERNEL.elf"
-echo "built build/$KERNEL.elf"
+objs="build/boot.o build/shims.o build/$KERNEL.o"
+if [ -f "$KERNEL.S" ]; then
+    cc -c -m64 -o "build/${KERNEL}-asm.o" "$KERNEL.S"
+    objs="$objs build/${KERNEL}-asm.o"
+fi
+ld -n -nostdlib -static --no-warn-rwx-segments -T linker.ld -o "build/$KERNEL.elf" $objs
+objcopy -O binary "build/$KERNEL.elf" "build/$KERNEL.bin"
+echo "built build/$KERNEL.bin"
