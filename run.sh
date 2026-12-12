@@ -1,0 +1,6 @@
+#!/bin/sh
+# Boots build/kernel.elf in QEMU. Serial output goes to stdout; the kernel
+# exits through isa-debug-exit, so status 33 means success.
+cd "$(dirname "$0")"
+exec timeout 30 qemu-system-x86_64 -kernel build/kernel.elf -serial stdio -display none \
+    -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 "$@"
