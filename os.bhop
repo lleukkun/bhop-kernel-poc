@@ -44,6 +44,7 @@ extern fn switch_stack(save: usize, rsp: usize);
 extern fn set_kernel_stack(top: usize);
 extern fn syscall_return_address() usize;
 extern fn idle_wait();
+extern fn set_full_return(rcx: u64, r11: u64);
 
 let COM1: u16 = 0x3F8;
 let PIE_BASE: usize = 0x555555554000;
@@ -77,6 +78,7 @@ let EROFS: i64 = 30;
 let ERANGE: i64 = 34;
 let ENOSYS: i64 = 38;
 let EEXIST: i64 = 17;
+let EAFNOSUPPORT: i64 = 97;
 let ENFILE: i64 = 23;
 let ENOSPC: i64 = 28;
 let EPIPE: i64 = 32;
@@ -262,8 +264,6 @@ fn max_u(a: usize, b: usize) usize { return if (a > b) a else b; }
 // Keys come from the serial port and from the PS/2 keyboard, whose
 // interrupt turns scancodes into characters with a keymap and keeps them,
 // as UTF-8, in kbd until poll_keys takes them.
-var ahead: [256]u8;                     // keys typed while a program was busy, for its next read
-var ahead_len: usize;
 var kbd: [256]u8;
 var kbd_len: usize;
 
@@ -282,118 +282,268 @@ fn take_key() u8 {
     }
 }
 
-// The next key, typed ahead or waited for: other tasks run meanwhile.
-fn next_key() u8 {
-    while (true) {
-        unsafe {
-            if (ahead_len > 0) {
-                let c = ahead[0];
-                for (i in (1 as usize)..ahead_len) { ahead[i - 1] = ahead[i]; }
-                ahead_len -= 1;
-                return c;
-            }
-        }
-        if (key_ready()) { return take_key(); }
-        block(CH_IO);
-        check_signals();
-    }
-    return 0;
+// ---- the terminal ---------------------------------------------------------------
+
+// The console's line discipline, as Linux's tty: input is taken as it is
+// typed, by its termios. In canonical mode (ICANON) a line is edited
+// (erase, kill, word erase, with echo) and readable once it ends; otherwise
+// every byte is readable at once, and read waits for VMIN of them or VTIME.
+// With ISIG, Ctrl-C, Ctrl-\ and Ctrl-Z signal the foreground process
+// group. Keys are taken only while nothing typed waits to be read in
+// canonical mode, so that a Ctrl-C typed after a line waits for that line
+// to be read: typed ahead to a shell, it is for the program it starts.
+let ISIG: u32 = 1;
+let ICANON: u32 = 2;
+let ECHO: u32 = 8;
+let ECHOE: u32 = 0x10;
+let ECHONL: u32 = 0x40;
+let NOFLSH: u32 = 0x80;
+let IEXTEN: u32 = 0x8000;
+let ICRNL: u32 = 0x100;
+let INLCR: u32 = 0x40;
+let IGNCR: u32 = 0x80;
+
+var termios: [36]u8;            // struct termios, as TCGETS gives it
+var tty_pgrp: usize;            // the foreground process group
+var inq: [1024]u8;              // what read can have
+var inq_len: usize;
+var inq_eof: bool;              // a Ctrl-D on an empty line: read gives 0, once
+var edit: [512]u8;              // the line being typed, in canonical mode
+var edit_len: usize;
+
+fn tty_flag(at: usize) u32 {
+    return unsafe { (termios[at] as u32) | ((termios[at + 1] as u32) << 8) | ((termios[at + 2] as u32) << 16) | ((termios[at + 3] as u32) << 24) };
+}
+fn iflag() u32 { return tty_flag(0); }
+fn lflag() u32 { return tty_flag(12); }
+fn tty_cc(i: usize) u8 { return unsafe { termios[17 + i] }; }
+
+fn set_flag(at: usize, v: u32) {
+    for (k in (0 as usize)..4) { unsafe { termios[at + k] = ((v >> (8 * k as u32)) & 255) as u8; } }
 }
 
-fn line_end(c: u8) bool { return c == 13 || c == 10 || c == 4; }
-
-// Looked at on each interrupt and system call: a Ctrl-C sends SIGINT to
-// every process that doesn't ignore it, as to a terminal's foreground;
-// other keys wait to be read. Keys are taken up to the end of a line only,
-// so that a Ctrl-C typed after it, for a later program, waits too. A Ctrl-C
-// that ends nothing is read as a key: a shell prompts again.
-fn poll_keys() {
-    var got = false;
+// A sane terminal, as at boot: canonical, echo, signals.
+fn tty_reset() {
     unsafe {
-        while (ahead_len < 256 && key_ready()) {
-            if (ahead_len > 0 && line_end(ahead[ahead_len - 1])) { break; }
-            let c = take_key();
-            if (c == 3 && interrupt_all()) {
-                ahead_len = 0;
-                write_bytes("^C\n".bytes(), TYPED);
-                return;
-            }
-            ahead[ahead_len] = c;
-            ahead_len += 1;
-            got = true;
-        }
+        for (k in (0 as usize)..36) { termios[k] = 0; }
     }
-    if (got) { wake(CH_IO); }
+    set_flag(0, 0x500);                                     // ICRNL | IXON
+    set_flag(4, 0x5);                                       // OPOST | ONLCR
+    set_flag(8, 0xBF);                                      // B38400 | CS8 | CREAD
+    set_flag(12, 0x8A3B);                                   // ISIG ICANON ECHO ECHOE ECHOK ECHOCTL ECHOKE IEXTEN
+    let cc = [17]u8{ 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0 };
+    for (k in (0 as usize)..17) { unsafe { termios[17 + k] = cc[k]; } }
 }
 
-// The line being typed, which read(0) hands out: a terminal in canonical
-// mode, with echo, backspace (a whole UTF-8 character), Ctrl-D for end of
-// file and Ctrl-C. One task reads it at a time.
-var line: [512]u8;
-var line_len: usize;
-var line_pos: usize;
-var console_reader: usize;
+fn tty_echo(s: []u8) {
+    if ((lflag() & ECHO) != 0) { write_bytes(s, TYPED); }
+}
 
-// Reads a line; false at end of file (Ctrl-D on an empty line). Ctrl-C
-// sends SIGINT (interrupt_all); a reader that lives on gets an empty line,
-// so a shell prompts again.
-fn read_line() bool {
+fn inq_push(c: u8) {
     unsafe {
-        line_len = 0;
-        line_pos = 0;
-        while (true) {
-            let c = next_key();
-            if (c == 4) {
-                return line_len > 0;
-            } else if (c == 3) {
-                write_bytes("^C\n".bytes(), TYPED);
-                _ = interrupt_all();
-                check_signals();
-                line[0] = 10;
-                line_len = 1;
-                return true;
-            } else if (c == 13 || c == 10) {
-                put(10, TYPED);
-                line[line_len] = 10;
-                line_len += 1;
-                return true;
-            } else if (c == 8 || c == 127) {
-                if (line_len > 0) {
-                    line_len -= 1;
-                    while (line_len > 0 && (line[line_len] & 0xC0) == 0x80) { line_len -= 1; }
-                    write_bytes("\x08 \x08".bytes(), TYPED);
-                }
-            } else if (c >= 32 || c == 9) {
-                if (line_len < 506) {
-                    line[line_len] = c;
-                    line_len += 1;
-                    put(c, TYPED);
-                }
+        if (inq_len < 1024) {
+            inq[inq_len] = c;
+            inq_len += 1;
+        }
+    }
+}
+
+// Ctrl-C and its kin: the signal for the foreground process group, what
+// was typed and not read gone. A shell that ignores Ctrl-C gets an empty
+// line (canonical mode), to prompt again.
+fn tty_signal(sig: usize, echo: str) {
+    unsafe {
+        if ((lflag() & NOFLSH) == 0) {
+            edit_len = 0;
+            inq_len = 0;
+            ahead_len = 0;
+        }
+    }
+    tty_echo(echo.bytes());
+    let acted = signal_pgrp(unsafe { tty_pgrp }, sig);
+    if (!acted && sig == 2 && (lflag() & ICANON) != 0) { inq_push(10); }
+    wake(CH_IO);
+}
+
+// One typed byte, by the line discipline.
+fn tty_input(byte: u8) {
+    var c = byte;
+    let (i, l) = (iflag(), lflag());
+    if (c == 13) {
+        if ((i & IGNCR) != 0) { return; }
+        if ((i & ICRNL) != 0) { c = 10; }
+    } else if (c == 10 && (i & INLCR) != 0) {
+        c = 13;
+    }
+    if ((l & ISIG) != 0) {
+        if (c == tty_cc(0)) { tty_signal(2, "^C\n"); return; }
+        if (c == tty_cc(1)) { tty_signal(3, "^\\\n"); return; }
+        if (c == tty_cc(10)) { tty_signal(20, "^Z\n"); return; }
+    }
+    unsafe {
+        if ((l & ICANON) == 0) {
+            inq_push(c);
+            if ((c >= 32 || c == 10 || c == 9) && (l & ECHO) != 0) { put(c, TYPED); }
+            wake(CH_IO);
+            return;
+        }
+        if (c == tty_cc(2) || c == 8 || c == 127) {        // erase: a whole UTF-8 character
+            if (edit_len > 0) {
+                edit_len -= 1;
+                while (edit_len > 0 && (edit[edit_len] & 0xC0) == 0x80) { edit_len -= 1; }
+                tty_echo("\x08 \x08".bytes());
             }
+        } else if (c == tty_cc(3) || (c == tty_cc(14) && (l & IEXTEN) != 0)) {   // kill, word erase
+            let word = c == tty_cc(14);
+            while (edit_len > 0 && word && edit[edit_len - 1] == 32) {
+                edit_len -= 1;
+                tty_echo("\x08 \x08".bytes());
+            }
+            while (edit_len > 0 && (!word || edit[edit_len - 1] != 32)) {
+                edit_len -= 1;
+                if ((edit[edit_len] & 0xC0) != 0x80) { tty_echo("\x08 \x08".bytes()); }
+            }
+        } else if (c == tty_cc(4)) {                        // end of file
+            if (edit_len == 0) { inq_eof = true; }
+            for (k in 0..edit_len) { inq_push(edit[k]); }
+            edit_len = 0;
+            wake(CH_IO);
+        } else if (c == 10 || (c != 0 && c == tty_cc(11))) {
+            if ((l & (ECHO | ECHONL)) != 0) { put(10, TYPED); }
+            for (k in 0..edit_len) { inq_push(edit[k]); }
+            inq_push(c);
+            edit_len = 0;
+            wake(CH_IO);
+        } else if (c >= 32 || c == 9) {
+            if (edit_len < 510) {
+                edit[edit_len] = c;
+                edit_len += 1;
+                if ((l & ECHO) != 0) { put(c, TYPED); }
+            }
+        }
+    }
+}
+
+// Keys typed in canonical mode wait here, as typed, until a program reads
+// the console (or polls it): their echo then comes after what the program
+// before wrote, as a transcript reads.
+var ahead: [512]u8;
+var ahead_len: usize;
+
+fn ahead_has_line() bool {
+    unsafe {
+        for (k in 0..ahead_len) {
+            let c = ahead[k];
+            if (c == 10 || c == 13 || c == tty_cc(4)) { return true; }
         }
     }
     return false;
 }
 
-// What is left of the typed line, reading a new line first if none is
-// left; 0 at end of file.
-fn console_read(buf: usize, len: usize) i64 {
+fn is_signal_key(c: u8) bool {
+    return (lflag() & ISIG) != 0 && c != 0 && (c == tty_cc(0) || c == tty_cc(1) || c == tty_cc(10));
+}
+
+// What was typed ahead, through the line discipline.
+fn tty_cook() {
     unsafe {
-        while (console_reader != NONE && console_reader != current) {
-            block(CH_IO);
-            check_signals();
-        }
-        console_reader = current;
-        var n: usize = 0;
-        if (line_pos < line_len || read_line()) {
-            n = min_u(len, line_len - line_pos);
-            for (i in 0..n) { *int_to_ptr[u8](buf + i) = line[line_pos + i]; }
-            line_pos += n;
-        }
-        console_reader = NONE;
-        wake(CH_IO);
-        return n as i64;
+        let n = ahead_len;
+        ahead_len = 0;
+        for (k in 0..n) { tty_input(ahead[k]); }
     }
+}
+
+// Looked at on each interrupt and system call. In canonical mode keys are
+// not taken while a line waits to be read: a Ctrl-C typed after it is for
+// the program that reads it.
+fn poll_keys() {
+    let canonical = (lflag() & ICANON) != 0;
+    if (!canonical && unsafe { ahead_len > 0 }) { tty_cook(); }
+    while (key_ready()) {
+        if (canonical) {
+            if (unsafe { inq_len > 0 || inq_eof || ahead_len >= 510 } || ahead_has_line()) { return; }
+        } else if (unsafe { inq_len >= 1000 }) {
+            return;
+        }
+        let c = take_key();
+        if (!canonical || is_signal_key(c)) {
+            tty_input(c);
+        } else {
+            unsafe {
+                ahead[ahead_len] = c;
+                ahead_len += 1;
+            }
+            wake(CH_IO);
+        }
+    }
+}
+
+// Whether read would have something.
+fn tty_readable() bool {
+    poll_keys();
+    if (ahead_has_line()) {
+        tty_cook();
+        poll_keys();
+    }
+    return unsafe { inq_len > 0 || inq_eof };
+}
+
+// read on the console: in canonical mode a line at most; otherwise what is
+// there, waiting for VMIN bytes or VTIME tenths of a second.
+fn console_read(buf: usize, len: usize, nonblock: bool) i64 {
+    let canonical = (lflag() & ICANON) != 0;
+    let (vmin, vtime) = (tty_cc(6) as usize, tty_cc(5) as u64);
+    var deadline: u64 = 0;
+    if (!canonical && vtime > 0 && vmin == 0) { deadline = nanos() + vtime * 100000000; }
+    while (true) {
+        poll_keys();
+        if (canonical) {
+            tty_cook();
+            poll_keys();
+            tty_cook();
+        }
+        unsafe {
+            if (inq_len > 0 && (canonical || inq_len >= min_u(max_u(vmin, 1), len) || vtime > 0 || vmin == 0)) {
+                var n = min_u(len, inq_len);
+                if (canonical) {
+                    for (k in 0..n) {
+                        if (inq[k] == 10) {
+                            n = k + 1;
+                            break;
+                        }
+                    }
+                }
+                for (k in 0..n) { *int_to_ptr[u8](buf + k) = inq[k]; }
+                for (k in n..inq_len) { inq[k - n] = inq[k]; }
+                inq_len -= n;
+                poll_keys();
+                return n as i64;
+            }
+            if (inq_len == 0 && inq_eof && canonical) {
+                inq_eof = false;
+                return 0;
+            }
+        }
+        if (!canonical && vmin == 0 && (vtime == 0 || nanos() >= deadline)) { return 0; }
+        if (nonblock) { return -EAGAIN; }
+        if (block_until(CH_IO, deadline) && !canonical && vmin == 0) { return 0; }
+        if (interrupted()) { return -ERESTART; }
+    }
+    return 0;
+}
+
+// The kernel monitor's line: read as a program would, by the same rules.
+fn monitor_line(buf: []mut u8) usize {
+    var n: usize = 0;
+    while (n < buf.len()) {
+        var c: u8 = 0;
+        let r = console_read(unsafe { ptr_to_int(ptr_of(mut c)) }, 1, false);
+        if (r <= 0) { return if (n == 0) NONE else n; }
+        buf[n] = c;
+        n += 1;
+        if (c == 10) { return n; }
+    }
+    return n;
 }
 
 // ---- the PS/2 keyboard and keymaps ---------------------------------------------
@@ -633,14 +783,14 @@ let NULL: u8 = 4;
 let FB: u8 = 5;
 let PIDFD: u8 = 6;                      // not a node: a descriptor for a process
 
-let MAX_NODES: usize = 96;
+let MAX_NODES: usize = 256;
 let PATH_MAX: usize = 96;
-var node_path: [9216]u8;                // PATH_MAX bytes each
-var node_len: [96]usize;
-var node_kind: [96]u8;
-var node_parent: [96]usize;
-var node_start: [96]usize;              // a file's bytes, physical
-var node_end: [96]usize;
+var node_path: [24576]u8;               // PATH_MAX bytes each
+var node_len: [256]usize;
+var node_kind: [256]u8;
+var node_parent: [256]usize;
+var node_start: [256]usize;             // a file's bytes, physical
+var node_end: [256]usize;
 var node_count: usize;
 var mods_top: usize;                    // the end of the last module
 var console: usize;
@@ -924,15 +1074,16 @@ struct Proc: Plain {
     cwd: usize;                 // a node
     name: [32]u8;
     name_len: usize;
-    sig_ign: u64;               // signals ignored (bit n - 1 for signal n)
-    sig_caught: u64;            // signals with a handler, which never runs here
+    pgid: usize;                // its process group
+    sid: usize;                 // and session
+    sighand: usize;             // its signal actions (sh_*); 0: none, the kernel monitor's
     clear_tid: usize;           // zeroed, and its futex woken, when the task ends
 }
 
 fn new_proc() Proc {
     return Proc{
         pid = 0, tgid = 0, ppid = NONE, space = 0, fdt = 0, cwd = 0, name = [32]u8{}, name_len = 0,
-        sig_ign = 0, sig_caught = 0, clear_tid = 0,
+        pgid = 0, sid = 0, sighand = 0, clear_tid = 0,
     };
 }
 
@@ -1317,57 +1468,6 @@ fn wake_n(chan: usize, n: usize) usize {
     return woken;
 }
 
-// Whether signal sig ends task k's process: what it does by default,
-// unless the process ignores it or has a handler for it.
-fn ends_task(k: usize, sig: usize) bool {
-    let p = proc_of(k);
-    if (p.pid == 0) { return false; }
-    if (sig == 9) { return true; }
-    if (sig == 17 || sig == 18 || sig == 23 || sig == 28) { return false; }   // CHLD, CONT, URG, WINCH
-    return ((p.sig_ign | p.sig_caught) & bit(sig)) == 0;
-}
-
-// A signal for process tgid, which ends it if it does: each of its tasks
-// ends when it next runs, woken if blocked. Whether it does.
-fn signal_group(tgid: usize, sig: usize) bool {
-    var any = false;
-    for (k in (1 as usize)..MAX_TASKS) {
-        if (!alive(k) || proc_of(k).tgid != tgid || !ends_task(k, sig)) { continue; }
-        unsafe {
-            t_pending[k] |= bit(sig);
-            if (t_state[k] == BLOCKED) { t_state[k] = READY; }
-        }
-        any = true;
-    }
-    return any;
-}
-
-// Ctrl-C: SIGINT for every process that doesn't ignore it; whether any did.
-fn interrupt_all() bool {
-    var any = false;
-    for (k in (1 as usize)..MAX_TASKS) {
-        if (alive(k) && ends_task(k, 2)) {
-            unsafe {
-                t_pending[k] |= bit(2);
-                if (t_state[k] == BLOCKED) { t_state[k] = READY; }
-            }
-            any = true;
-        }
-    }
-    return any;
-}
-
-// Ends the running task if its process is ending, or was sent a signal
-// that ends it.
-fn check_signals() {
-    if (unsafe { t_killed[current] }) { exit_thread(); }
-    let pending = unsafe { t_pending[current] };
-    if (pending == 0) { return; }
-    var sig: usize = 1;
-    while ((pending & bit(sig)) == 0) { sig += 1; }
-    do_exit(SIGNALLED + sig as i64);
-}
-
 // exit_group, or a signal: the process ends with status, all its threads.
 // Never returns.
 fn do_exit(status: i64) {
@@ -1394,8 +1494,9 @@ fn exit_thread() {
             *int_to_ptr[u32](cur.clear_tid) = 0;
             _ = wake_n(futex_chan(cur.space, cur.clear_tid), 1);
         }
-        if (console_reader == me) { console_reader = NONE; }
         release_table(cur.fdt);
+        release_sighand(cur.sighand);
+        cur.sighand = 0;
         cur.fdt = 0;
         t_state[me] = if (pid == tgid) ZOMBIE else DEAD;   // not alive: group_alive leaves it out
         let last = !group_alive(tgid);
@@ -1420,7 +1521,11 @@ fn exit_thread() {
             }
             let leader = find_task(tgid);
             if (leader != NONE && t_state[leader] == ZOMBIE && proc_of(leader).ppid == NONE) { t_state[leader] = DEAD; }
-            if (leader != NONE) { wake(CH_CHILD + proc_of(leader).ppid); }
+            if (leader != NONE) {
+                let parent = proc_of(leader).ppid;
+                wake(CH_CHILD + parent);
+                if (parent != NONE && parent != 0) { _ = send_signal(parent, 17); }   // SIGCHLD
+            }
             wake(CH_IO);                                    // its pidfds
         }
     }
@@ -1445,13 +1550,14 @@ fn find_child(pid: i64) usize {
 }
 
 // Waits for a child to end, unless nohang: its task, MAX_TASKS if none has
-// ended (nohang), NONE if there is no such child.
+// ended (nohang), NONE if there is no such child, INTERRUPTED for a signal.
+let INTERRUPTED: usize = 0xFFFFFFFE;
 fn wait_child(pid: i64, nohang: bool) usize {
     while (true) {
         let k = find_child(pid);
         if (k != MAX_TASKS || nohang) { return k; }
         block(CH_CHILD + unsafe { cur.tgid });
-        check_signals();
+        if (interrupted()) { return INTERRUPTED; }
     }
     return NONE;
 }
@@ -1570,17 +1676,23 @@ fn run(node: usize, cwd: usize, text: []u8, starts: []usize, lens: []usize, argc
     }
     p.tgid = p.pid;
     p.ppid = 0;
+    p.pgid = p.pid;
+    p.sid = p.pid;
+    p.sighand = new_sighand();
     p.cwd = cwd;
     p.space = space;
     p.fdt = table;
     set_name(mut p, node);
     fresh_frame(task_frame(k), l.entry, l.sp);
     start_task(k, p);
+    tty_reset();
     unsafe {
-        line_len = 0;
-        line_pos = 0;
+        umask_now = 0x12;
+        tty_pgrp = p.pid;
+        t_blocked[k] = 0;
     }
-    let child = wait_child(p.pid as i64, false);
+    var child = INTERRUPTED;
+    while (child == INTERRUPTED) { child = wait_child(p.pid as i64, false); }
     let status = unsafe { t_status[child] };
     free_task(child);
     return status;
@@ -1640,6 +1752,18 @@ fn sys_clone(frame: usize, flags: usize, stack: usize, parent_tid: usize, child_
                 return -EMFILE;
             }
         }
+        if ((flags & CLONE_SIGHAND) != 0) {
+            sh_refs[cur.sighand] += 1;
+        } else {
+            child.sighand = copy_sighand(cur.sighand);
+            if (child.sighand == NONE) {
+                release_table(child.fdt);
+                release_space(child.space);
+                free_task(k);
+                return -EAGAIN;
+            }
+        }
+        t_blocked[k] = t_blocked[current];
         next_pid += 1;
         child.pid = next_pid;
         if (thread) {
@@ -1749,7 +1873,18 @@ fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
         let old = cur.space;
         cur.space = s;
         set_name(mut cur, node);
-        cur.sig_caught = 0;                                 // handlers are gone with the old program
+        if (sh_refs[cur.sighand] > 1) {                    // its own actions from now on
+            let h = copy_sighand(cur.sighand);
+            if (h != NONE) {
+                release_sighand(cur.sighand);
+                cur.sighand = h;
+            }
+        }
+        for (sig in 0..(64 as usize)) {                     // handlers are gone with the old program
+            let slot = cur.sighand * 64 + sig;
+            if (sh_handler[slot] > 1) { sh_handler[slot] = 0; }
+            sh_flags[slot] = 0;
+        }
         cur.clear_tid = 0;
         write_cr3(l.root);
         release_space(old);
@@ -1775,6 +1910,7 @@ fn wait_status(status: i64) u32 {
 
 fn sys_wait4(pid_in: usize, wstatus: usize, options: usize, rusage: usize) i64 {
     let k = wait_child(sign32(pid_in), (options & 1) != 0);         // WNOHANG
+    if (k == INTERRUPTED) { return -ERESTART; }
     if (k == NONE) { return -ECHILD; }
     if (k == MAX_TASKS) { return 0; }
     let pid = proc_of(k).tgid;
@@ -1798,6 +1934,7 @@ fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
     if (idtype > 1) { return -EINVAL; }
     if (info != 0 && !user_ok(info, 128, true)) { return -EFAULT; }
     let k = wait_child(pid, (options & 1) != 0);
+    if (k == INTERRUPTED) { return -ERESTART; }
     if (k == NONE) { return -ECHILD; }
     if (info != 0) {
         unsafe {
@@ -1815,26 +1952,29 @@ fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
     return 0;
 }
 
-// kill: pid > 0 names a process; 0 and the others mean this one. A
-// process that has ended but not been waited for takes it, and nothing
-// happens.
+// kill: pid > 0 names a process, 0 the caller's process group, -1 every
+// process but the caller, less than -1 a process group.
 fn sys_kill(pid_in: usize, signal: usize) i64 {
     let pid = sign32(pid_in);
     let sig = signal & 0xFFFFFFFF;
     if (sig > 64) { return -EINVAL; }
-    let tgid = if (pid > 0) pid as usize else unsafe { cur.tgid };
     var exists = false;
     for (k in (1 as usize)..MAX_TASKS) {
-        let s = unsafe { t_state[k] };
-        if (s != FREE && s != DEAD && proc_of(k).tgid == tgid) { exists = true; }
+        let st = unsafe { t_state[k] };
+        if (st == FREE || st == DEAD) { continue; }
+        let p = proc_of(k);
+        let hit = if (pid > 0) p.tgid as i64 == pid
+                  else if (pid == 0) p.pgid == unsafe { cur.pgid }
+                  else if (pid == -1) p.tgid != unsafe { cur.tgid }
+                  else p.pgid as i64 == -pid;
+        if (!hit) { continue; }
+        exists = true;
+        if (sig != 0 && alive(k) && p.pid == p.tgid) { _ = send_signal(p.tgid, sig); }
     }
     if (!exists) { return -ESRCH; }
-    if (sig != 0) { _ = signal_group(tgid, sig); }
-    check_signals();
     return 0;
 }
 
-// tkill: a thread's id, for its process.
 fn sys_set_tid_address(at: usize) i64 {
     unsafe {
         cur.clear_tid = at;
@@ -1844,47 +1984,464 @@ fn sys_set_tid_address(at: usize) i64 {
 
 fn sys_tkill(tid: usize, signal: usize) i64 {
     let k = find_task(tid & 0xFFFFFFFF);
+    let sig = signal & 0xFFFFFFFF;
     if (k == NONE) { return -ESRCH; }
-    return sys_kill(proc_of(k).tgid, signal);
+    if (sig > 64) { return -EINVAL; }
+    if (sig != 0 && alive(k) && acts(k, sig)) { post(k, sig); }
+    return 0;
+}
+
+// ---- signals ----------------------------------------------------------------------
+
+// Linux's signals: each process has a table of actions (shared by its
+// threads, copied by fork; execve puts handlers back to the default); each
+// thread a mask of blocked signals and the signals pending for it. A
+// signal for a process goes to a thread that doesn't block it. On the way
+// back to the program (from a system call or an interrupt), a pending
+// signal that isn't blocked does what its action says: nothing, the
+// default (ending the process; the stop signals do nothing, as nothing
+// stops here), or a handler, called on the program's stack with an
+// rt_sigframe as Linux builds it, from which rt_sigreturn puts everything
+// back. A blocking system call that a handler interrupts returns EINTR,
+// or starts again after it with SA_RESTART.
+let EINTR: i64 = 4;
+let ERESTART: i64 = 512;                // within the kernel: EINTR, or start again
+let SA_RESTART: u64 = 0x10000000;
+let SA_NODEFER: u64 = 0x40000000;
+let SA_RESETHAND: u64 = 0x80000000;
+let CLONE_SIGHAND: usize = 0x800;
+let CH_SIGWAIT: usize = 4;              // sigsuspend: woken by a signal only
+
+let MAX_SIGHAND: usize = 40;
+var sh_refs: [40]usize;
+var sh_handler: [2560]u64;              // [table][signal - 1]
+var sh_flags: [2560]u64;
+var sh_restorer: [2560]u64;
+var sh_mask: [2560]u64;
+
+var t_blocked: [32]u64;
+var t_saved_mask: [32]u64;              // the mask to go back to after sigsuspend's handler
+var t_has_saved: [32]bool;
+var t_fault_addr: [32]u64;              // for SIGSEGV's siginfo
+
+fn unblockable() u64 { return bit(9) | bit(19); }
+
+fn new_sighand() usize {
+    for (h in (1 as usize)..MAX_SIGHAND) {
+        unsafe {
+            if (sh_refs[h] != 0) { continue; }
+            sh_refs[h] = 1;
+            for (s in 0..(64 as usize)) {
+                sh_handler[h * 64 + s] = 0;
+                sh_flags[h * 64 + s] = 0;
+                sh_restorer[h * 64 + s] = 0;
+                sh_mask[h * 64 + s] = 0;
+            }
+            return h;
+        }
+    }
+    return NONE;
+}
+
+fn copy_sighand(from: usize) usize {
+    let h = new_sighand();
+    if (h == NONE) { return NONE; }
+    for (s in 0..(64 as usize)) {
+        unsafe {
+            sh_handler[h * 64 + s] = sh_handler[from * 64 + s];
+            sh_flags[h * 64 + s] = sh_flags[from * 64 + s];
+            sh_restorer[h * 64 + s] = sh_restorer[from * 64 + s];
+            sh_mask[h * 64 + s] = sh_mask[from * 64 + s];
+        }
+    }
+    return h;
+}
+
+fn release_sighand(h: usize) {
+    if (h == 0) { return; }
+    unsafe { sh_refs[h] -= 1; }
+}
+
+fn handler_of(k: usize, sig: usize) u64 { return unsafe { sh_handler[proc_of(k).sighand * 64 + sig - 1] }; }
+
+// What a signal does by default when that is nothing: SIGCHLD, SIGCONT,
+// SIGURG, SIGWINCH, and the stop signals, as nothing stops here.
+fn default_ignores(sig: usize) bool {
+    return sig == 17 || sig == 18 || sig == 23 || sig == 28 || (sig >= 19 && sig <= 22);
+}
+
+// Whether sig would do anything to task k's process.
+fn acts(k: usize, sig: usize) bool {
+    if (sig == 9) { return true; }
+    if (proc_of(k).pid == 0) { return false; }
+    let h = handler_of(k, sig);
+    return h != 1 && !(h == 0 && default_ignores(sig));
+}
+
+fn post(k: usize, sig: usize) {
+    unsafe {
+        t_pending[k] |= bit(sig);
+        if (t_state[k] == BLOCKED) { t_state[k] = READY; }
+    }
+}
+
+// A signal for process tgid: whether it does anything.
+fn send_signal(tgid: usize, sig: usize) bool {
+    var first = NONE;
+    var target = NONE;
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (!alive(k) || proc_of(k).tgid != tgid) { continue; }
+        if (first == NONE) { first = k; }
+        if (target == NONE && (unsafe { t_blocked[k] } & bit(sig)) == 0) { target = k; }
+    }
+    if (first == NONE || !acts(first, sig)) { return false; }
+    post(if (target == NONE) first else target, sig);
+    return true;
+}
+
+// A signal for every process of process group pgid: whether it does
+// anything to any.
+fn signal_pgrp(pgid: usize, sig: usize) bool {
+    var any = false;
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (!alive(k) || proc_of(k).pgid != pgid) { continue; }
+        let tgid = proc_of(k).tgid;
+        var seen = false;
+        for (j in (1 as usize)..k) {
+            if (alive(j) && proc_of(j).tgid == tgid) { seen = true; }
+        }
+        if (!seen && send_signal(tgid, sig)) { any = true; }
+    }
+    return any;
+}
+
+// Ends the running task if its process is ending, or if a signal that it
+// doesn't block ends it; drops the pending signals that do nothing.
+fn check_signals() {
+    let me = unsafe { current };
+    if (unsafe { t_killed[me] }) { exit_thread(); }
+    let pending = unsafe { t_pending[me] & ~(t_blocked[me] & ~unblockable()) };
+    if (pending == 0) { return; }
+    for (sig in (1 as usize)..65) {
+        if ((pending & bit(sig)) == 0) { continue; }
+        let h = handler_of(me, sig);
+        if (sig != 9 && (h == 1 || (h == 0 && default_ignores(sig)))) {
+            unsafe { t_pending[me] &= ~bit(sig); }
+        } else if (h == 0 || sig == 9) {
+            do_exit(SIGNALLED + sig as i64);
+        }
+    }
+}
+
+// Whether a handler waits to run: a blocking system call then gives up.
+fn interrupted() bool {
+    check_signals();
+    return unsafe { (t_pending[current] & ~t_blocked[current]) != 0 };
+}
+
+// The program's registers, as the sigcontext of a signal frame has them.
+struct UCtx: Plain {
+    r8: u64; r9: u64; r10: u64; r11: u64; r12: u64; r13: u64; r14: u64; r15: u64;
+    rdi: u64; rsi: u64; rbp: u64; rbx: u64; rdx: u64; rax: u64; rcx: u64; rsp: u64;
+    rip: u64; rflags: u64;
+}
+
+var full_pending: bool;                 // the system call returns with every register, through iretq
+var full_rcx: u64;
+var full_r11: u64;
+
+fn copy_words(dst: usize, src: usize, n: usize) {
+    for (i in 0..n) { unsafe { *int_to_ptr[u64](dst + 8 * i) = *int_to_ptr[u64](src + 8 * i); } }
+}
+
+fn from_sysframe(frame: usize) UCtx {
+    unsafe {
+        let f = *int_to_ptr[SysFrame](frame);
+        return UCtx{
+            r8 = f.r8, r9 = f.r9, r10 = f.r10, r11 = if (full_pending) full_r11 else f.rflags,
+            r12 = f.r12, r13 = f.r13, r14 = f.r14, r15 = f.r15, rdi = f.rdi, rsi = f.rsi, rbp = f.rbp,
+            rbx = f.rbx, rdx = f.rdx, rax = f.rax, rcx = if (full_pending) full_rcx else f.rip,
+            rsp = f.rsp, rip = f.rip, rflags = f.rflags,
+        };
+    }
+}
+
+fn to_sysframe(frame: usize, c: UCtx, full: bool) {
+    unsafe {
+        *int_to_ptr[SysFrame](frame) = SysFrame{
+            r15 = c.r15, r14 = c.r14, r13 = c.r13, r12 = c.r12, rbp = c.rbp, rbx = c.rbx,
+            r9 = c.r9, r8 = c.r8, r10 = c.r10, rdx = c.rdx, rsi = c.rsi, rdi = c.rdi,
+            rax = c.rax, rip = c.rip, rflags = c.rflags, rsp = c.rsp,
+        };
+        if (full) {
+            full_pending = true;
+            full_rcx = c.rcx;
+            full_r11 = c.r11;
+            set_full_return(c.rcx, c.r11);
+        }
+    }
+}
+
+fn from_intframe(frame: usize) UCtx {
+    unsafe {
+        let f = *int_to_ptr[IntFrame](frame);
+        return UCtx{
+            r8 = f.r8, r9 = f.r9, r10 = f.r10, r11 = f.r11, r12 = f.r12, r13 = f.r13, r14 = f.r14,
+            r15 = f.r15, rdi = f.rdi, rsi = f.rsi, rbp = f.rbp, rbx = f.rbx, rdx = f.rdx, rax = f.rax,
+            rcx = f.rcx, rsp = f.rsp, rip = f.rip, rflags = f.rflags,
+        };
+    }
+}
+
+fn to_intframe(frame: usize, c: UCtx) {
+    unsafe {
+        let f = int_to_ptr[IntFrame](frame);
+        (*f).r8 = c.r8; (*f).r9 = c.r9; (*f).r10 = c.r10; (*f).r11 = c.r11; (*f).r12 = c.r12;
+        (*f).r13 = c.r13; (*f).r14 = c.r14; (*f).r15 = c.r15; (*f).rdi = c.rdi; (*f).rsi = c.rsi;
+        (*f).rbp = c.rbp; (*f).rbx = c.rbx; (*f).rdx = c.rdx; (*f).rax = c.rax; (*f).rcx = c.rcx;
+        (*f).rsp = c.rsp; (*f).rip = c.rip; (*f).rflags = c.rflags;
+    }
+}
+
+// On the way back to the program whose registers are c (its FPU state at
+// fx): the next pending signal that isn't blocked, if any; a system call
+// that gave up for one (restarting, number nr) starts again or returns
+// EINTR. Whether c changed.
+fn deliver(c: mut UCtx, fx: usize, nr: u64, restarting: bool) bool {
+    check_signals();
+    let me = unsafe { current };
+    let pending = unsafe { t_pending[me] & ~t_blocked[me] };
+    if (pending == 0) {
+        unsafe {
+            if (t_has_saved[me]) {
+                t_blocked[me] = t_saved_mask[me];
+                t_has_saved[me] = false;
+            }
+        }
+        if (restarting) {
+            c.rip -= 2;
+            c.rax = nr;
+            return true;
+        }
+        return false;
+    }
+    var sig: usize = 1;
+    while ((pending & bit(sig)) == 0) { sig += 1; }
+    let slot = unsafe { cur.sighand } * 64 + sig - 1;
+    let (handler, flags, restorer, mask) = unsafe { (sh_handler[slot], sh_flags[slot], sh_restorer[slot], sh_mask[slot]) };
+    unsafe { t_pending[me] &= ~bit(sig); }
+    if (restarting) {
+        if ((flags & SA_RESTART) != 0) {
+            c.rip -= 2;
+            c.rax = nr;
+        } else {
+            c.rax = unsafe { bitcast[u64](-EINTR) };
+        }
+    }
+    let old_mask = unsafe { if (t_has_saved[me]) t_saved_mask[me] else t_blocked[me] };
+    unsafe { t_has_saved[me] = false; }
+    // The frame: the return address (sa_restorer, which calls rt_sigreturn),
+    // the ucontext, the siginfo; the FPU state below the red zone above it.
+    let fp = ((c.rsp as usize) - 128 - 512) & ~(63 as usize);
+    let frame = ((fp - 440) & ~(15 as usize)) - 8;
+    if (!user_ok(frame, fp + 512 - frame, true)) {
+        say_name();
+        say(": no stack for a signal handler\n");
+        do_exit(SIGNALLED + 11);
+    }
+    let uc = frame + 8;
+    let mc = uc + 40;
+    let info = frame + 312;
+    unsafe {
+        for (i in (0 as usize)..55) { *int_to_ptr[u64](frame + 8 * i) = 0; }
+        *int_to_ptr[u64](frame) = restorer;
+        *int_to_ptr[u32](uc + 24) = 2;                      // uc_stack.ss_flags: SS_DISABLE
+        *int_to_ptr[UCtx](mc) = c;
+        *int_to_ptr[u16](mc + 144) = 0x23;                  // cs
+        *int_to_ptr[u16](mc + 150) = 0x1B;                  // ss
+        *int_to_ptr[u64](mc + 168) = old_mask;
+        *int_to_ptr[u64](mc + 176) = t_fault_addr[me];
+        *int_to_ptr[u64](mc + 184) = fp as u64;
+        *int_to_ptr[u64](uc + 296) = old_mask;
+        *int_to_ptr[i32](info) = sig as i32;
+        if (sig == 11 || sig == 7 || sig == 4 || sig == 8) {
+            *int_to_ptr[i32](info + 8) = 1;                 // SEGV_MAPERR and the like
+            *int_to_ptr[u64](info + 16) = t_fault_addr[me];
+        }
+        copy_words(fp, fx, 64);
+        t_blocked[me] |= mask;
+        if ((flags & SA_NODEFER) == 0) { t_blocked[me] |= bit(sig); }
+        t_blocked[me] &= ~unblockable();
+        if ((flags & SA_RESETHAND) != 0) {
+            sh_handler[slot] = 0;
+            sh_flags[slot] = 0;
+        }
+    }
+    c.rsp = frame as u64;
+    c.rip = handler;
+    c.rdi = sig as u64;
+    c.rsi = info as u64;
+    c.rdx = uc as u64;
+    c.rax = 0;
+    c.rflags &= ~(0x500 as u64);                            // DF, TF
+    return true;
+}
+
+// The end of a system call: signals, and its restart.
+fn syscall_signals(frame: usize, nr: u64, restarting: bool) {
+    let me = unsafe { current };
+    if (!restarting && unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] }) { return; }
+    var c = from_sysframe(frame);
+    if (deliver(mut c, frame - 520, nr, restarting)) { to_sysframe(frame, c, unsafe { full_pending }); }
+}
+
+// The end of an interrupt or exception in a program: signals.
+fn interrupt_signals(frame: usize) {
+    let me = unsafe { current };
+    if (unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] }) { return; }
+    var c = from_intframe(frame);
+    if (deliver(mut c, (frame & ~(15 as usize)) - 512, 0, false)) { to_intframe(frame, c); }
+}
+
+// rt_sigreturn: everything back from the frame, whose ucontext is where
+// the stack is now (the handler's ret took the return address).
+fn sys_sigreturn(frame: usize) i64 {
+    let uc = unsafe { (*int_to_ptr[SysFrame](frame)).rsp } as usize;
+    if (!user_ok(uc, 304, false)) {
+        say_name();
+        say(": bad signal frame\n");
+        do_exit(SIGNALLED + 11);
+    }
+    var c = unsafe { *int_to_ptr[UCtx](uc + 40) };
+    c.rflags = (c.rflags & 0x40DD5) | 0x202;                // what a program may set; interrupts on
+    let fp = unsafe { *int_to_ptr[u64](uc + 40 + 184) } as usize;
+    unsafe {
+        if (fp != 0 && user_ok(fp, 512, false)) {
+            copy_words(frame - 520, fp, 64);
+            *int_to_ptr[u32](frame - 520 + 24) &= 0xFFBF;   // MXCSR: no reserved bits for fxrstor to fault on
+        }
+        t_blocked[current] = *int_to_ptr[u64](uc + 296) & ~unblockable();
+    }
+    to_sysframe(frame, c, true);
+    return unsafe { bitcast[i64](c.rax) };
 }
 
 fn sys_sigaction(signal: usize, act: usize, old: usize) i64 {
     let sig = signal & 0xFFFFFFFF;
     if (sig == 0 || sig > 64) { return -EINVAL; }
+    let slot = unsafe { cur.sighand } * 64 + sig - 1;
     unsafe {
         if (old != 0) {
             if (!user_ok(old, 32, true)) { return -EFAULT; }
-            for (k in (0 as usize)..4) { *int_to_ptr[u64](old + 8 * k) = 0; }
-            if ((cur.sig_ign & bit(sig)) != 0) { *int_to_ptr[u64](old) = 1; }   // SIG_IGN
+            *int_to_ptr[u64](old) = sh_handler[slot];
+            *int_to_ptr[u64](old + 8) = sh_flags[slot];
+            *int_to_ptr[u64](old + 16) = sh_restorer[slot];
+            *int_to_ptr[u64](old + 24) = sh_mask[slot];
         }
         if (act != 0) {
             if (sig == 9 || sig == 19) { return -EINVAL; }
-            if (!user_ok(act, 8, false)) { return -EFAULT; }
-            let handler = *int_to_ptr[u64](act);
-            cur.sig_ign &= ~bit(sig);
-            cur.sig_caught &= ~bit(sig);
-            if (handler == 1) {
-                cur.sig_ign |= bit(sig);
-            } else if (handler != 0) {
-                cur.sig_caught |= bit(sig);
-            }
-            for (k in (1 as usize)..MAX_TASKS) {           // the process's, for all its threads
-                if (k != current && t_state[k] != FREE && t_proc[k].tgid == cur.tgid) {
-                    t_proc[k].sig_ign = cur.sig_ign;
-                    t_proc[k].sig_caught = cur.sig_caught;
-                }
-            }
+            if (!user_ok(act, 32, false)) { return -EFAULT; }
+            sh_handler[slot] = *int_to_ptr[u64](act);
+            sh_flags[slot] = *int_to_ptr[u64](act + 8);
+            sh_restorer[slot] = *int_to_ptr[u64](act + 16);
+            sh_mask[slot] = *int_to_ptr[u64](act + 24);
         }
     }
     return 0;
 }
 
-fn sys_sigprocmask(old: usize) i64 {
-    if (old != 0) {
-        if (!user_ok(old, 8, true)) { return -EFAULT; }
-        unsafe { *int_to_ptr[u64](old) = 0; }               // nothing blocked
+fn sys_sigprocmask(how: usize, set: usize, old: usize) i64 {
+    let me = unsafe { current };
+    unsafe {
+        if (old != 0) {
+            if (!user_ok(old, 8, true)) { return -EFAULT; }
+            *int_to_ptr[u64](old) = t_blocked[me];
+        }
+        if (set != 0) {
+            if (!user_ok(set, 8, false)) { return -EFAULT; }
+            let v = *int_to_ptr[u64](set);
+            if (how == 0) {
+                t_blocked[me] |= v;
+            } else if (how == 1) {
+                t_blocked[me] &= ~v;
+            } else if (how == 2) {
+                t_blocked[me] = v;
+            } else {
+                return -EINVAL;
+            }
+            t_blocked[me] &= ~unblockable();
+        }
     }
     return 0;
+}
+
+fn sys_sigpending(set: usize) i64 {
+    if (!user_ok(set, 8, true)) { return -EFAULT; }
+    unsafe { *int_to_ptr[u64](set) = t_pending[current] & t_blocked[current]; }
+    return 0;
+}
+
+// Waits for a handler to run, with the mask at mask meanwhile.
+fn sys_sigsuspend(mask: usize) i64 {
+    if (!user_ok(mask, 8, false)) { return -EFAULT; }
+    let me = unsafe { current };
+    unsafe {
+        t_saved_mask[me] = t_blocked[me];
+        t_has_saved[me] = true;
+        t_blocked[me] = *int_to_ptr[u64](mask) & ~unblockable();
+    }
+    while (!interrupted()) { block(CH_SIGWAIT); }
+    return -EINTR;
+}
+
+// ---- process groups ----------------------------------------------------------------
+
+fn set_group_field(tgid: usize, pgid: usize, sid: usize) {
+    for (k in (1 as usize)..MAX_TASKS) {
+        unsafe {
+            if (t_state[k] == FREE || proc_of(k).tgid != tgid) { continue; }
+            if (k == current) {
+                cur.pgid = pgid;
+                if (sid != NONE) { cur.sid = sid; }
+            } else {
+                t_proc[k].pgid = pgid;
+                if (sid != NONE) { t_proc[k].sid = sid; }
+            }
+        }
+    }
+}
+
+fn sys_setpgid(pid_in: usize, pgid_in: usize) i64 {
+    let pid = (pid_in & 0xFFFFFFFF) as usize;
+    let target = if (pid == 0) unsafe { cur.tgid } else pid;
+    let k = find_task(target);
+    if (k == NONE || proc_of(k).tgid != target) { return -ESRCH; }
+    if (target != unsafe { cur.tgid } && proc_of(k).ppid != unsafe { cur.tgid }) { return -ESRCH; }
+    let pg = (pgid_in & 0xFFFFFFFF) as usize;
+    set_group_field(target, if (pg == 0) target else pg, NONE);
+    return 0;
+}
+
+fn sys_getpgid(pid_in: usize) i64 {
+    let pid = (pid_in & 0xFFFFFFFF) as usize;
+    if (pid == 0) { return unsafe { cur.pgid } as i64; }
+    let k = find_task(pid);
+    if (k == NONE) { return -ESRCH; }
+    return proc_of(k).pgid as i64;
+}
+
+fn sys_getsid(pid_in: usize) i64 {
+    let pid = (pid_in & 0xFFFFFFFF) as usize;
+    if (pid == 0) { return unsafe { cur.sid } as i64; }
+    let k = find_task(pid);
+    if (k == NONE) { return -ESRCH; }
+    return proc_of(k).sid as i64;
+}
+
+fn sys_setsid() i64 {
+    let tgid = unsafe { cur.tgid };
+    set_group_field(tgid, tgid, tgid);
+    return tgid as i64;
 }
 
 // ---- the timer ------------------------------------------------------------------
@@ -1947,11 +2504,12 @@ fn interrupt(vector: u64, from_user: bool) {
 }
 
 // Sleeps until the clock reads until, in nanoseconds since boot.
-fn sleep_until(until: u64) {
+fn sleep_until(until: u64) bool {
     while (nanos() < until) {
         _ = block_until(CH_SLEEP, until);
-        check_signals();
+        if (interrupted()) { return false; }
     }
+    return true;
 }
 
 // ---- system calls -----------------------------------------------------------
@@ -1960,6 +2518,7 @@ let AT_FDCWD: usize = 0xFFFFFF9C;      // -100, as the low 32 bits of a register
 
 @export("ksyscall")
 fn ksyscall(frame: usize) {
+    unsafe { full_pending = false; }
     poll_keys();
     check_signals();
     let f = unsafe { int_to_ptr[SysFrame](frame) };
@@ -1988,18 +2547,23 @@ fn ksyscall(frame: usize) {
         11 => sys_munmap(a, b),
         12 => sys_brk(a) as i64,
         13 => sys_sigaction(a, b, c),
-        14 => sys_sigprocmask(c),
+        14 => sys_sigprocmask(a, b, c),
+        15 => sys_sigreturn(frame),
         16 => sys_ioctl(a, b, c),
         17 => sys_pread(a, b, c, d),
         19 => sys_readv(a, b, c),
         20 => sys_writev(a, b, c),
         21 => sys_access(AT_FDCWD, a),
         22 => sys_pipe2(a, 0),
+        23 => sys_select(a, b, c, d, deadline_tv(e)),
         24 => {                                             // sched_yield
             schedule();
             0
         },
         28 => 0,                                            // madvise
+        36, 38 => 0,                                        // getitimer, setitimer: no timers
+        37 => 0,                                            // alarm
+        41 => -EAFNOSUPPORT,                                // socket: no network
         32 => sys_dup(a, 0, false),
         33 => sys_dup2(a, b, 0),
         35 => sys_nanosleep(a),
@@ -2030,9 +2594,23 @@ fn ksyscall(frame: usize) {
         267 => sys_readlink(a, b),
         96 => sys_gettimeofday(a),
         102, 104, 107, 108 => 0,                            // the ids: root
-        109 => 0,                                           // setpgid
+        95 => sys_umask(a),
+        97 => sys_prlimit(0, a, 0, b),                      // getrlimit
+        98 => sys_getrusage(b),
+        100 => sys_times(a),
+        109 => sys_setpgid(a, b),
+        115 => 0,                                           // getgroups: none
+        116, 117, 119 => 0,                                 // setgroups, setresuid, setresgid
+        118, 120 => sys_getres(a, b, c),                    // getresuid, getresgid: root
+        127 => sys_sigpending(a),
+        130 => sys_sigsuspend(a),
+        157 => -EINVAL,                                     // prctl
+        160 => 0,                                           // setrlimit
         110 => unsafe { cur.ppid } as i64,                  // getppid
-        111, 112, 121, 124 => unsafe { cur.tgid } as i64,   // getpgrp, setsid, getpgid, getsid
+        111 => unsafe { cur.pgid } as i64,                  // getpgrp
+        112 => sys_setsid(),
+        121 => sys_getpgid(a),
+        124 => sys_getsid(a),
         131 => 0,                                           // sigaltstack
         158 => sys_arch_prctl(a, b),
         201 => sys_time(a),
@@ -2049,12 +2627,14 @@ fn ksyscall(frame: usize) {
         257 => sys_openat(a, b, c),
         262 => sys_newfstatat(a, b, c, d),
         269, 439 => sys_access(a, b),                       // faccessat(2)
+        270 => sys_select(a, b, c, d, deadline_ts(e)),      // pselect6
         271 => sys_poll(a, b, deadline_ts(c)),              // ppoll
         291 => sys_epoll_create(a),
         293 => sys_pipe2(a, b),
         273 => 0,                                           // set_robust_list
         292 => sys_dup2(a, b, c),                           // dup3
-        302, 334, 435 => -ENOSYS,                           // prlimit64, rseq, clone3: glibc does without
+        302 => sys_prlimit(a, b, c, d),
+        334, 435 => -ENOSYS,                                // rseq, clone3: glibc does without
         318 => sys_getrandom(a, b),
         434 => sys_pidfd_open(a, b),
         441 => sys_epoll_wait(a, b, c, deadline_ts(d)),     // epoll_pwait2
@@ -2067,7 +2647,8 @@ fn ksyscall(frame: usize) {
             -ENOSYS
         },
     };
-    unsafe { (*f).rax = bitcast[u64](result); }          // -errno, as Linux returns it
+    let restarting = result == -ERESTART;
+    unsafe { (*f).rax = bitcast[u64](if (restarting) -EINTR else result); }   // -errno, as Linux returns it
     if (unsafe { tracing }) {
         say("[");
         say_u64(unsafe { cur.pid } as u64);
@@ -2095,7 +2676,7 @@ fn ksyscall(frame: usize) {
         }
         say("]\n");
     }
-    check_signals();
+    syscall_signals(frame, nr, restarting);
 }
 
 // ---- descriptors --------------------------------------------------------------
@@ -2198,7 +2779,7 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
     if (kind == PIPE_R) { return pipe_read(f, buf, len); }
     if (kind != CONSOLE) { return -EINVAL; }
     if (len == 0) { return 0; }
-    return console_read(buf, len);
+    return console_read(buf, len, unsafe { (f_flags[f] & O_NONBLOCK) != 0 });
 }
 
 fn sys_readv(fd: usize, iov: usize, count: usize) i64 {
@@ -2207,7 +2788,7 @@ fn sys_readv(fd: usize, iov: usize, count: usize) i64 {
     for (i in 0..count) {
         let (buf, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
         if (len == 0) { continue; }
-        if (total > 0 && (kind_of(fd) == PIPE_R || (kind_of(fd) == CONSOLE && unsafe { line_pos == line_len }))) { break; }   // only what is there
+        if (total > 0 && (kind_of(fd) == PIPE_R || kind_of(fd) == CONSOLE)) { break; }   // only what is there
         let r = sys_read(fd, buf, len);
         if (r < 0) { return if (total > 0) total else r; }
         if (r == 0) { break; }
@@ -2389,7 +2970,7 @@ fn pipe_read(f: usize, buf: usize, len: usize) i64 {
             if ((f_flags[f] & O_NONBLOCK) != 0) { return -EAGAIN; }
         }
         block(CH_IO);
-        check_signals();
+        if (interrupted()) { return -ERESTART; }
     }
     return 0;
 }
@@ -2402,7 +2983,7 @@ fn pipe_write(f: usize, buf: usize, len: usize) i64 {
     while (done < len) {
         unsafe {
             if (p_readers[p] == 0) {
-                _ = signal_group(cur.tgid, 13);
+                if (acts(current, 13)) { post(current, 13); }
                 check_signals();
                 return if (done > 0) done as i64 else -EPIPE;
             }
@@ -2419,7 +3000,7 @@ fn pipe_write(f: usize, buf: usize, len: usize) i64 {
             if ((f_flags[f] & O_NONBLOCK) != 0) { return if (done > 0) done as i64 else -EAGAIN; }
         }
         block(CH_IO);
-        check_signals();
+        if (interrupted()) { return if (done > 0) done as i64 else -ERESTART; }
     }
     return done as i64;
 }
@@ -2434,8 +3015,8 @@ let POLLNVAL: u32 = 0x20;
 let POLLRDHUP: u32 = 0x2000;
 let FOREVER: u64 = 0xFFFFFFFFFFFFFFFF;
 
-// What open file f is ready for, as poll and epoll say it: the console
-// and files always; a pipe when there is something in it or room, and
+// What open file f is ready for, as poll and epoll say it: files always,
+// the console when something typed can be read; a pipe when there is something in it or room, and
 // the hang-up of its other end; a pidfd once its process has ended.
 fn ready_mask(f: usize) u32 {
     unsafe {
@@ -2456,6 +3037,7 @@ fn ready_mask(f: usize) u32 {
         }
         if (kind == PIDFD) { return if (group_alive(f_obj[f])) 0 else POLLIN; }
         if (kind == EPOLL) { return 0; }
+        if (kind == CONSOLE) { return if (tty_readable()) POLLIN | POLLOUT else POLLOUT; }
         return POLLIN | POLLOUT;
     }
 }
@@ -2476,14 +3058,14 @@ fn deadline_ts(ts: usize) u64 {
     return if (ns == 0) 0 else nanos() + ns;
 }
 
-// Waits for something to happen to a descriptor, until the deadline;
-// false once it has passed.
-fn wait_io(deadline: u64) bool {
-    if (deadline == 0) { return false; }
-    if (deadline != FOREVER && nanos() >= deadline) { return false; }
+// Waits for something to happen to a descriptor, until the deadline: 1 to
+// look again, 0 once the deadline has passed, -EINTR for a signal.
+fn wait_io(deadline: u64) i64 {
+    if (deadline == 0) { return 0; }
+    if (deadline != FOREVER && nanos() >= deadline) { return 0; }
     _ = block_until(CH_IO, if (deadline == FOREVER) 0 else deadline);
-    check_signals();
-    return true;
+    if (interrupted()) { return -EINTR; }
+    return 1;
 }
 
 fn sys_poll(fds: usize, n: usize, deadline: u64) i64 {
@@ -2504,7 +3086,9 @@ fn sys_poll(fds: usize, n: usize, deadline: u64) i64 {
                 if (got != 0) { ready += 1; }
             }
         }
-        if (ready > 0 || !wait_io(deadline)) { return ready; }
+        if (ready > 0) { return ready; }
+        let w = wait_io(deadline);
+        if (w <= 0) { return w; }
     }
     return 0;
 }
@@ -2618,7 +3202,9 @@ fn sys_epoll_wait(epfd: usize, events: usize, max_in: usize, deadline: u64) i64 
                 n += 1;
             }
         }
-        if (n > 0 || !wait_io(deadline)) { return n as i64; }
+        if (n > 0) { return n as i64; }
+        let w = wait_io(deadline);
+        if (w <= 0) { return w; }
     }
     return 0;
 }
@@ -2818,7 +3404,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) i64 {
     return -ENOTTY;
 }
 
-// A terminal, 80x25, in canonical mode with echo.
+// A terminal, 80x25, with its termios and foreground process group.
 fn tty_ioctl(request: usize, arg: usize) i64 {
     if (request == 0x5413) {                                // TIOCGWINSZ
         if (!user_ok(arg, 8, true)) { return -EFAULT; }
@@ -2831,23 +3417,53 @@ fn tty_ioctl(request: usize, arg: usize) i64 {
     }
     if (request == 0x5401) {                                // TCGETS
         if (!user_ok(arg, 36, true)) { return -EFAULT; }
+        for (k in (0 as usize)..36) { unsafe { *int_to_ptr[u8](arg + k) = termios[k]; } }
+        return 0;
+    }
+    if (request >= 0x5402 && request <= 0x5404) {          // TCSETS, TCSETSW, TCSETSF
+        if (!user_ok(arg, 36, false)) { return -EFAULT; }
+        let was_canonical = (lflag() & ICANON) != 0;
+        for (k in (0 as usize)..36) { unsafe { termios[k] = *int_to_ptr[u8](arg + k); } }
         unsafe {
-            for (k in (0 as usize)..36) { *int_to_ptr[u8](arg + k) = 0; }
-            *int_to_ptr[u32](arg) = 0x500;                  // ICRNL | IXON
-            *int_to_ptr[u32](arg + 4) = 0x5;                // OPOST | ONLCR
-            *int_to_ptr[u32](arg + 8) = 0xBF;               // B38400 | CS8 | CREAD
-            *int_to_ptr[u32](arg + 12) = 0x8A3B;            // ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN ...
-            let cc = [7]u8{ 3, 28, 127, 21, 4, 0, 1 };      // INTR QUIT ERASE KILL EOF TIME MIN
-            for (k in (0 as usize)..7) { *int_to_ptr[u8](arg + 17 + k) = cc[k]; }
+            if (request == 0x5404) {
+                inq_len = 0;
+                edit_len = 0;
+            } else if (was_canonical && (lflag() & ICANON) == 0) {   // what was typed can be read now
+                for (k in 0..edit_len) { inq_push(edit[k]); }
+                edit_len = 0;
+            }
+        }
+        wake(CH_IO);
+        return 0;
+    }
+    if (request == 0x540F || request == 0x5429) {          // TIOCGPGRP, TIOCGSID
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u32](arg) = (if (request == 0x540F) tty_pgrp else cur.sid) as u32; }
+        return 0;
+    }
+    if (request == 0x5410) {                                // TIOCSPGRP
+        if (!user_ok(arg, 4, false)) { return -EFAULT; }
+        unsafe { tty_pgrp = *int_to_ptr[u32](arg) as usize; }
+        return 0;
+    }
+    if (request == 0x541B) {                                // FIONREAD
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        poll_keys();
+        unsafe { *int_to_ptr[u32](arg) = inq_len as u32; }
+        return 0;
+    }
+    if (request == 0x540B) {                                // TCFLSH
+        if (arg != 1) {
+            unsafe {
+                inq_len = 0;
+                edit_len = 0;
+            }
         }
         return 0;
     }
-    if (request == 0x540F) {                                // TIOCGPGRP
-        if (!user_ok(arg, 4, true)) { return -EFAULT; }
-        unsafe { *int_to_ptr[u32](arg) = cur.pid as u32; }
-        return 0;
+    if (request == 0x5414 || request == 0x540E || request == 0x5422 || request == 0x5409 || request == 0x540A || request == 0x5421) {
+        return 0;                                           // TIOCSWINSZ, TIOCSCTTY, TIOCNOTTY, TCSBRK, TCXONC, FIONBIO
     }
-    if (request >= 0x5402 && request <= 0x5404 || request == 0x5410) { return 0; }   // TCSETS*, TIOCSPGRP
     return -ENOTTY;
 }
 
@@ -2909,8 +3525,7 @@ fn fb_ioctl(request: usize, arg: usize) i64 {
         // The next of mode 13h's 70 frames a second, by the clock: QEMU's
         // retrace bit flips on every read.
         let period: u64 = 1000000000 / 70;
-        sleep_until((nanos() / period + 1) * period);
-        return 0;
+        return if (sleep_until((nanos() / period + 1) * period)) 0 else -EINTR;
     }
     return -EINVAL;
 }
@@ -3099,8 +3714,7 @@ fn sys_time(at: usize) i64 {
 fn sys_nanosleep(req: usize) i64 {
     if (!user_ok(req, 16, false)) { return -EFAULT; }
     let ns = unsafe { *int_to_ptr[u64](req) * 1000000000 + *int_to_ptr[u64](req + 8) };
-    sleep_until(nanos() + ns);
-    return 0;
+    return if (sleep_until(nanos() + ns)) 0 else -EINTR;
 }
 
 // A futex: FUTEX_WAIT(_BITSET) sleeps while the word at addr holds val,
@@ -3124,7 +3738,7 @@ fn sys_futex(addr: usize, op: usize, val: usize, timeout: usize, val3: usize) i6
     }
     _ = val3;
     let timed_out = block_until(chan, deadline);
-    check_signals();
+    if (interrupted()) { return -EINTR; }
     return if (timed_out) -ETIMEDOUT else 0;
 }
 
@@ -3132,6 +3746,113 @@ fn sys_getrandom(buf: usize, len: usize) i64 {
     if (!user_ok(buf, len, true)) { return -EFAULT; }
     for (i in 0..len) { unsafe { *int_to_ptr[u8](buf + i) = (random() & 255) as u8; } }
     return len as i64;
+}
+
+// select and pselect6, over ready_mask: readable is POLLIN, POLLHUP or
+// POLLERR, writable POLLOUT or POLLERR; nothing is ever exceptional.
+fn sys_select(n_in: usize, rd: usize, wr: usize, ex: usize, deadline: u64) i64 {
+    let n = n_in & 0xFFFFFFFF;
+    if (n > 1024) { return -EINVAL; }
+    let words = (n + 63) / 64;
+    for (set in [3]usize{ rd, wr, ex }) {
+        if (set != 0 && !user_ok(set, 8 * words, true)) { return -EFAULT; }
+    }
+    var want_r = [16]u64{};
+    var want_w = [16]u64{};
+    for (w in 0..words) {
+        unsafe {
+            if (rd != 0) { want_r[w] = *int_to_ptr[u64](rd + 8 * w); }
+            if (wr != 0) { want_w[w] = *int_to_ptr[u64](wr + 8 * w); }
+        }
+    }
+    while (true) {
+        var got_r = [16]u64{};
+        var got_w = [16]u64{};
+        var count: i64 = 0;
+        for (fd in 0..n) {
+            let b = (1 as u64) << ((fd % 64) as u64);
+            let (r, w) = ((want_r[fd / 64] & b) != 0, (want_w[fd / 64] & b) != 0);
+            if (!r && !w) { continue; }
+            let f = file_of(fd);
+            if (f == NONE) { return -EBADF; }
+            let m = ready_mask(f);
+            if (r && (m & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                got_r[fd / 64] |= b;
+                count += 1;
+            }
+            if (w && (m & (POLLOUT | POLLERR)) != 0) {
+                got_w[fd / 64] |= b;
+                count += 1;
+            }
+        }
+        var waited: i64 = 1;
+        if (count == 0) { waited = wait_io(deadline); }
+        if (count > 0 || waited <= 0) {
+            if (waited < 0) { return waited; }
+            for (w in 0..words) {
+                unsafe {
+                    if (rd != 0) { *int_to_ptr[u64](rd + 8 * w) = got_r[w]; }
+                    if (wr != 0) { *int_to_ptr[u64](wr + 8 * w) = got_w[w]; }
+                    if (ex != 0) { *int_to_ptr[u64](ex + 8 * w) = 0; }
+                }
+            }
+            return count;
+        }
+    }
+    return 0;
+}
+
+// The deadline of a struct timeval (none: forever), as deadline_ts.
+fn deadline_tv(tv: usize) u64 {
+    if (tv == 0) { return FOREVER; }
+    if (!user_ok(tv, 16, false)) { return 0; }
+    let ns = unsafe { *int_to_ptr[u64](tv) * 1000000000 + *int_to_ptr[u64](tv + 8) * 1000 };
+    return if (ns == 0) 0 else nanos() + ns;
+}
+
+// Limits: none, but descriptors (MAX_FDS) and the stack (STACK_MAX).
+fn sys_prlimit(pid: usize, resource: usize, new: usize, old: usize) i64 {
+    _ = pid;
+    _ = new;
+    if (resource > 15) { return -EINVAL; }
+    if (old != 0) {
+        if (!user_ok(old, 16, true)) { return -EFAULT; }
+        let v: u64 = if (resource == 7) MAX_FDS as u64 else if (resource == 3) STACK_MAX as u64 else 0xFFFFFFFFFFFFFFFF;
+        unsafe {
+            *int_to_ptr[u64](old) = v;
+            *int_to_ptr[u64](old + 8) = v;
+        }
+    }
+    return 0;
+}
+
+fn sys_getrusage(ru: usize) i64 {
+    if (!user_ok(ru, 144, true)) { return -EFAULT; }
+    for (i in (0 as usize)..18) { unsafe { *int_to_ptr[u64](ru + 8 * i) = 0; } }
+    return 0;
+}
+
+fn sys_times(buf: usize) i64 {
+    if (buf != 0) {
+        if (!user_ok(buf, 32, true)) { return -EFAULT; }
+        for (i in (0 as usize)..4) { unsafe { *int_to_ptr[u64](buf + 8 * i) = 0; } }
+    }
+    return (nanos() / 10000000) as i64;                     // clock ticks, 100 a second
+}
+
+var umask_now: usize;
+fn sys_umask(mask: usize) i64 {
+    let old = unsafe { umask_now };
+    unsafe { umask_now = mask & 0x1FF; }
+    return old as i64;
+}
+
+fn sys_getres(a: usize, b: usize, c: usize) i64 {
+    for (at in [3]usize{ a, b, c }) {
+        if (!user_ok(at, 4, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u32](at) = 0; }
+    }
+    return 0;
 }
 
 // ---- exceptions -------------------------------------------------------------
@@ -3162,6 +3883,7 @@ fn kexception(frame: usize) {
     let (vector, from_user, rip) = unsafe { ((*f).vector, ((*f).cs & 3) == 3, (*f).rip) };
     if (vector >= 32) {
         interrupt(vector, from_user);
+        if (from_user) { interrupt_signals(frame); }
         return;
     }
     let addr = unsafe { read_cr2() };
@@ -3178,6 +3900,15 @@ fn kexception(frame: usize) {
         say_hex(rip);
         say(")\n");
         let signal: i64 = match (vector) { 0 => 8, 3 => 5, 6 => 4, _ => 11 };
+        let sig = signal as usize;
+        unsafe {
+            if (handler_of(current, sig) > 1 && (t_blocked[current] & bit(sig)) == 0) {
+                t_fault_addr[current] = addr as u64;          // its handler runs
+                t_pending[current] |= bit(sig);
+                interrupt_signals(frame);
+                return;
+            }
+        }
         do_exit(SIGNALLED + signal);
         return;
     }
@@ -3263,24 +3994,25 @@ fn monitor() {
     var text = [512]u8{};
     var starts = [32]usize{};
     var lens = [32]usize{};
+    var line = [512]u8{};
     while (true) {
         write_bytes("kernel> ".bytes(), PROMPT);
-        if (!read_line()) {
+        let n = monitor_line(mut line[..]);
+        if (n == NONE) {
             say("\n");
             return;
         }
         // Split the line into words; quotes ('' or "") keep spaces in one.
-        let n = unsafe { line_len };
         var count: usize = 0;
         var i: usize = 0;
         var out: usize = 0;
         while (i < n && count < 32) {
-            while (i < n && is_space(unsafe { line[i] })) { i += 1; }
+            while (i < n && is_space(line[i])) { i += 1; }
             if (i == n) { break; }
             starts[count] = out;
             var quote: u8 = 0;
             while (i < n) {
-                let c = unsafe { line[i] };
+                let c = line[i];
                 if (quote != 0) {
                     if (c == quote) { quote = 0; } else { text[out] = c; out += 1; }
                 } else if (c == 34 || c == 39) {
@@ -3401,8 +4133,8 @@ fn kmain(info_phys: usize) {
         cur = new_proc();
         s_refs[0] = 1;                                      // the kernel's space and the monitor's table: always
         fdt_refs[0] = 1;
-        console_reader = NONE;
     }
+    tty_reset();
     say("BunnyHopper OS: a kernel in BunnyHopper that runs Linux programs\n");
     keymaps_init();
     kernel_options(info_phys);

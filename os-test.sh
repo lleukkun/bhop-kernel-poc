@@ -16,7 +16,7 @@ printf '%s\n' 'spin a 3 &' 'spin b 3 &' 'jobs' 'wait' 'spin job 100 &' 'spin fg 
 sleep 3
 printf '\003'
 sleep 0.5
-printf '%s\n' 'jobs' 'kill 4' 'wait' \
+printf '%s\n' 'jobs' 'kill %1' 'wait' \
     'pwd' 'ls /' 'ls -l /bin' 'cd /lib' 'pwd' 'ls' 'cd x86_64-linux-gnu' 'cd ../..' 'pwd' 'cd /nowhere' \
     'cat /etc/motd' 'echo "two  spaces" kept' \
     'hello one "two words"' \
@@ -41,6 +41,9 @@ status=0
 check() {
     if grep -qF -- "$1" "$out"; then echo "ok    $1"; else echo "FAIL  $1"; status=1; fi
 }
+check_re() {
+    if grep -qE -- "$1" "$out"; then echo "ok    $2"; else echo "FAIL  $2"; status=1; fi
+}
 check '[2] 3 spin'
 check '[2] done: spin (pid 3)'
 # Interleaved: b's first line before a's last.
@@ -52,7 +55,7 @@ else
     echo "FAIL  a and b ran at once"; status=1
 fi
 check '[spin killed by signal 2]'
-check '[1] 4 spin'
+check_re '^\[1\] [0-9]+ spin$' 'the job lives on after Ctrl-C'   # pid 4, or 5 if bsh's stdin reactor thread took 4
 check '[spin killed by signal 15]'
 check '/$ pwd'
 check 'bin/    dev/    etc/    lib/    lib64/'

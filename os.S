@@ -116,6 +116,8 @@ syscall_entry:
     lea 520(%rsp), %rdi
     call ksyscall
 syscall_return:
+    cmpb $0, full_return(%rip)
+    jne full_syscall_return
     fxrstor64 (%rsp)
     add $520, %rsp
     pop %r15
@@ -135,6 +137,46 @@ syscall_return:
     pop %r11
     pop %rsp
     sysretq
+
+/* rt_sigreturn, or a signal handler started from it: every register as
+ * the frame says, rcx and r11 too (set_full_return), so through iretq. */
+full_syscall_return:
+    movb $0, full_return(%rip)
+    fxrstor64 (%rsp)
+    add $520, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+    pop %r9
+    pop %r8
+    pop %r10
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %rax
+    pop %rcx                           /* rip */
+    mov %rcx, iret_rip(%rip)
+    pop %rcx                           /* rflags */
+    mov %rcx, iret_rflags(%rip)
+    pop %rcx                           /* rsp */
+    push $0x1b                         /* ss */
+    push %rcx
+    push iret_rflags(%rip)
+    push $0x23                         /* cs */
+    push iret_rip(%rip)
+    mov full_rcx(%rip), %rcx
+    mov full_r11(%rip), %r11
+    iretq
+
+    .global set_full_return
+set_full_return:
+    mov %rdi, full_rcx(%rip)
+    mov %rsi, full_r11(%rip)
+    movb $1, full_return(%rip)
+    ret
 
 /* ---- exceptions -------------------------------------------------------- */
 
@@ -211,5 +253,10 @@ tss:        .skip 104
     .align 8
 kernel_rsp: .skip 8
 user_rsp:   .skip 8
+full_rcx:   .skip 8
+full_r11:   .skip 8
+iret_rip:   .skip 8
+iret_rflags: .skip 8
+full_return: .skip 8
 
     .section .note.GNU-stack, "", @progbits

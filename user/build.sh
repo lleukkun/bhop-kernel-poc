@@ -9,6 +9,9 @@
 #   dynamically): /bin/sh (bsh.bhop, the shell), /bin/bhello and
 #   /bin/fbbunny (../fbbunny.bhop, which shares the renderer with the
 #   kernel demo);
+# - /bin/zsh: this machine's zsh, with the libraries it needs beyond libc
+#   (libcap, libtinfo), the modules it loads (zle, completion, ...), the
+#   terminfo entry for TERM=linux, /etc/passwd and /root/.zshrc;
 # - /etc/motd.
 set -eu
 cd "$(dirname "$0")"
@@ -31,6 +34,31 @@ if [ -n "${BHOPC:-}" ]; then
     "$BHOPC" build --opt=3 -o "$root/bin/bhello" bhello.bhop
     "$BHOPC" build --opt=3 -o "$root/bin/capture" capture.bhop
     (cd .. && "$BHOPC" build --opt=3 -o build/root/bin/fbbunny fbbunny.bhop)
+fi
+zsh=$(command -v zsh || true)
+if [ -n "$zsh" ]; then
+    cp -L "$zsh" "$root/bin/zsh"
+    for lib in libcap.so.2 libtinfo.so.6; do
+        cp -L "$(ldd "$zsh" | sed -n "s|.*$lib => \(/[^ ]*\).*|\1|p")" "$root/lib/x86_64-linux-gnu/"
+    done
+    # The modules, where zsh was built to look for them.
+    moddir=$(zsh -fc 'print -r -- $module_path[1]')
+    mkdir -p "$root$moddir/zsh"
+    for m in zle complete compctl complist computil parameter zutil terminfo termcap \
+             langinfo rlimits stat system datetime mathfunc zleparameter; do
+        cp -L "$moddir/zsh/$m.so" "$root$moddir/zsh/"
+    done
+    mkdir -p "$root/usr/share/terminfo/l" "$root/root"
+    cp -L /usr/share/terminfo/l/linux "$root/usr/share/terminfo/l/"
+    printf 'root:x:0:0:root:/root:/bin/zsh\n' > "$root/etc/passwd"
+    printf 'root:x:0:\n' > "$root/etc/group"
+    cat > "$root/root/.zshrc" <<'ZSHRC'
+# zsh on BunnyHopper OS
+PROMPT='%F{green}%n@bunnyhopper%f:%F{cyan}%~%f%# '
+HISTSIZE=200
+bindkey -e
+autoload -U colors 2>/dev/null
+ZSHRC
 fi
 cat > "$root/etc/motd" <<'MOTD'
 Welcome to BunnyHopper OS. This is bsh, a shell in BunnyHopper.
