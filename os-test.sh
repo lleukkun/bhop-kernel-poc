@@ -4,7 +4,8 @@
 # after its exit, into the kernel monitor. It starts with programs running
 # at once: two busy ones whose lines interleave, and a Ctrl-C, typed after
 # a pause so that the program is running, which ends the program in the
-# foreground but not the job in the background. Needs build/os.bin
+# foreground but not the job in the background. Then the PS/2 keyboard,
+# with os-keys-test.py. Needs build/os.bin
 # (KERNEL=os ./build.sh) and build/root (user/build.sh, with BHOPC set).
 set -u
 cd "$(dirname "$0")"
@@ -27,6 +28,8 @@ printf '%s\n' 'jobs' 'kill 4' 'wait' \
     'cd /bin' '/lib64/ld-linux-x86-64.so.2 ./hello-glibc direct' \
     '/lib64/ld-linux-x86-64.so.2 --list ./hello-glibc' 'cd /' \
     'bhello' 'fork' \
+    'capture hello a' 'ls /bin | upper' 'echo "x|y" z | upper' 'spin s 3 | upper' 'ls | crash' \
+    'cat &' 'wait' \
     'sh' 'echo nested' 'hello deeper' 'exit' \
     'fbbunny 1' \
     'nosuch' \
@@ -80,6 +83,12 @@ check 'argv[1] = "direct"'
 check 'libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6'
 check 'Hello from a BunnyHopper program! 1 + ... + 1000 = 500500'
 check 'exited with 7; counter 1, heap "parent'"'"'s"'
+check 'out 3:   argv[1] = "a"'
+check 'of errors; exit status 3'
+check 'CAPTURE'
+check 'X|Y Z'
+check 'S 3 ('
+check '[1] done: cat (pid'
 check 'nested'
 check 'argv[1] = "deeper"'
 check 'fbbunny: '
@@ -94,4 +103,5 @@ first=$(grep '^memory:' "$out" | head -1)
 last=$(grep '^memory:' "$out" | tail -1)
 if [ -n "$first" ] && [ "$first" = "$last" ]; then echo "ok    no memory lost: $last"; else echo "FAIL  memory: $first / $last"; status=1; fi
 [ $status = 0 ] || { echo "--- transcript"; cat "$out"; }
+./os-keys-test.py || status=1
 exit $status

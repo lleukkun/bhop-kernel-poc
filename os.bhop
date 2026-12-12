@@ -76,6 +76,10 @@ let ESPIPE: i64 = 29;
 let EROFS: i64 = 30;
 let ERANGE: i64 = 34;
 let ENOSYS: i64 = 38;
+let EEXIST: i64 = 17;
+let ENFILE: i64 = 23;
+let ENOSPC: i64 = 28;
+let EPIPE: i64 = 32;
 let ETIMEDOUT: i64 = 110;
 
 // A process's status: its exit code, or SIGNALLED + n when signal n ended it.
@@ -104,8 +108,41 @@ fn set_cell(i: usize, v: u16) {
     }
 }
 
+// The screen shows UTF-8 in code page 437, the VGA font's, as far as it
+// goes: '?' for the rest.
+let CP437_HIGH: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»";
+var utf_cp: u32;
+var utf_need: usize;
+
+fn cp437(cp: u32) u8 {
+    if (cp < 0x80) { return cp as u8; }
+    let i = char_index(CP437_HIGH.bytes(), cp);
+    if (i != NONE) { return (0x80 + i) as u8; }
+    return match (cp) {
+        0xDF => 0xE1, 0xB5 => 0xE6, 0xB0 => 0xF8, 0xB1 => 0xF1, 0xB2 => 0xFD, 0xB7 => 0xFA,
+        0xA7 => 0x15, 0xB6 => 0x14, 0xB4 => 39, 0xA8 => 34, 0xA6 => 124, 0x20AC => 69,
+        _ => 63,
+    };
+}
+
 fn screen_byte(b: u8, colour: u8) {
     unsafe {
+        if (b >= 0x80) {
+            if (b >= 0xC0) {
+                utf_need = if (b >= 0xF0) 3 else if (b >= 0xE0) 2 else 1;
+                utf_cp = (b & ((0x3F as u8) >> utf_need as u8)) as u32;
+                return;
+            }
+            if (utf_need == 0) {
+                glyph(63, colour);
+                return;
+            }
+            utf_cp = (utf_cp << 6) | (b & 0x3F) as u32;
+            utf_need -= 1;
+            if (utf_need == 0) { glyph(cp437(utf_cp), colour); }
+            return;
+        }
+        utf_need = 0;
         if (b == 10) {
             col = 0;
             row += 1;
@@ -116,15 +153,23 @@ fn screen_byte(b: u8, colour: u8) {
         } else if (b == 9) {
             col = min_u(80, (col + 8) & ~(7 as usize));
         } else {
-            if (col >= 80) {
-                col = 0;
-                row += 1;
-            }
-            if (row >= 25) { scroll(); }
-            set_cell(row * 80 + col, b as u16 | ((colour as u16) << 8));
-            col += 1;
+            glyph(b, colour);
+            return;
         }
         if (row >= 25) { scroll(); }
+        if (!graphics) { place_cursor(); }
+    }
+}
+
+fn glyph(g: u8, colour: u8) {
+    unsafe {
+        if (col >= 80) {
+            col = 0;
+            row += 1;
+        }
+        if (row >= 25) { scroll(); }
+        set_cell(row * 80 + col, g as u16 | ((colour as u16) << 8));
+        col += 1;
         if (!graphics) { place_cursor(); }
     }
 }
@@ -214,14 +259,31 @@ fn max_u(a: usize, b: usize) usize { return if (a > b) a else b; }
 
 // ---- keyboard -------------------------------------------------------------
 
-// Keys typed while a program was busy, for its next read.
-var ahead: [256]u8;
+// Keys come from the serial port and from the PS/2 keyboard, whose
+// interrupt turns scancodes into characters with a keymap and keeps them,
+// as UTF-8, in kbd until poll_keys takes them.
+var ahead: [256]u8;                     // keys typed while a program was busy, for its next read
 var ahead_len: usize;
+var kbd: [256]u8;
+var kbd_len: usize;
 
 fn serial_ready() bool { return unsafe { (inb(COM1 + 5) & 1) != 0 }; }
+fn key_ready() bool { return serial_ready() || unsafe { kbd_len > 0 }; }
+
+fn take_key() u8 {
+    unsafe {
+        if (kbd_len > 0) {
+            let c = kbd[0];
+            for (i in (1 as usize)..kbd_len) { kbd[i - 1] = kbd[i]; }
+            kbd_len -= 1;
+            return c;
+        }
+        return inb(COM1);
+    }
+}
 
 // The next key, typed ahead or waited for: other tasks run meanwhile.
-fn serial_read() u8 {
+fn next_key() u8 {
     while (true) {
         unsafe {
             if (ahead_len > 0) {
@@ -230,9 +292,9 @@ fn serial_read() u8 {
                 ahead_len -= 1;
                 return c;
             }
-            if (serial_ready()) { return inb(COM1); }
         }
-        block(CH_TICK);
+        if (key_ready()) { return take_key(); }
+        block(CH_IO);
         check_signals();
     }
     return 0;
@@ -240,16 +302,17 @@ fn serial_read() u8 {
 
 fn line_end(c: u8) bool { return c == 13 || c == 10 || c == 4; }
 
-// Looked at on each timer tick and system call: a Ctrl-C sends SIGINT to
+// Looked at on each interrupt and system call: a Ctrl-C sends SIGINT to
 // every process that doesn't ignore it, as to a terminal's foreground;
 // other keys wait to be read. Keys are taken up to the end of a line only,
 // so that a Ctrl-C typed after it, for a later program, waits too. A Ctrl-C
 // that ends nothing is read as a key: a shell prompts again.
 fn poll_keys() {
+    var got = false;
     unsafe {
-        while (ahead_len < 256 && serial_ready()) {
-            if (ahead_len > 0 && line_end(ahead[ahead_len - 1])) { return; }
-            let c = inb(COM1);
+        while (ahead_len < 256 && key_ready()) {
+            if (ahead_len > 0 && line_end(ahead[ahead_len - 1])) { break; }
+            let c = take_key();
             if (c == 3 && interrupt_all()) {
                 ahead_len = 0;
                 write_bytes("^C\n".bytes(), TYPED);
@@ -257,15 +320,19 @@ fn poll_keys() {
             }
             ahead[ahead_len] = c;
             ahead_len += 1;
+            got = true;
         }
     }
+    if (got) { wake(CH_IO); }
 }
 
 // The line being typed, which read(0) hands out: a terminal in canonical
-// mode, with echo, backspace, Ctrl-D for end of file and Ctrl-C.
+// mode, with echo, backspace (a whole UTF-8 character), Ctrl-D for end of
+// file and Ctrl-C. One task reads it at a time.
 var line: [512]u8;
 var line_len: usize;
 var line_pos: usize;
+var console_reader: usize;
 
 // Reads a line; false at end of file (Ctrl-D on an empty line). Ctrl-C
 // sends SIGINT (interrupt_all); a reader that lives on gets an empty line,
@@ -275,7 +342,7 @@ fn read_line() bool {
         line_len = 0;
         line_pos = 0;
         while (true) {
-            let c = serial_read();
+            let c = next_key();
             if (c == 4) {
                 return line_len > 0;
             } else if (c == 3) {
@@ -293,17 +360,265 @@ fn read_line() bool {
             } else if (c == 8 || c == 127) {
                 if (line_len > 0) {
                     line_len -= 1;
+                    while (line_len > 0 && (line[line_len] & 0xC0) == 0x80) { line_len -= 1; }
                     write_bytes("\x08 \x08".bytes(), TYPED);
                 }
-            } else if ((c >= 32 && c < 127) || c == 9) {
-                if (line_len < 510) {
+            } else if (c >= 32 || c == 9) {
+                if (line_len < 506) {
                     line[line_len] = c;
                     line_len += 1;
                     put(c, TYPED);
                 }
             }
         }
-        return false;
+    }
+    return false;
+}
+
+// What is left of the typed line, reading a new line first if none is
+// left; 0 at end of file.
+fn console_read(buf: usize, len: usize) i64 {
+    unsafe {
+        while (console_reader != NONE && console_reader != current) {
+            block(CH_IO);
+            check_signals();
+        }
+        console_reader = current;
+        var n: usize = 0;
+        if (line_pos < line_len || read_line()) {
+            n = min_u(len, line_len - line_pos);
+            for (i in 0..n) { *int_to_ptr[u8](buf + i) = line[line_pos + i]; }
+            line_pos += n;
+        }
+        console_reader = NONE;
+        wake(CH_IO);
+        return n as i64;
+    }
+}
+
+// ---- the PS/2 keyboard and keymaps ---------------------------------------------
+
+// Scancode set 1 (the 8042 translates to it) to characters, for each
+// keymap (us, fi) and level (plain, Shift, AltGr). A dead key (DEAD_KEY) waits
+// for the next to put its accent on, if it takes one, as the Finnish
+// keyboard's ´, ` and ¨ do; ^ and ~ are plain there, for typing commands.
+let KEYMAPS: usize = 2;
+let DEAD_KEY: u32 = 0x80000000;
+
+var keymaps: [768]u32;                  // [keymap][level][scancode]
+var keymap: usize;
+var kb_e0: bool;
+var kb_lshift: bool;
+var kb_rshift: bool;
+var kb_ctrl: bool;
+var kb_rctrl: bool;
+var kb_alt: bool;
+var kb_altgr: bool;
+var kb_caps: bool;
+var kb_dead: u32;
+
+// The n-th character of s, decoded from UTF-8, or 0.
+fn nth_char(s: []u8, n: usize) u32 {
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < s.len()) {
+        let b = s[i] as u32;
+        let (cp, size): (u32, usize) = if (b < 0x80) (b, 1)
+            else if (b < 0xE0) (((b & 0x1F) << 6) | (s[i + 1] as u32 & 0x3F), 2)
+            else if (b < 0xF0) (((b & 0x0F) << 12) | ((s[i + 1] as u32 & 0x3F) << 6) | (s[i + 2] as u32 & 0x3F), 3)
+            else (0xFFFD, 4);
+        if (k == n) { return cp; }
+        i += size;
+        k += 1;
+    }
+    return 0;
+}
+
+// Where character cp is in s, or NONE.
+fn char_index(s: []u8, cp: u32) usize {
+    var k: usize = 0;
+    while (true) {
+        let c = nth_char(s, k);
+        if (c == 0) { return NONE; }
+        if (c == cp) { return k; }
+        k += 1;
+    }
+    return NONE;
+}
+
+fn keys(map: usize, level: usize, first: usize, s: str) {
+    var k: usize = 0;
+    while (true) {
+        let c = nth_char(s.bytes(), k);
+        if (c == 0) { break; }
+        unsafe { keymaps[(map * 3 + level) * 128 + first + k] = c; }
+        k += 1;
+    }
+}
+
+fn dead(map: usize, level: usize, key: usize) {
+    unsafe { keymaps[(map * 3 + level) * 128 + key] |= DEAD_KEY; }
+}
+
+fn keymaps_init() {
+    for (map in 0..KEYMAPS) {
+        for (level in (0 as usize)..2) {
+            keys(map, level, 0x01, "\x1B");
+            keys(map, level, 0x0E, "\x7F\t");
+            keys(map, level, 0x1C, "\r");
+            keys(map, level, 0x39, " ");
+            keys(map, level, 0x47, "789-456+1230.");       // the keypad, Num Lock on
+            keys(map, level, 0x37, "*");
+        }
+    }
+    keys(0, 0, 0x02, "1234567890-=");
+    keys(0, 0, 0x10, "qwertyuiop[]");
+    keys(0, 0, 0x1E, "asdfghjkl;'`");
+    keys(0, 0, 0x2B, "\\zxcvbnm,./");
+    keys(0, 0, 0x56, "\\");
+    keys(0, 1, 0x02, "!@#$%^&*()_+");
+    keys(0, 1, 0x10, "QWERTYUIOP{}");
+    keys(0, 1, 0x1E, "ASDFGHJKL:\"~");
+    keys(0, 1, 0x2B, "|ZXCVBNM<>?");
+    keys(0, 1, 0x56, "|");
+    keys(1, 0, 0x02, "1234567890+´");
+    keys(1, 0, 0x10, "qwertyuiopå¨");
+    keys(1, 0, 0x1E, "asdfghjklöä§");
+    keys(1, 0, 0x2B, "'zxcvbnm,.-");
+    keys(1, 0, 0x56, "<");
+    keys(1, 1, 0x02, "!\"#¤%&/()=?`");
+    keys(1, 1, 0x10, "QWERTYUIOPÅ^");
+    keys(1, 1, 0x1E, "ASDFGHJKLÖÄ½");
+    keys(1, 1, 0x2B, "*ZXCVBNM;:_");
+    keys(1, 1, 0x56, ">");
+    keys(1, 2, 0x03, "@£$€");
+    keys(1, 2, 0x08, "{[]}\\");
+    keys(1, 2, 0x12, "€");
+    keys(1, 2, 0x1B, "~");
+    keys(1, 2, 0x32, "µ");
+    keys(1, 2, 0x56, "|");
+    dead(1, 0, 0x0D);
+    dead(1, 1, 0x0D);
+    dead(1, 0, 0x1B);
+    unsafe {
+        while ((inb(0x64) & 1) != 0) { _ = inb(0x60); }     // whatever came before
+    }
+}
+
+// The keymap named name; false if there is none such.
+fn set_keymap(name: []u8) bool {
+    let k: usize = if (same(name, "us")) 0 else if (same(name, "fi")) 1 else NONE;
+    if (k == NONE) { return false; }
+    unsafe { keymap = k; }
+    return true;
+}
+
+// Character c, accented by dead key d, or 0 if it takes no such accent.
+fn compose(d: u32, c: u32) u32 {
+    let i = char_index("aeiouyAEIOUY".bytes(), c);
+    if (i == NONE) { return 0; }
+    let accented = match (d) {
+        0xB4 => "áéíóúýÁÉÍÓÚÝ",
+        0x60 => "àèìòù-ÀÈÌÒÙ-",
+        _ => "äëïöüÿÄËÏÖÜ-",
+    };
+    let a = nth_char(accented.bytes(), i);
+    return if (a == 45) 0 else a;
+}
+
+// A typed character, into kbd as UTF-8.
+fn emit(cp: u32) {
+    var b = [4]u8{};
+    var n: usize = 1;
+    if (cp < 0x80) {
+        b[0] = cp as u8;
+    } else if (cp < 0x800) {
+        b[0] = (0xC0 | (cp >> 6)) as u8;
+        b[1] = (0x80 | (cp & 0x3F)) as u8;
+        n = 2;
+    } else {
+        b[0] = (0xE0 | (cp >> 12)) as u8;
+        b[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        b[2] = (0x80 | (cp & 0x3F)) as u8;
+        n = 3;
+    }
+    unsafe {
+        if (kbd_len + n > 256) { return; }
+        for (i in 0..n) { kbd[kbd_len + i] = b[i]; }
+        kbd_len += n;
+    }
+}
+
+fn is_lower(cp: u32) bool { return (cp >= 97 && cp <= 122) || (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7); }
+
+fn keyboard_interrupt() {
+    unsafe {
+        let status = inb(0x64);
+        if ((status & 1) == 0) { return; }
+        let code = inb(0x60);
+        if ((status & 0x20) != 0) { return; }               // the mouse's
+        if (code == 0xE0) {
+            kb_e0 = true;
+            return;
+        }
+        let up = (code & 0x80) != 0;
+        let key = (code & 0x7F) as usize;
+        let e0 = kb_e0;
+        kb_e0 = false;
+        if (key == 0x2A || key == 0x36) {
+            if (!e0) { if (key == 0x2A) { kb_lshift = !up; } else { kb_rshift = !up; } }
+            return;
+        }
+        if (key == 0x1D) {
+            if (e0) { kb_rctrl = !up; } else { kb_ctrl = !up; }
+            return;
+        }
+        if (key == 0x38) {
+            if (e0) { kb_altgr = !up; } else { kb_alt = !up; }
+            return;
+        }
+        if (up) { return; }
+        if (key == 0x3A) {
+            kb_caps = !kb_caps;
+            return;
+        }
+        if (e0) {                                           // the keypad's Enter and /; the rest do nothing
+            if (key == 0x1C) { emit(13); }
+            if (key == 0x35) { emit(47); }
+            return;
+        }
+        let base = keymaps[keymap * 3 * 128 + key] & ~DEAD_KEY;
+        var level: usize = if (kb_lshift || kb_rshift) 1 else 0;
+        if (kb_caps && is_lower(base)) { level = 1 - level; }
+        if (kb_altgr) { level = 2; }
+        var cp = keymaps[(keymap * 3 + level) * 128 + key];
+        if (cp == 0) { return; }
+        if ((kb_ctrl || kb_rctrl) && ((cp | 32) >= 97 && (cp | 32) <= 122)) {
+            emit((cp | 32) & 0x1F);
+            return;
+        }
+        if ((cp & DEAD_KEY) != 0) {
+            cp &= ~DEAD_KEY;
+            if (kb_dead == 0) {
+                kb_dead = cp;
+                return;
+            }
+            emit(kb_dead);                                  // twice: the accent itself
+            kb_dead = 0;
+            return;
+        }
+        if (kb_dead != 0) {
+            let d = kb_dead;
+            kb_dead = 0;
+            let c = compose(d, cp);
+            if (c != 0) {
+                emit(c);
+                return;
+            }
+            emit(d);
+            if (cp == 32) { return; }
+        }
+        emit(cp);
     }
 }
 
@@ -573,7 +888,7 @@ fn graphics_mode() {
     unsafe {
         if (graphics) { return; }
         graphics = true;
-        fb_owner = cur.pid;
+        fb_owner = cur.tgid;
         vga.set_mode_13h();
         for (i in (0 as usize)..65536) { *int_to_ptr[u8](mm.DIRECT + 0xA0000 + i) = 0; }
     }
@@ -595,36 +910,33 @@ fn text_mode() {
 
 // ---- processes --------------------------------------------------------------
 
-let MAX_FDS: usize = 16;
+let MAX_FDS: usize = 32;
 
+// A task's view of its process. Threads of one process (tgid) share its
+// address space and descriptor table, which are counted objects below,
+// as are the open files the descriptors refer to.
 struct Proc: Plain {
-    pid: usize;
-    ppid: usize;                // NONE: nobody waits for it
-    root: usize;                // page tables
-    borrowed: bool;             // root is the parent's (vfork): not this one's to free
-    brk_start: usize;
-    brk_now: usize;
-    mmap_next: usize;
+    pid: usize;                 // the task's id: the process's own for its first thread
+    tgid: usize;                // the process's
+    ppid: usize;                // the parent process's; NONE: nobody waits for it
+    space: usize;               // its address space; 0: none, the kernel's
+    fdt: usize;                 // its descriptor table; 0: the kernel monitor's, empty
     cwd: usize;                 // a node
     name: [32]u8;
     name_len: usize;
-    fd_node: [16]usize;         // node + 1 of each descriptor, MAX_NODES + 1 for a pidfd, 0 if closed
-    fd_pos: [16]usize;
-    fd_cloexec: [16]bool;
     sig_ign: u64;               // signals ignored (bit n - 1 for signal n)
     sig_caught: u64;            // signals with a handler, which never runs here
+    clear_tid: usize;           // zeroed, and its futex woken, when the task ends
 }
 
 fn new_proc() Proc {
     return Proc{
-        pid = 0, ppid = NONE, root = 0, borrowed = false, brk_start = 0, brk_now = 0, mmap_next = MMAP_BASE,
-        cwd = 0, name = [32]u8{}, name_len = 0,
-        fd_node = [16]usize{}, fd_pos = [16]usize{}, fd_cloexec = [16]bool{},
-        sig_ign = 0, sig_caught = 0,
+        pid = 0, tgid = 0, ppid = NONE, space = 0, fdt = 0, cwd = 0, name = [32]u8{}, name_len = 0,
+        sig_ign = 0, sig_caught = 0, clear_tid = 0,
     };
 }
 
-var cur: Proc;                  // the running process; pid 0 is the kernel monitor
+var cur: Proc;                  // the running task's; pid 0 is the kernel monitor
 var next_pid: usize;
 
 var tracing: bool;              // strace: print each system call
@@ -657,11 +969,158 @@ fn set_name(p: mut Proc, node: usize) {
 
 fn bit(sig: usize) u64 { return (1 as u64) << ((sig - 1) as u64); }
 
+// ---- address spaces -------------------------------------------------------------
+
+// Page tables with the program break and where mmap puts things next:
+// shared by threads, and by a vfork child until it execs. Space 0 is the
+// kernel's, with no user half.
+let MAX_SPACES: usize = 40;
+
+var s_refs: [40]usize;
+var s_root: [40]usize;
+var s_brk_start: [40]usize;
+var s_brk_now: [40]usize;
+var s_mmap_next: [40]usize;
+
+fn root() usize { return unsafe { s_root[cur.space] }; }
+
+// A space for the page tables at r, or NONE.
+fn new_space_slot(r: usize, brk: usize) usize {
+    for (s in (1 as usize)..MAX_SPACES) {
+        unsafe {
+            if (s_refs[s] != 0) { continue; }
+            s_refs[s] = 1;
+            s_root[s] = r;
+            s_brk_start[s] = brk;
+            s_brk_now[s] = brk;
+            s_mmap_next[s] = MMAP_BASE;
+            return s;
+        }
+    }
+    return NONE;
+}
+
+fn release_space(s: usize) {
+    if (s == 0) { return; }
+    unsafe {
+        s_refs[s] -= 1;
+        if (s_refs[s] > 0) { return; }
+        if (read_cr3() == s_root[s]) { write_cr3(mm.kernel_space()); }
+        mm.free_space(s_root[s]);
+        s_root[s] = 0;
+    }
+}
+
+// ---- open files and descriptor tables ------------------------------------------------
+
+// An open file: what a descriptor refers to, shared by dup and fork, with
+// its position and flags. Pipes and epoll instances are counted
+// separately; a pidfd keeps its process's id.
+let MAX_FILES: usize = 128;
+let O_NONBLOCK: usize = 0x800;
+let O_CLOEXEC: usize = 0x80000;
+
+var f_refs: [128]usize;
+var f_kind: [128]u8;
+var f_node: [128]usize;
+var f_pos: [128]usize;
+var f_obj: [128]usize;          // the pipe, epoll instance or pid
+var f_flags: [128]usize;        // O_ACCMODE and O_NONBLOCK
+
+// A new open file, or NONE.
+fn new_file(kind: u8, node: usize, obj: usize, flags: usize) usize {
+    for (f in 0..MAX_FILES) {
+        unsafe {
+            if (f_refs[f] != 0) { continue; }
+            f_refs[f] = 1;
+            f_kind[f] = kind;
+            f_node[f] = node;
+            f_pos[f] = 0;
+            f_obj[f] = obj;
+            f_flags[f] = flags & (3 | O_NONBLOCK);
+            return f;
+        }
+    }
+    return NONE;
+}
+
+// One reference fewer; at the last, the pipe end closes, the epoll
+// instance goes, and every epoll instance forgets the file.
+fn put_file(f: usize) {
+    unsafe {
+        f_refs[f] -= 1;
+        if (f_refs[f] > 0) { return; }
+        let kind = f_kind[f];
+        if (kind == PIPE_R || kind == PIPE_W) {
+            let p = f_obj[f];
+            if (kind == PIPE_R) { p_readers[p] -= 1; } else { p_writers[p] -= 1; }
+            if (p_readers[p] == 0 && p_writers[p] == 0) { p_used[p] = false; }
+            wake(CH_IO);
+        } else if (kind == EPOLL) {
+            ep_used[f_obj[f]] = false;
+        }
+        f_kind[f] = 0;
+    }
+    epoll_forget(f);
+}
+
+// Descriptor tables: MAX_FDS slots each, holding file + 1 (0: closed).
+// Table 0 is the kernel monitor's, always empty.
+let MAX_TABLES: usize = 40;
+
+var fdt_refs: [40]usize;
+var fdt_file: [1280]usize;
+var fdt_cloexec: [1280]bool;
+
+fn new_table() usize {
+    for (t in (1 as usize)..MAX_TABLES) {
+        unsafe {
+            if (fdt_refs[t] != 0) { continue; }
+            fdt_refs[t] = 1;
+            for (fd in 0..MAX_FDS) {
+                fdt_file[t * MAX_FDS + fd] = 0;
+                fdt_cloexec[t * MAX_FDS + fd] = false;
+            }
+            return t;
+        }
+    }
+    return NONE;
+}
+
+// A copy of table t, for fork: the same open files, once more each.
+fn copy_table(t: usize) usize {
+    let c = new_table();
+    if (c == NONE) { return NONE; }
+    for (fd in 0..MAX_FDS) {
+        unsafe {
+            let f = fdt_file[t * MAX_FDS + fd];
+            fdt_file[c * MAX_FDS + fd] = f;
+            fdt_cloexec[c * MAX_FDS + fd] = fdt_cloexec[t * MAX_FDS + fd];
+            if (f != 0) { f_refs[f - 1] += 1; }
+        }
+    }
+    return c;
+}
+
+fn release_table(t: usize) {
+    if (t == 0) { return; }
+    unsafe {
+        fdt_refs[t] -= 1;
+        if (fdt_refs[t] > 0) { return; }
+        for (fd in 0..MAX_FDS) {
+            let f = fdt_file[t * MAX_FDS + fd];
+            fdt_file[t * MAX_FDS + fd] = 0;
+            if (f != 0) { put_file(f - 1); }
+        }
+    }
+}
+
 // ---- tasks ------------------------------------------------------------------
 
 // The scheduler, after zsos's: a table of tasks, each with its own kernel
 // stack, run round-robin, preempted by the timer in user mode only (the
-// kernel runs with interrupts off), and blocked on wait channels.
+// kernel runs with interrupts off), and blocked on wait channels, with a
+// deadline if they like.
 let MAX_TASKS: usize = 32;
 let NONE: usize = 0xFFFFFFFF;
 
@@ -669,7 +1128,7 @@ let FREE: u8 = 0;
 let READY: u8 = 1;
 let RUNNING: u8 = 2;
 let BLOCKED: u8 = 3;
-let ZOMBIE: u8 = 4;             // ended, for its parent to wait for
+let ZOMBIE: u8 = 4;             // a process's first thread, ended: for its parent to wait for
 let DEAD: u8 = 5;               // ended with nobody to wait for it: its stack goes at the next switch
 
 let KSTACK_ORDER: usize = 4;    // 64 KiB of kernel stack a task
@@ -677,9 +1136,12 @@ let KSTACK_SIZE: usize = 0x10000;
 let SLICE_TICKS: u64 = 10;      // 10 ms, at 1000 ticks a second
 
 // What a blocked task waits for.
-let CH_TICK: usize = 1;                 // the next timer tick
-let CH_CHILD: usize = 0x100000000;      // + pid: a child of that process to end
+let CH_SLEEP: usize = 2;                // nothing: its deadline
+let CH_IO: usize = 3;                   // anything a descriptor or the keyboard does: pipes, keys, ends of processes
+let CH_CHILD: usize = 0x100000000;      // + tgid: a child of that process to end
 let CH_VFORK: usize = 0x200000000;      // + pid: that vfork child to exec or end
+
+fn futex_chan(space: usize, addr: usize) usize { return 0x8000000000000000 | (space << 48) | addr; }
 
 var t_state: [32]u8;
 var t_proc: [32]Proc;           // each task's process, but the running one's, which is cur
@@ -687,15 +1149,33 @@ var t_rsp: [32]usize;           // the kernel stack pointer of a task switched o
 var t_kstack: [32]usize;        // its kernel stack, physical; 0 for the kernel monitor's (task 0)
 var t_fs: [32]u64;              // its thread pointer
 var t_chan: [32]usize;          // what it waits for, if blocked
-var t_status: [32]i64;          // its status, once ended
+var t_deadline: [32]u64;        // and until when (nanos), or 0
+var t_status: [32]i64;          // a process's status, at its first thread, once ended
 var t_pending: [32]u64;         // the signals sent to it that will end it
+var t_killed: [32]bool;         // to end quietly, its process ending or calling execve
 var t_vfork_parent: [32]usize;  // the task waiting for this vfork child to exec or end, or NONE
 var current: usize;
 var ticks: u64;
 
-fn pid_of(k: usize) usize { return unsafe { if (k == current) cur.pid else t_proc[k].pid }; }
-fn ppid_of(k: usize) usize { return unsafe { if (k == current) cur.ppid else t_proc[k].ppid }; }
+fn proc_of(k: usize) Proc { return unsafe { if (k == current) cur else t_proc[k] }; }
 fn alive(k: usize) bool { return unsafe { t_state[k] == READY || t_state[k] == RUNNING || t_state[k] == BLOCKED }; }
+
+// Whether any task of process tgid is still running.
+fn group_alive(tgid: usize) bool {
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (alive(k) && proc_of(k).tgid == tgid) { return true; }
+    }
+    return false;
+}
+
+// The task of the thread id, or NONE.
+fn find_task(pid: usize) usize {
+    for (k in (1 as usize)..MAX_TASKS) {
+        let s = unsafe { t_state[k] };
+        if (s != FREE && s != DEAD && proc_of(k).pid == pid) { return k; }
+    }
+    return NONE;
+}
 
 // A free task with a kernel stack, or NONE.
 fn new_task() usize {
@@ -706,10 +1186,13 @@ fn new_task() usize {
             if (stack == 0) { return NONE; }
             t_kstack[k] = stack;
             t_pending[k] = 0;
+            t_killed[k] = false;
             t_vfork_parent[k] = NONE;
             t_chan[k] = 0;
+            t_deadline[k] = 0;
             t_status[k] = 0;
             t_fs[k] = 0;
+            t_state[k] = DEAD;          // claimed: freed again if it never starts
             return k;
         }
     }
@@ -775,12 +1258,12 @@ fn switch_to(k: usize) {
         current = k;
         cur = t_proc[k];
         if (t_kstack[k] != 0) { set_kernel_stack(stack_top(k)); }
-        write_cr3(if (cur.root != 0) cur.root else mm.kernel_space());
+        write_cr3(if (root() != 0) root() else mm.kernel_space());
         wrmsr(FS_BASE, t_fs[k]);
         switch_stack(ptr_to_int(ptr_of(mut t_rsp[prev])), t_rsp[k]);
         // Back in prev, which another task switched to.
         for (d in (1 as usize)..MAX_TASKS) {
-            if (t_state[d] == DEAD && d != current) { free_task(d); }
+            if (t_state[d] == DEAD && d != current && t_kstack[d] != 0) { free_task(d); }
         }
     }
 }
@@ -803,41 +1286,60 @@ fn schedule() {
     }
 }
 
-fn block(chan: usize) {
+fn block(chan: usize) { _ = block_until(chan, 0); }
+
+// Blocks until woken on chan, or until the clock reads deadline (0: no
+// deadline); whether the deadline passed.
+fn block_until(chan: usize, deadline: u64) bool {
     unsafe {
         t_state[current] = BLOCKED;
         t_chan[current] = chan;
+        t_deadline[current] = deadline;
     }
     schedule();
+    unsafe { t_deadline[current] = 0; }
+    return deadline != 0 && nanos() >= deadline;
 }
 
-fn wake(chan: usize) {
+fn wake(chan: usize) { _ = wake_n(chan, MAX_TASKS); }
+
+// Wakes up to n tasks waiting on chan; how many.
+fn wake_n(chan: usize, n: usize) usize {
+    var woken: usize = 0;
     for (k in 0..MAX_TASKS) {
         unsafe {
-            if (t_state[k] == BLOCKED && t_chan[k] == chan) { t_state[k] = READY; }
+            if (woken < n && t_state[k] == BLOCKED && t_chan[k] == chan) {
+                t_state[k] = READY;
+                woken += 1;
+            }
         }
     }
+    return woken;
 }
 
-// Whether signal sig ends task k: what it does by default, unless the
-// process ignores it or has a handler for it.
+// Whether signal sig ends task k's process: what it does by default,
+// unless the process ignores it or has a handler for it.
 fn ends_task(k: usize, sig: usize) bool {
-    unsafe {
-        let p = if (k == current) cur else t_proc[k];
-        if (p.pid == 0) { return false; }
-        if (sig == 9) { return true; }
-        if (sig == 17 || sig == 18 || sig == 23 || sig == 28) { return false; }   // CHLD, CONT, URG, WINCH
-        return ((p.sig_ign | p.sig_caught) & bit(sig)) == 0;
-    }
+    let p = proc_of(k);
+    if (p.pid == 0) { return false; }
+    if (sig == 9) { return true; }
+    if (sig == 17 || sig == 18 || sig == 23 || sig == 28) { return false; }   // CHLD, CONT, URG, WINCH
+    return ((p.sig_ign | p.sig_caught) & bit(sig)) == 0;
 }
 
-// A signal that ends task k: it ends when it next runs, woken if blocked.
-fn signal_task(k: usize, sig: usize) {
-    if (!alive(k) || !ends_task(k, sig)) { return; }
-    unsafe {
-        t_pending[k] |= bit(sig);
-        if (t_state[k] == BLOCKED) { t_state[k] = READY; }
+// A signal for process tgid, which ends it if it does: each of its tasks
+// ends when it next runs, woken if blocked. Whether it does.
+fn signal_group(tgid: usize, sig: usize) bool {
+    var any = false;
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (!alive(k) || proc_of(k).tgid != tgid || !ends_task(k, sig)) { continue; }
+        unsafe {
+            t_pending[k] |= bit(sig);
+            if (t_state[k] == BLOCKED) { t_state[k] = READY; }
+        }
+        any = true;
     }
+    return any;
 }
 
 // Ctrl-C: SIGINT for every process that doesn't ignore it; whether any did.
@@ -845,15 +1347,20 @@ fn interrupt_all() bool {
     var any = false;
     for (k in (1 as usize)..MAX_TASKS) {
         if (alive(k) && ends_task(k, 2)) {
-            signal_task(k, 2);
+            unsafe {
+                t_pending[k] |= bit(2);
+                if (t_state[k] == BLOCKED) { t_state[k] = READY; }
+            }
             any = true;
         }
     }
     return any;
 }
 
-// Ends the running task if a signal was sent to end it.
+// Ends the running task if its process is ending, or was sent a signal
+// that ends it.
 fn check_signals() {
+    if (unsafe { t_killed[current] }) { exit_thread(); }
     let pending = unsafe { t_pending[current] };
     if (pending == 0) { return; }
     var sig: usize = 1;
@@ -861,50 +1368,76 @@ fn check_signals() {
     do_exit(SIGNALLED + sig as i64);
 }
 
-// The running process ends: its memory goes, its children are orphaned,
-// and it waits as a zombie for its parent. Never returns.
+// exit_group, or a signal: the process ends with status, all its threads.
+// Never returns.
 fn do_exit(status: i64) {
-    end_process();
+    let tgid = unsafe { cur.tgid };
+    let leader = find_task(tgid);
+    unsafe {
+        if (leader != NONE) { t_status[leader] = status; }
+        for (k in (1 as usize)..MAX_TASKS) {
+            if (k == current || !alive(k) || proc_of(k).tgid != tgid) { continue; }
+            t_killed[k] = true;
+            if (t_state[k] == BLOCKED) { t_state[k] = READY; }
+        }
+    }
+    exit_thread();
+}
+
+// exit: the running task ends; the process with it if it was the last of
+// it. Never returns.
+fn exit_thread() {
     unsafe {
         let me = current;
-        let pid = cur.pid;
-        for (k in (1 as usize)..MAX_TASKS) {
-            if (k == me || t_state[k] == FREE || t_state[k] == DEAD || t_proc[k].ppid != pid) { continue; }
-            if (t_state[k] == ZOMBIE) { t_state[k] = DEAD; } else { t_proc[k].ppid = NONE; }
+        let (pid, tgid) = (cur.pid, cur.tgid);
+        if (cur.clear_tid != 0 && cur.space != 0 && user_ok(cur.clear_tid, 4, true)) {
+            *int_to_ptr[u32](cur.clear_tid) = 0;
+            _ = wake_n(futex_chan(cur.space, cur.clear_tid), 1);
         }
+        if (console_reader == me) { console_reader = NONE; }
+        release_table(cur.fdt);
+        cur.fdt = 0;
+        t_state[me] = if (pid == tgid) ZOMBIE else DEAD;   // not alive: group_alive leaves it out
+        let last = !group_alive(tgid);
+        if (last && graphics && fb_owner == tgid) { text_mode(); }
+        release_space(cur.space);
+        cur.space = 0;
         if (t_vfork_parent[me] != NONE) {
             t_vfork_parent[me] = NONE;
             wake(CH_VFORK + pid);
         }
-        t_status[me] = status;
         t_pending[me] = 0;
-        t_state[me] = if (cur.ppid == NONE) DEAD else ZOMBIE;
-        wake(CH_CHILD + cur.ppid);
+        t_killed[me] = false;
+        if (last) {
+            // Its children are nobody's now: those that have ended go.
+            for (k in (1 as usize)..MAX_TASKS) {
+                if (t_state[k] == FREE || t_state[k] == DEAD || proc_of(k).ppid != tgid) { continue; }
+                if (t_state[k] == ZOMBIE && !group_alive(proc_of(k).tgid)) {
+                    t_state[k] = DEAD;
+                } else {
+                    t_proc[k].ppid = NONE;
+                }
+            }
+            let leader = find_task(tgid);
+            if (leader != NONE && t_state[leader] == ZOMBIE && proc_of(leader).ppid == NONE) { t_state[leader] = DEAD; }
+            if (leader != NONE) { wake(CH_CHILD + proc_of(leader).ppid); }
+            wake(CH_IO);                                    // its pidfds
+        }
     }
     schedule();
 }
 
-// What goes when a process ends, or replaces its program.
-fn end_process() {
-    unsafe {
-        if (graphics && fb_owner == cur.pid) { text_mode(); }
-        if (cur.root != 0 && !cur.borrowed) {
-            write_cr3(mm.kernel_space());
-            mm.free_space(cur.root);
-        }
-        cur.root = 0;
-    }
-}
-
-// A child of the running process that pid names (any, for pid <= 0): one
-// that has ended if there is one, else MAX_TASKS if one is running, else NONE.
+// A child of the running process that pid names (any, for pid <= 0): the
+// task of one that has ended if there is one, else MAX_TASKS if one is
+// running, else NONE.
 fn find_child(pid: i64) usize {
     var found = NONE;
     for (k in (1 as usize)..MAX_TASKS) {
         unsafe {
             if (k == current || t_state[k] == FREE || t_state[k] == DEAD) { continue; }
-            if (t_proc[k].ppid != cur.pid || (pid > 0 && t_proc[k].pid as i64 != pid)) { continue; }
-            if (t_state[k] == ZOMBIE) { return k; }
+            let p = proc_of(k);
+            if (p.pid != p.tgid || p.ppid != cur.tgid || (pid > 0 && p.tgid as i64 != pid)) { continue; }
+            if (t_state[k] == ZOMBIE && !group_alive(p.tgid)) { return k; }
             found = MAX_TASKS;
         }
     }
@@ -917,7 +1450,7 @@ fn wait_child(pid: i64, nohang: bool) usize {
     while (true) {
         let k = find_child(pid);
         if (k != MAX_TASKS || nohang) { return k; }
-        block(CH_CHILD + unsafe { cur.pid });
+        block(CH_CHILD + unsafe { cur.tgid });
         check_signals();
     }
     return NONE;
@@ -930,8 +1463,8 @@ fn user_ok(addr: usize, len: usize, write: bool) bool {
     if (addr >= mm.USER_END || len > mm.USER_END - addr) { return false; }
     var va = addr & ~(mm.PAGE - 1);
     while (va < addr + len) {
-        var e = mm.lookup(unsafe { cur.root }, va);
-        if ((e & mm.PRESENT) == 0 && grow_stack(va)) { e = mm.lookup(unsafe { cur.root }, va); }
+        var e = mm.lookup(root(), va);
+        if ((e & mm.PRESENT) == 0 && grow_stack(va)) { e = mm.lookup(root(), va); }
         if ((e & mm.PRESENT) == 0 || (e & mm.USER) == 0 || (write && (e & mm.WRITABLE) == 0)) { return false; }
         va += mm.PAGE;
     }
@@ -940,7 +1473,7 @@ fn user_ok(addr: usize, len: usize, write: bool) bool {
 
 fn grow_stack(va: usize) bool {
     if (va >= elf.STACK_TOP || va < elf.STACK_TOP - STACK_MAX) { return false; }
-    return mm.map_fresh(unsafe { cur.root }, va, va + 1, mm.USER | mm.WRITABLE | mm.NO_EXEC);
+    return mm.map_fresh(root(), va, va + 1, mm.USER | mm.WRITABLE | mm.NO_EXEC);
 }
 
 // What a program needs to start, or err (an errno) if it can't.
@@ -1011,36 +1544,36 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
     return l;
 }
 
-// A process takes the loaded program.
-fn begin(p: mut Proc, l: Loaded, node: usize) {
-    p.root = l.root;
-    p.borrowed = false;
-    p.brk_start = l.brk;
-    p.brk_now = l.brk;
-    p.mmap_next = MMAP_BASE;
-    set_name(mut p, node);
-}
-
 // Starts the program at node as a child of the kernel monitor, in
-// directory cwd, and waits for it to end; its status.
+// directory cwd, on the console, and waits for it to end; its status.
 fn run(node: usize, cwd: usize, text: []u8, starts: []usize, lens: []usize, argc: usize) i64 {
     let l = load_program(node, text, starts, lens, argc);
     if (l.err != 0) { return if (l.err == ENOENT) 127 else 126; }
     let k = new_task();
-    if (k == NONE) {
-        mm.free_space(l.root);
-        say("no room for another task\n");
+    let space = new_space_slot(l.root, l.brk);
+    let table = new_table();
+    let console_file = new_file(CONSOLE, unsafe { console }, 0, 2);
+    if (k == NONE || space == NONE || table == NONE || console_file == NONE) {
+        if (k != NONE) { free_task(k); }
+        if (space != NONE) { release_space(space); } else { mm.free_space(l.root); }
+        if (table != NONE) { release_table(table); }
+        if (console_file != NONE) { put_file(console_file); }
+        say("no room for another process\n");
         return 126;
     }
     var p = new_proc();
     unsafe {
         next_pid += 1;
         p.pid = next_pid;
+        for (fd in (0 as usize)..3) { fdt_file[table * MAX_FDS + fd] = console_file + 1; }
+        f_refs[console_file] = 3;
     }
+    p.tgid = p.pid;
     p.ppid = 0;
     p.cwd = cwd;
-    for (fd in (0 as usize)..3) { p.fd_node[fd] = unsafe { console } + 1; }
-    begin(mut p, l, node);
+    p.space = space;
+    p.fdt = table;
+    set_name(mut p, node);
     fresh_frame(task_frame(k), l.entry, l.sp);
     start_task(k, p);
     unsafe {
@@ -1061,38 +1594,61 @@ struct SysFrame {
 }
 
 let CLONE_VM: usize = 0x100;
+let CLONE_FILES: usize = 0x400;
 let CLONE_VFORK: usize = 0x4000;
 let CLONE_THREAD: usize = 0x10000;
 let CLONE_SETTLS: usize = 0x80000;
 let CLONE_PARENT_SETTID: usize = 0x100000;
+let CLONE_CHILD_CLEARTID: usize = 0x200000;
 let CLONE_CHILD_SETTID: usize = 0x1000000;
 
 // fork, vfork and clone: a new task that starts by returning 0 from this
 // system call, with a copy of the parent's registers and FPU state (the
-// top of its kernel stack is a copy of the parent's) and of its memory,
-// or, with CLONE_VM, the parent's memory itself; then the parent waits
-// until the child calls execve or ends, as for vfork, since two programs
-// can't share a stack.
+// top of its kernel stack is a copy of the parent's), on its own stack if
+// it gives one. Its memory is a copy of the parent's, or with CLONE_VM the
+// parent's itself; so are its descriptors, with CLONE_FILES. CLONE_THREAD
+// makes it a thread of the parent's process; CLONE_VFORK has the parent
+// wait until it calls execve or ends.
 fn sys_clone(frame: usize, flags: usize, stack: usize, parent_tid: usize, child_tid: usize, tls: usize) i64 {
-    if ((flags & CLONE_THREAD) != 0) { return -EAGAIN; }   // no threads
-    let shares = (flags & CLONE_VM) != 0;
+    let thread = (flags & CLONE_THREAD) != 0;
+    if (thread && (flags & CLONE_VM) == 0) { return -EINVAL; }
     let k = new_task();
     if (k == NONE) { return -EAGAIN; }
     var child = unsafe { cur };
-    if (shares) {
-        child.borrowed = true;
-    } else {
-        child.root = mm.copy_space(child.root);
-        if (child.root == 0) {
-            unsafe { t_state[k] = DEAD; }
-            return -ENOMEM;
-        }
-        child.borrowed = false;
-    }
     unsafe {
+        if ((flags & CLONE_VM) != 0) {
+            s_refs[cur.space] += 1;
+        } else {
+            let r = mm.copy_space(root());
+            let s = if (r == 0) NONE else new_space_slot(r, s_brk_start[cur.space]);
+            if (s == NONE) {
+                if (r != 0) { mm.free_space(r); }
+                free_task(k);
+                return -ENOMEM;
+            }
+            s_brk_now[s] = s_brk_now[cur.space];
+            s_mmap_next[s] = s_mmap_next[cur.space];
+            child.space = s;
+        }
+        if ((flags & CLONE_FILES) != 0) {
+            fdt_refs[cur.fdt] += 1;
+        } else {
+            child.fdt = copy_table(cur.fdt);
+            if (child.fdt == NONE) {
+                release_space(child.space);
+                free_task(k);
+                return -EMFILE;
+            }
+        }
         next_pid += 1;
         child.pid = next_pid;
-        child.ppid = cur.pid;
+        if (thread) {
+            child.tgid = cur.tgid;
+        } else {
+            child.tgid = child.pid;
+            child.ppid = cur.tgid;
+        }
+        child.clear_tid = if ((flags & CLONE_CHILD_CLEARTID) != 0) child_tid else 0;
         copy_bytes(mut raw_slice_mut(int_to_ptr[u8](task_frame(k) - 520), 648), raw_slice(int_to_ptr[u8](frame - 520), 648));
         let regs = int_to_ptr[SysFrame](task_frame(k));
         (*regs).rax = 0;
@@ -1102,16 +1658,16 @@ fn sys_clone(frame: usize, flags: usize, stack: usize, parent_tid: usize, child_
             *int_to_ptr[u32](parent_tid) = child.pid as u32;
         }
         if ((flags & CLONE_CHILD_SETTID) != 0) {
-            let mine = cur.root;
-            cur.root = child.root;
-            write_cr3(child.root);
+            let mine = cur.space;
+            cur.space = child.space;
+            write_cr3(root());
             if (user_ok(child_tid, 4, true)) { *int_to_ptr[u32](child_tid) = child.pid as u32; }
-            cur.root = mine;
-            write_cr3(mine);
+            cur.space = mine;
+            write_cr3(root());
         }
         let pid = child.pid;
         start_task(k, child);
-        if (shares) {
+        if ((flags & CLONE_VFORK) != 0) {
             t_vfork_parent[k] = current;
             while (t_vfork_parent[k] == current && t_state[k] != FREE) {
                 block(CH_VFORK + pid);
@@ -1148,7 +1704,8 @@ fn copy_strings(list: usize, text: []mut u8, starts: []mut usize, lens: []mut us
 }
 
 // The process becomes the program at path: on success, the system call
-// returns to the program's entry, with fresh registers.
+// returns to the program's entry, with fresh registers. Its other threads
+// end, and descriptors marked close-on-exec close.
 fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
     let r = user_path(AT_FDCWD, path);
     if (r < 0) { return r; }
@@ -1162,18 +1719,40 @@ fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
     if (e2 != 0) { return -e2; }
     let l = load_program(node, text[..used], starts[..count], lens[..count], argc);
     if (l.err != 0) { return -l.err; }
+    let s = new_space_slot(l.root, l.brk);
+    if (s == NONE) {
+        mm.free_space(l.root);
+        return -ENOMEM;
+    }
     unsafe {
-        let (old, borrowed) = (cur.root, cur.borrowed);
-        begin(mut cur, l, node);
-        for (fd in 0..MAX_FDS) {
-            if (cur.fd_cloexec[fd]) {
-                cur.fd_node[fd] = 0;
-                cur.fd_cloexec[fd] = false;
+        for (k in (1 as usize)..MAX_TASKS) {
+            if (k == current || !alive(k) || proc_of(k).tgid != cur.tgid) { continue; }
+            t_killed[k] = true;
+            if (t_state[k] == BLOCKED) { t_state[k] = READY; }
+        }
+        if (fdt_refs[cur.fdt] > 1) {                       // its own table from now on
+            let t = copy_table(cur.fdt);
+            if (t != NONE) {
+                release_table(cur.fdt);
+                cur.fdt = t;
             }
         }
+        for (fd in 0..MAX_FDS) {
+            let slot = cur.fdt * MAX_FDS + fd;
+            if (fdt_cloexec[slot] && fdt_file[slot] != 0) {
+                let f = fdt_file[slot] - 1;
+                fdt_file[slot] = 0;
+                fdt_cloexec[slot] = false;
+                put_file(f);
+            }
+        }
+        let old = cur.space;
+        cur.space = s;
+        set_name(mut cur, node);
         cur.sig_caught = 0;                                 // handlers are gone with the old program
+        cur.clear_tid = 0;
         write_cr3(l.root);
-        if (!borrowed) { mm.free_space(old); }
+        release_space(old);
         wrmsr(FS_BASE, 0);
         fresh_frame(frame, l.entry, l.sp);
         if (t_vfork_parent[current] != NONE) {             // the parent can have its memory back
@@ -1198,7 +1777,7 @@ fn sys_wait4(pid_in: usize, wstatus: usize, options: usize, rusage: usize) i64 {
     let k = wait_child(sign32(pid_in), (options & 1) != 0);         // WNOHANG
     if (k == NONE) { return -ECHILD; }
     if (k == MAX_TASKS) { return 0; }
-    let pid = pid_of(k);
+    let pid = proc_of(k).tgid;
     unsafe {
         if (wstatus != 0) {
             if (!user_ok(wstatus, 4, true)) { return -EFAULT; }
@@ -1227,7 +1806,7 @@ fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
                 let status = t_status[k];
                 *int_to_ptr[u32](info) = 17;                // SIGCHLD
                 *int_to_ptr[u32](info + 8) = if (status >= SIGNALLED) 2 else 1;   // CLD_KILLED, CLD_EXITED
-                *int_to_ptr[u32](info + 16) = pid_of(k) as u32;
+                *int_to_ptr[u32](info + 16) = proc_of(k).tgid as u32;
                 *int_to_ptr[u32](info + 24) = (if (status >= SIGNALLED) status - SIGNALLED else status & 255) as u32;
             }
         }
@@ -1236,20 +1815,37 @@ fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
     return 0;
 }
 
-// kill: pid > 0 names a process; 0 and the others mean this one. A signal
-// for a zombie does nothing.
+// kill: pid > 0 names a process; 0 and the others mean this one. A
+// process that has ended but not been waited for takes it, and nothing
+// happens.
 fn sys_kill(pid_in: usize, signal: usize) i64 {
     let pid = sign32(pid_in);
     let sig = signal & 0xFFFFFFFF;
     if (sig > 64) { return -EINVAL; }
+    let tgid = if (pid > 0) pid as usize else unsafe { cur.tgid };
+    var exists = false;
     for (k in (1 as usize)..MAX_TASKS) {
-        if (unsafe { t_state[k] } == FREE || unsafe { t_state[k] } == DEAD) { continue; }
-        if (if (pid > 0) pid_of(k) as i64 != pid else k != unsafe { current }) { continue; }
-        if (sig != 0) { signal_task(k, sig); }
-        check_signals();
-        return 0;
+        let s = unsafe { t_state[k] };
+        if (s != FREE && s != DEAD && proc_of(k).tgid == tgid) { exists = true; }
     }
-    return -ESRCH;
+    if (!exists) { return -ESRCH; }
+    if (sig != 0) { _ = signal_group(tgid, sig); }
+    check_signals();
+    return 0;
+}
+
+// tkill: a thread's id, for its process.
+fn sys_set_tid_address(at: usize) i64 {
+    unsafe {
+        cur.clear_tid = at;
+        return cur.pid as i64;
+    }
+}
+
+fn sys_tkill(tid: usize, signal: usize) i64 {
+    let k = find_task(tid & 0xFFFFFFFF);
+    if (k == NONE) { return -ESRCH; }
+    return sys_kill(proc_of(k).tgid, signal);
 }
 
 fn sys_sigaction(signal: usize, act: usize, old: usize) i64 {
@@ -1272,6 +1868,12 @@ fn sys_sigaction(signal: usize, act: usize, old: usize) i64 {
             } else if (handler != 0) {
                 cur.sig_caught |= bit(sig);
             }
+            for (k in (1 as usize)..MAX_TASKS) {           // the process's, for all its threads
+                if (k != current && t_state[k] != FREE && t_proc[k].tgid == cur.tgid) {
+                    t_proc[k].sig_ign = cur.sig_ign;
+                    t_proc[k].sig_caught = cur.sig_caught;
+                }
+            }
         }
     }
     return 0;
@@ -1288,7 +1890,8 @@ fn sys_sigprocmask(old: usize) i64 {
 // ---- the timer ------------------------------------------------------------------
 
 // The 8259 interrupt controllers, moved to vectors 32-47, with only the
-// timer (IRQ 0) let through; and the PIT at 1000 ticks a second.
+// timer (IRQ 0) and the keyboard (IRQ 1) let through; and the PIT at 1000
+// ticks a second.
 fn timer_init() {
     unsafe {
         outb(0x20, 0x11);
@@ -1299,7 +1902,7 @@ fn timer_init() {
         outb(0xA1, 2);
         outb(0x21, 1);
         outb(0xA1, 1);
-        outb(0x21, 0xFE);
+        outb(0x21, 0xFC);
         outb(0xA1, 0xFF);
         outb(0x43, 0x34);                                   // channel 0, rate generator
         let divisor: u16 = 1193;                            // 1193182 Hz / 1000
@@ -1308,9 +1911,17 @@ fn timer_init() {
     }
 }
 
-// An interrupt: the timer wakes what waits for ticks, takes keys, and, in
-// a program, ends its time slice every SLICE_TICKS.
+// An interrupt: the timer wakes what waits for the clock, takes keys, and,
+// in a program, ends its time slice every SLICE_TICKS; the keyboard gives
+// a key.
 fn interrupt(vector: u64, from_user: bool) {
+    if (vector == 33) {
+        keyboard_interrupt();
+        unsafe { outb(0x20, 0x20); }
+        poll_keys();
+        if (from_user) { check_signals(); }
+        return;
+    }
     if (vector != 32) {
         if (vector != 39 && vector != 47) {                 // not spurious
             unsafe {
@@ -1323,9 +1934,12 @@ fn interrupt(vector: u64, from_user: bool) {
     unsafe {
         ticks += 1;
         outb(0x20, 0x20);
+        let now = nanos();
+        for (k in 0..MAX_TASKS) {
+            if (t_state[k] == BLOCKED && t_deadline[k] != 0 && now >= t_deadline[k]) { t_state[k] = READY; }
+        }
     }
     poll_keys();
-    wake(CH_TICK);
     if (from_user) {
         if (unsafe { ticks } % SLICE_TICKS == 0) { schedule(); }
         check_signals();
@@ -1335,7 +1949,7 @@ fn interrupt(vector: u64, from_user: bool) {
 // Sleeps until the clock reads until, in nanoseconds since boot.
 fn sleep_until(until: u64) {
     while (nanos() < until) {
-        block(CH_TICK);
+        _ = block_until(CH_SLEEP, until);
         check_signals();
     }
 }
@@ -1367,10 +1981,10 @@ fn ksyscall(frame: usize) {
         3 => sys_close(a),
         4, 6 => sys_stat(AT_FDCWD, a, b),                   // stat, lstat: no links here
         5 => sys_fstat(a, b),
-        7 => sys_poll(a, b),
+        7 => sys_poll(a, b, deadline_ms(c)),
         8 => sys_lseek(a, unsafe { bitcast[i64](b) }, c),
         9 => sys_mmap(a, b, c, d, e, g),
-        10 => 0,                                            // mprotect: no protection beyond the mapping
+        10 => sys_mprotect(a, b, c),
         11 => sys_munmap(a, b),
         12 => sys_brk(a) as i64,
         13 => sys_sigaction(a, b, c),
@@ -1380,16 +1994,28 @@ fn ksyscall(frame: usize) {
         19 => sys_readv(a, b, c),
         20 => sys_writev(a, b, c),
         21 => sys_access(AT_FDCWD, a),
-        24 => 0,                                            // sched_yield
+        22 => sys_pipe2(a, 0),
+        24 => {                                             // sched_yield
+            schedule();
+            0
+        },
+        28 => 0,                                            // madvise
         32 => sys_dup(a, 0, false),
         33 => sys_dup2(a, b, 0),
         35 => sys_nanosleep(a),
-        39, 186, 218 => unsafe { cur.pid } as i64,          // getpid, gettid, set_tid_address
+        39 => unsafe { cur.tgid } as i64,                   // getpid
+        186 => unsafe { cur.pid } as i64,                   // gettid
+        218 => sys_set_tid_address(a),
         56 => sys_clone(frame, a, b, c, d, e),
         57 => sys_clone(frame, 0, 0, 0, 0, 0),              // fork
         58 => sys_clone(frame, CLONE_VM | CLONE_VFORK, 0, 0, 0, 0),   // vfork
         59 => sys_execve(frame, a, b, c),
-        60, 231 => {                                        // exit, exit_group
+        60 => {                                             // exit: this thread
+            unsafe { if (cur.pid == cur.tgid) { t_status[current] = (a & 255) as i64; } }
+            exit_thread();
+            0
+        },
+        231 => {                                            // exit_group
             do_exit((a & 255) as i64);
             0
         },
@@ -1406,24 +2032,32 @@ fn ksyscall(frame: usize) {
         102, 104, 107, 108 => 0,                            // the ids: root
         109 => 0,                                           // setpgid
         110 => unsafe { cur.ppid } as i64,                  // getppid
-        111, 112, 121, 124 => unsafe { cur.pid } as i64,    // getpgrp, setsid, getpgid, getsid
+        111, 112, 121, 124 => unsafe { cur.tgid } as i64,   // getpgrp, setsid, getpgid, getsid
         131 => 0,                                           // sigaltstack
         158 => sys_arch_prctl(a, b),
         201 => sys_time(a),
-        202 => sys_futex(a, b, c, d),
+        200 => sys_tkill(a, b),
+        202 => sys_futex(a, b, c, d, g),
+        204 => sys_sched_getaffinity(b, c),
+        213 => sys_epoll_create(0),
         217 => sys_getdents64(a, b, c),
         228 => sys_clock_gettime(a, b),
-        234 => sys_kill(a, c),                              // tgkill: one thread per process
+        232, 281 => sys_epoll_wait(a, b, c, deadline_ms(d)),   // epoll_wait, epoll_pwait
+        233 => sys_epoll_ctl(a, b, c, d),
+        234 => sys_kill(a, c),                              // tgkill: the signal is for the process
         247 => sys_waitid(a, b, c, d),
         257 => sys_openat(a, b, c),
         262 => sys_newfstatat(a, b, c, d),
         269, 439 => sys_access(a, b),                       // faccessat(2)
-        271 => sys_poll(a, b),                              // ppoll
+        271 => sys_poll(a, b, deadline_ts(c)),              // ppoll
+        291 => sys_epoll_create(a),
+        293 => sys_pipe2(a, b),
         273 => 0,                                           // set_robust_list
         292 => sys_dup2(a, b, c),                           // dup3
         302, 334, 435 => -ENOSYS,                           // prlimit64, rseq, clone3: glibc does without
         318 => sys_getrandom(a, b),
-        434 => sys_pidfd_open(a),
+        434 => sys_pidfd_open(a, b),
+        441 => sys_epoll_wait(a, b, c, deadline_ts(d)),     // epoll_pwait2
         _ => {
             say("[");
             say_name();
@@ -1466,42 +2100,68 @@ fn ksyscall(frame: usize) {
 
 // ---- descriptors --------------------------------------------------------------
 
-// The kind of what fd is open on, or 0.
-fn kind_of(fd_in: usize) u8 {
+let PIPE_R: u8 = 7;                     // not nodes: the ends of a pipe, and an epoll instance
+let PIPE_W: u8 = 8;
+let EPOLL: u8 = 9;
+
+// The open file of fd, or NONE.
+fn file_of(fd_in: usize) usize {
     let fd = fd_in & 0xFFFFFFFF;
-    if (fd >= MAX_FDS) { return 0; }
-    let n = unsafe { cur.fd_node[fd] };
-    if (n == 0) { return 0; }
-    if (n == MAX_NODES + 1) { return PIDFD; }
-    return unsafe { node_kind[n - 1] };
+    if (fd >= MAX_FDS) { return NONE; }
+    let f = unsafe { fdt_file[cur.fdt * MAX_FDS + fd] };
+    return if (f == 0) NONE else f - 1;
 }
 
-fn node_of(fd: usize) usize { return unsafe { cur.fd_node[fd & 0xFFFFFFFF] } - 1; }
+// The kind of what fd is open on, or 0.
+fn kind_of(fd: usize) u8 {
+    let f = file_of(fd);
+    return if (f == NONE) 0 else unsafe { f_kind[f] };
+}
 
-// The lowest closed descriptor from min, or MAX_FDS.
-fn free_fd(min: usize) usize {
+fn node_of(fd: usize) usize { return unsafe { f_node[file_of(fd)] }; }
+
+// Gives open file f the lowest closed descriptor from min; the descriptor,
+// or -EMFILE, letting go of f.
+fn install(f: usize, min: usize, cloexec: bool) i64 {
     for (fd in min..MAX_FDS) {
-        if (unsafe { cur.fd_node[fd] } == 0) { return fd; }
+        let slot = unsafe { cur.fdt } * MAX_FDS + fd;
+        unsafe {
+            if (fdt_file[slot] != 0) { continue; }
+            fdt_file[slot] = f + 1;
+            fdt_cloexec[slot] = cloexec;
+        }
+        return fd as i64;
     }
-    return MAX_FDS;
+    put_file(f);
+    return -EMFILE;
+}
+
+// The open files of the console and the others with a node.
+fn open_node(node: usize, flags: usize) i64 {
+    let f = new_file(unsafe { node_kind[node] }, node, 0, flags);
+    if (f == NONE) { return -ENFILE; }
+    return install(f, 0, (flags & O_CLOEXEC) != 0);
 }
 
 fn sys_write(fd: usize, buf: usize, len: usize) i64 {
-    let kind = kind_of(fd);
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
     if (!user_ok(buf, len, false)) { return -EFAULT; }
+    let kind = unsafe { f_kind[f] };
     if (kind == CONSOLE) {
-        unsafe { write_bytes(raw_slice(int_to_ptr[u8](buf), len), if (fd == 2) ERR else OUT); }
+        unsafe { write_bytes(raw_slice(int_to_ptr[u8](buf), len), if ((fd & 0xFFFFFFFF) == 2) ERR else OUT); }
         return len as i64;
     }
     if (kind == NULL) { return len as i64; }
+    if (kind == PIPE_W) { return pipe_write(f, buf, len); }
     if (kind == FB) {
-        let pos = unsafe { cur.fd_pos[fd] };
-        let size = node_size(node_of(fd));
+        let pos = unsafe { f_pos[f] };
+        let size = node_size(unsafe { f_node[f] });
         if (pos >= size) { return 0; }
         let n = min_u(len, size - pos);
         unsafe {
             copy_bytes(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + 0xA0000 + pos), n), raw_slice(int_to_ptr[u8](buf), n));
-            cur.fd_pos[fd] = pos + n;
+            f_pos[f] = pos + n;
         }
         return n as i64;
     }
@@ -1514,33 +2174,31 @@ fn sys_writev(fd: usize, iov: usize, count: usize) i64 {
     for (i in 0..count) {
         let (buf, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
         let r = sys_write(fd, buf, len);
-        if (r < 0) { return r; }
+        if (r < 0) { return if (total > 0) total else r; }
         total += r;
+        if ((r as usize) < len) { break; }
     }
     return total;
 }
 
-// A file from its position; the console: what is left of the typed line,
-// reading a new line first if none is left, 0 at end of file.
+// A file from its position; a pipe; the console: what is left of the
+// typed line, reading a new line first if none is left, 0 at end of file.
 fn sys_read(fd: usize, buf: usize, len: usize) i64 {
-    let kind = kind_of(fd);
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    let kind = unsafe { f_kind[f] };
     if (kind == REG) {
-        let r = sys_pread(fd, buf, len, unsafe { cur.fd_pos[fd] });
-        if (r > 0) { unsafe { cur.fd_pos[fd] += r as usize; } }
+        let r = sys_pread(fd, buf, len, unsafe { f_pos[f] });
+        if (r > 0) { unsafe { f_pos[f] += r as usize; } }
         return r;
     }
     if (kind == NULL) { return 0; }
     if (kind == DIR) { return -EISDIR; }
-    if (kind != CONSOLE) { return if (kind == 0) -EBADF else -EINVAL; }
     if (!user_ok(buf, len, true)) { return -EFAULT; }
+    if (kind == PIPE_R) { return pipe_read(f, buf, len); }
+    if (kind != CONSOLE) { return -EINVAL; }
     if (len == 0) { return 0; }
-    unsafe {
-        if (line_pos == line_len && !read_line()) { return 0; }
-        let n = min_u(len, line_len - line_pos);
-        for (i in 0..n) { *int_to_ptr[u8](buf + i) = line[line_pos + i]; }
-        line_pos += n;
-        return n as i64;
-    }
+    return console_read(buf, len);
 }
 
 fn sys_readv(fd: usize, iov: usize, count: usize) i64 {
@@ -1549,11 +2207,12 @@ fn sys_readv(fd: usize, iov: usize, count: usize) i64 {
     for (i in 0..count) {
         let (buf, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
         if (len == 0) { continue; }
-        if (total > 0 && kind_of(fd) == CONSOLE && unsafe { line_pos == line_len }) { break; }   // only what was typed
+        if (total > 0 && (kind_of(fd) == PIPE_R || (kind_of(fd) == CONSOLE && unsafe { line_pos == line_len }))) { break; }   // only what is there
         let r = sys_read(fd, buf, len);
-        if (r < 0) { return r; }
+        if (r < 0) { return if (total > 0) total else r; }
         if (r == 0) { break; }
         total += r;
+        if ((r as usize) < len) { break; }
     }
     return total;
 }
@@ -1579,106 +2238,389 @@ fn copy_bytes(dst: []mut u8, src: []u8) {
 }
 
 fn sys_lseek(fd: usize, off: i64, whence: usize) i64 {
-    let kind = kind_of(fd);
-    if (kind == 0) { return -EBADF; }
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    let kind = unsafe { f_kind[f] };
     if (kind == DIR) {                                      // rewinddir
         if (off != 0 || whence != 0) { return -EINVAL; }
-        unsafe { cur.fd_pos[fd] = 0; }
+        unsafe { f_pos[f] = 0; }
         return 0;
     }
     if (kind != REG && kind != FB) { return -ESPIPE; }
     let base: i64 = match (whence) {
         0 => 0,
-        1 => unsafe { cur.fd_pos[fd] as i64 },
-        2 => node_size(node_of(fd)) as i64,
+        1 => unsafe { f_pos[f] as i64 },
+        2 => node_size(unsafe { f_node[f] }) as i64,
         _ => -1,
     };
     if (base < 0 || base + off < 0) { return -EINVAL; }
-    unsafe { cur.fd_pos[fd] = (base + off) as usize; }
+    unsafe { f_pos[f] = (base + off) as usize; }
     return base + off;
 }
 
 fn sys_close(fd: usize) i64 {
-    if (kind_of(fd) == 0) { return -EBADF; }
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
     unsafe {
-        cur.fd_node[fd] = 0;
-        cur.fd_cloexec[fd] = false;
+        let slot = cur.fdt * MAX_FDS + (fd & 0xFFFFFFFF);
+        fdt_file[slot] = 0;
+        fdt_cloexec[slot] = false;
     }
+    put_file(f);
     return 0;
 }
 
-// dup (new 0: the lowest free), dup2 and dup3.
+// dup (the lowest free from min), dup2 and dup3.
 fn sys_dup(fd: usize, min: usize, cloexec: bool) i64 {
-    if (kind_of(fd) == 0) { return -EBADF; }
-    let to = free_fd(min);
-    if (to == MAX_FDS) { return -EMFILE; }
-    unsafe {
-        cur.fd_node[to] = cur.fd_node[fd];
-        cur.fd_pos[to] = cur.fd_pos[fd];
-        cur.fd_cloexec[to] = cloexec;
-    }
-    return to as i64;
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    if (min >= MAX_FDS) { return -EINVAL; }
+    unsafe { f_refs[f] += 1; }
+    return install(f, min, cloexec);
 }
 
 fn sys_dup2(fd: usize, to_in: usize, flags: usize) i64 {
-    if (kind_of(fd) == 0) { return -EBADF; }
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
     let to = to_in & 0xFFFFFFFF;
     if (to >= MAX_FDS) { return -EBADF; }
-    if (to == fd) { return to as i64; }
+    if (to == (fd & 0xFFFFFFFF)) { return to as i64; }
+    if (file_of(to) != NONE) { _ = sys_close(to); }
     unsafe {
-        cur.fd_node[to] = cur.fd_node[fd];
-        cur.fd_pos[to] = cur.fd_pos[fd];
-        cur.fd_cloexec[to] = (flags & 0x80000) != 0;
+        f_refs[f] += 1;
+        let slot = cur.fdt * MAX_FDS + to;
+        fdt_file[slot] = f + 1;
+        fdt_cloexec[slot] = (flags & O_CLOEXEC) != 0;
     }
     return to as i64;
 }
 
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) i64 {
-    let kind = kind_of(fd);
-    if (kind == 0) { return -EBADF; }
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    let slot = unsafe { cur.fdt } * MAX_FDS + (fd & 0xFFFFFFFF);
     return match (cmd) {
         0 => sys_dup(fd, arg, false),                       // F_DUPFD
         1030 => sys_dup(fd, arg, true),                     // F_DUPFD_CLOEXEC
-        1 => if (unsafe { cur.fd_cloexec[fd] }) 1 else 0,   // F_GETFD
+        1 => if (unsafe { fdt_cloexec[slot] }) 1 else 0,    // F_GETFD
         2 => {                                              // F_SETFD
-            unsafe { cur.fd_cloexec[fd] = (arg & 1) != 0; }
+            unsafe { fdt_cloexec[slot] = (arg & 1) != 0; }
             0
         },
-        3 => if (kind == CONSOLE || kind == NULL || kind == FB) 2 else 0,   // F_GETFL: O_RDWR or O_RDONLY
-        4 => 0,                                             // F_SETFL: nothing blocks for long here
+        3 => unsafe { f_flags[f] } as i64,                  // F_GETFL
+        4 => {                                              // F_SETFL: O_NONBLOCK only
+            unsafe { f_flags[f] = (f_flags[f] & 3) | (arg & O_NONBLOCK); }
+            0
+        },
         _ => -EINVAL,
     };
 }
 
-// Every descriptor is always ready: reads wait for nothing but the keyboard.
-fn sys_poll(fds: usize, n: usize) i64 {
-    if (n > 64 || !user_ok(fds, 8 * n, true)) { return -EFAULT; }
-    var ready: i64 = 0;
-    for (i in 0..n) {
-        let at = fds + 8 * i;
-        unsafe {
-            let fd = *int_to_ptr[i32](at);
-            let events = *int_to_ptr[u16](at + 4);
-            var got: u16 = 0;
-            if (fd >= 0) {
-                got = if (kind_of(fd as usize) == 0) 0x20 else events & 5;   // POLLNVAL, or POLLIN | POLLOUT
-            }
-            *int_to_ptr[u16](at + 6) = got;
-            if (got != 0) { ready += 1; }
+// ---- pipes ----------------------------------------------------------------------
+
+let MAX_PIPES: usize = 16;
+let PIPE_SIZE: usize = 4096;
+
+var p_used: [16]bool;
+var p_buf: [65536]u8;
+var p_head: [16]usize;
+var p_len: [16]usize;
+var p_readers: [16]usize;               // open files on each end
+var p_writers: [16]usize;
+
+fn sys_pipe2(fds: usize, flags: usize) i64 {
+    if (!user_ok(fds, 8, true)) { return -EFAULT; }
+    var p = NONE;
+    for (i in 0..MAX_PIPES) {
+        if (!unsafe { p_used[i] }) {
+            p = i;
+            break;
         }
     }
-    return ready;
+    if (p == NONE) { return -ENFILE; }
+    let r = new_file(PIPE_R, 0, p, (flags & O_NONBLOCK));
+    if (r == NONE) { return -ENFILE; }
+    let w = new_file(PIPE_W, 0, p, 1 | (flags & O_NONBLOCK));
+    if (w == NONE) {
+        unsafe { f_refs[r] = 0; }
+        return -ENFILE;
+    }
+    unsafe {
+        p_used[p] = true;
+        p_head[p] = 0;
+        p_len[p] = 0;
+        p_readers[p] = 1;
+        p_writers[p] = 1;
+    }
+    let cloexec = (flags & O_CLOEXEC) != 0;
+    let a = install(r, 0, cloexec);
+    if (a < 0) {
+        put_file(w);
+        return a;
+    }
+    let b = install(w, 0, cloexec);
+    if (b < 0) {
+        _ = sys_close(a as usize);
+        return b;
+    }
+    unsafe {
+        *int_to_ptr[i32](fds) = a as i32;
+        *int_to_ptr[i32](fds + 4) = b as i32;
+    }
+    return 0;
 }
 
-fn sys_pidfd_open(pid: usize) i64 {
-    let fd = free_fd(0);
-    if (fd == MAX_FDS) { return -EMFILE; }
-    unsafe {
-        cur.fd_node[fd] = MAX_NODES + 1;
-        cur.fd_pos[fd] = pid;
-        cur.fd_cloexec[fd] = true;
+// What is in the pipe, waiting for some unless no one can write any more
+// (0: end of file) or it doesn't block.
+fn pipe_read(f: usize, buf: usize, len: usize) i64 {
+    if (len == 0) { return 0; }
+    let p = unsafe { f_obj[f] };
+    while (true) {
+        unsafe {
+            if (p_len[p] > 0) {
+                let n = min_u(len, p_len[p]);
+                for (i in 0..n) { *int_to_ptr[u8](buf + i) = p_buf[p * PIPE_SIZE + (p_head[p] + i) % PIPE_SIZE]; }
+                p_head[p] = (p_head[p] + n) % PIPE_SIZE;
+                p_len[p] -= n;
+                wake(CH_IO);
+                return n as i64;
+            }
+            if (p_writers[p] == 0) { return 0; }
+            if ((f_flags[f] & O_NONBLOCK) != 0) { return -EAGAIN; }
+        }
+        block(CH_IO);
+        check_signals();
     }
-    return fd as i64;
+    return 0;
+}
+
+// Writes all of it, waiting for room, unless it doesn't block; with no one
+// to read it, SIGPIPE, and EPIPE if that doesn't end the process.
+fn pipe_write(f: usize, buf: usize, len: usize) i64 {
+    let p = unsafe { f_obj[f] };
+    var done: usize = 0;
+    while (done < len) {
+        unsafe {
+            if (p_readers[p] == 0) {
+                _ = signal_group(cur.tgid, 13);
+                check_signals();
+                return if (done > 0) done as i64 else -EPIPE;
+            }
+            let room = PIPE_SIZE - p_len[p];
+            if (room > 0) {
+                let n = min_u(len - done, room);
+                let tail = p_head[p] + p_len[p];
+                for (i in 0..n) { p_buf[p * PIPE_SIZE + (tail + i) % PIPE_SIZE] = *int_to_ptr[u8](buf + done + i); }
+                p_len[p] += n;
+                done += n;
+                wake(CH_IO);
+                continue;
+            }
+            if ((f_flags[f] & O_NONBLOCK) != 0) { return if (done > 0) done as i64 else -EAGAIN; }
+        }
+        block(CH_IO);
+        check_signals();
+    }
+    return done as i64;
+}
+
+// ---- waiting for descriptors: poll and epoll ------------------------------------------
+
+let POLLIN: u32 = 1;
+let POLLOUT: u32 = 4;
+let POLLERR: u32 = 8;
+let POLLHUP: u32 = 0x10;
+let POLLNVAL: u32 = 0x20;
+let POLLRDHUP: u32 = 0x2000;
+let FOREVER: u64 = 0xFFFFFFFFFFFFFFFF;
+
+// What open file f is ready for, as poll and epoll say it: the console
+// and files always; a pipe when there is something in it or room, and
+// the hang-up of its other end; a pidfd once its process has ended.
+fn ready_mask(f: usize) u32 {
+    unsafe {
+        let kind = f_kind[f];
+        if (kind == PIPE_R) {
+            let p = f_obj[f];
+            var m: u32 = 0;
+            if (p_len[p] > 0) { m |= POLLIN; }
+            if (p_writers[p] == 0) { m |= POLLHUP | POLLRDHUP; }
+            return m;
+        }
+        if (kind == PIPE_W) {
+            let p = f_obj[f];
+            var m: u32 = 0;
+            if (p_len[p] < PIPE_SIZE) { m |= POLLOUT; }
+            if (p_readers[p] == 0) { m |= POLLERR; }
+            return m;
+        }
+        if (kind == PIDFD) { return if (group_alive(f_obj[f])) 0 else POLLIN; }
+        if (kind == EPOLL) { return 0; }
+        return POLLIN | POLLOUT;
+    }
+}
+
+// The deadline of a wait of ms milliseconds (negative: forever) or of the
+// timespec at ts (none: forever): FOREVER, 0 for no wait, else nanos.
+fn deadline_ms(ms: usize) u64 {
+    let t = sign32(ms);
+    if (t < 0) { return FOREVER; }
+    if (t == 0) { return 0; }
+    return nanos() + (t as u64) * 1000000;
+}
+
+fn deadline_ts(ts: usize) u64 {
+    if (ts == 0) { return FOREVER; }
+    if (!user_ok(ts, 16, false)) { return 0; }
+    let ns = unsafe { *int_to_ptr[u64](ts) * 1000000000 + *int_to_ptr[u64](ts + 8) };
+    return if (ns == 0) 0 else nanos() + ns;
+}
+
+// Waits for something to happen to a descriptor, until the deadline;
+// false once it has passed.
+fn wait_io(deadline: u64) bool {
+    if (deadline == 0) { return false; }
+    if (deadline != FOREVER && nanos() >= deadline) { return false; }
+    _ = block_until(CH_IO, if (deadline == FOREVER) 0 else deadline);
+    check_signals();
+    return true;
+}
+
+fn sys_poll(fds: usize, n: usize, deadline: u64) i64 {
+    if (n > 64 || !user_ok(fds, 8 * n, true)) { return -EFAULT; }
+    while (true) {
+        var ready: i64 = 0;
+        for (i in 0..n) {
+            let at = fds + 8 * i;
+            unsafe {
+                let fd = *int_to_ptr[i32](at);
+                let events = *int_to_ptr[u16](at + 4) as u32;
+                var got: u32 = 0;
+                if (fd >= 0) {
+                    let f = file_of(fd as usize);
+                    got = if (f == NONE) POLLNVAL else ready_mask(f) & (events | POLLERR | POLLHUP);
+                }
+                *int_to_ptr[u16](at + 6) = got as u16;
+                if (got != 0) { ready += 1; }
+            }
+        }
+        if (ready > 0 || !wait_io(deadline)) { return ready; }
+    }
+    return 0;
+}
+
+fn sys_pidfd_open(pid: usize, flags: usize) i64 {
+    let tgid = pid & 0xFFFFFFFF;
+    let k = find_task(tgid);
+    if (k == NONE || proc_of(k).tgid != tgid) { return -ESRCH; }
+    let f = new_file(PIDFD, 0, tgid, 0 | (flags & O_NONBLOCK));
+    if (f == NONE) { return -ENFILE; }
+    return install(f, 0, true);
+}
+
+// An epoll instance: an interest list of open files, each with the
+// descriptor it was added by, the events wanted and the caller's data.
+// Level-triggered; EPOLLONESHOT disarms an entry once it is reported.
+let MAX_EPOLLS: usize = 16;
+let EP_SIZE: usize = 32;
+let EPOLLONESHOT: u32 = 0x40000000;
+
+var ep_used: [16]bool;
+var ep_file: [512]usize;                // file + 1, 0: a free entry
+var ep_fd: [512]usize;
+var ep_events: [512]u32;
+var ep_data: [512]u64;
+var ep_armed: [512]bool;
+
+fn sys_epoll_create(flags: usize) i64 {
+    for (e in 0..MAX_EPOLLS) {
+        unsafe {
+            if (ep_used[e]) { continue; }
+            let f = new_file(EPOLL, 0, e, 2);
+            if (f == NONE) { return -ENFILE; }
+            ep_used[e] = true;
+            for (i in 0..EP_SIZE) { ep_file[e * EP_SIZE + i] = 0; }
+            return install(f, 0, (flags & O_CLOEXEC) != 0);
+        }
+    }
+    return -ENFILE;
+}
+
+// Every epoll instance forgets open file f, which has closed.
+fn epoll_forget(f: usize) {
+    for (i in 0..(MAX_EPOLLS * EP_SIZE)) {
+        unsafe { if (ep_file[i] == f + 1) { ep_file[i] = 0; } }
+    }
+}
+
+fn sys_epoll_ctl(epfd: usize, op: usize, fd_in: usize, event: usize) i64 {
+    let ef = file_of(epfd);
+    if (ef == NONE) { return -EBADF; }
+    if (unsafe { f_kind[ef] } != EPOLL) { return -EINVAL; }
+    let e = unsafe { f_obj[ef] };
+    let fd = fd_in & 0xFFFFFFFF;
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    if (f == ef) { return -EINVAL; }
+    var at = NONE;
+    for (i in (e * EP_SIZE)..((e + 1) * EP_SIZE)) {
+        if (unsafe { ep_file[i] == f + 1 && ep_fd[i] == fd }) { at = i; }
+    }
+    if (op == 2) {                                          // EPOLL_CTL_DEL
+        if (at == NONE) { return -ENOENT; }
+        unsafe { ep_file[at] = 0; }
+        return 0;
+    }
+    if (op != 1 && op != 3) { return -EINVAL; }
+    if (!user_ok(event, 12, false)) { return -EFAULT; }
+    if (op == 1) {                                          // EPOLL_CTL_ADD
+        if (at != NONE) { return -EEXIST; }
+        for (i in (e * EP_SIZE)..((e + 1) * EP_SIZE)) {
+            if (unsafe { ep_file[i] } == 0) {
+                at = i;
+                break;
+            }
+        }
+        if (at == NONE) { return -ENOSPC; }
+    } else if (at == NONE) {                                // EPOLL_CTL_MOD
+        return -ENOENT;
+    }
+    unsafe {
+        ep_file[at] = f + 1;
+        ep_fd[at] = fd;
+        ep_events[at] = *int_to_ptr[u32](event);
+        ep_data[at] = *int_to_ptr[u64](event + 4);
+        ep_armed[at] = true;
+    }
+    wake(CH_IO);                                            // a waiter may have a new thing to report
+    return 0;
+}
+
+fn sys_epoll_wait(epfd: usize, events: usize, max_in: usize, deadline: u64) i64 {
+    let ef = file_of(epfd);
+    if (ef == NONE) { return -EBADF; }
+    if (unsafe { f_kind[ef] } != EPOLL) { return -EINVAL; }
+    let max = sign32(max_in);
+    if (max <= 0) { return -EINVAL; }
+    if (!user_ok(events, 12 * (max as usize), true)) { return -EFAULT; }
+    let e = unsafe { f_obj[ef] };
+    while (true) {
+        var n: usize = 0;
+        for (i in (e * EP_SIZE)..((e + 1) * EP_SIZE)) {
+            if (n == max as usize) { break; }
+            unsafe {
+                if (ep_file[i] == 0 || !ep_armed[i]) { continue; }
+                let m = ready_mask(ep_file[i] - 1) & (ep_events[i] | POLLERR | POLLHUP);
+                if (m == 0) { continue; }
+                *int_to_ptr[u32](events + 12 * n) = m;
+                *int_to_ptr[u64](events + 12 * n + 4) = ep_data[i];
+                if ((ep_events[i] & EPOLLONESHOT) != 0) { ep_armed[i] = false; }
+                n += 1;
+            }
+        }
+        if (n > 0 || !wait_io(deadline)) { return n as i64; }
+    }
+    return 0;
 }
 
 // ---- files --------------------------------------------------------------------
@@ -1722,15 +2664,9 @@ fn sys_openat(dirfd: usize, path: usize, flags: usize) i64 {
     if ((flags & 0x10000) != 0 && kind != DIR) { return -ENOTDIR; }   // O_DIRECTORY
     if (writing && kind == REG) { return -EROFS; }
     if (writing && kind == DIR) { return -EISDIR; }
-    let fd = free_fd(0);
-    if (fd == MAX_FDS) { return -EMFILE; }
-    if (kind == FB) { graphics_mode(); }
-    unsafe {
-        cur.fd_node[fd] = node + 1;
-        cur.fd_pos[fd] = 0;
-        cur.fd_cloexec[fd] = (flags & 0x80000) != 0;
-    }
-    return fd as i64;
+    let fd = open_node(node, flags);
+    if (fd >= 0 && kind == FB) { graphics_mode(); }
+    return fd;
 }
 
 // struct stat of a node, or of a pidfd for MAX_NODES.
@@ -1765,7 +2701,12 @@ fn fill_stat(st: usize, n: usize) i64 {
 fn sys_fstat(fd: usize, st: usize) i64 {
     let kind = kind_of(fd);
     if (kind == 0) { return -EBADF; }
-    return fill_stat(st, if (kind == PIDFD) MAX_NODES else node_of(fd));
+    if (kind == PIPE_R || kind == PIPE_W) {
+        let r = fill_stat(st, MAX_NODES);
+        if (r == 0) { unsafe { *int_to_ptr[u32](st + 24) = 0x1180; } }   // a FIFO, rw-------
+        return r;
+    }
+    return fill_stat(st, if (kind == PIDFD || kind == EPOLL) MAX_NODES else node_of(fd));
 }
 
 fn sys_stat(dirfd: usize, path: usize, st: usize) i64 {
@@ -1825,7 +2766,8 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
     if (kind != DIR) { return -ENOTDIR; }
     if (!user_ok(buf, count, true)) { return -EFAULT; }
     let dir = node_of(fd);
-    var pos = unsafe { cur.fd_pos[fd] };
+    let f = file_of(fd);
+    var pos = unsafe { f_pos[f] };
     var w: usize = 0;
     while (true) {
         // The entry at pos: its node, and where its name is.
@@ -1862,7 +2804,7 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
         w += reclen;
         pos = next;
     }
-    unsafe { cur.fd_pos[fd] = pos; }
+    unsafe { f_pos[f] = pos; }
     return w as i64;
 }
 
@@ -1977,15 +2919,16 @@ fn fb_ioctl(request: usize, arg: usize) i64 {
 
 fn sys_brk(want: usize) usize {
     unsafe {
-        if (want < cur.brk_start || want > cur.brk_start + BRK_MAX) { return cur.brk_now; }
-        let old_end = (cur.brk_now + mm.PAGE - 1) & ~(mm.PAGE - 1);
+        let s = cur.space;
+        if (want < s_brk_start[s] || want > s_brk_start[s] + BRK_MAX) { return s_brk_now[s]; }
+        let old_end = (s_brk_now[s] + mm.PAGE - 1) & ~(mm.PAGE - 1);
         let new_end = (want + mm.PAGE - 1) & ~(mm.PAGE - 1);
         if (new_end > old_end) {
-            if (!mm.map_fresh(cur.root, old_end, new_end, mm.USER | mm.WRITABLE | mm.NO_EXEC)) { return cur.brk_now; }
+            if (!mm.map_fresh(root(), old_end, new_end, mm.USER | mm.WRITABLE | mm.NO_EXEC)) { return s_brk_now[s]; }
         } else if (new_end < old_end) {
-            mm.unmap(cur.root, new_end, old_end);
+            mm.unmap(root(), new_end, old_end);
         }
-        cur.brk_now = want;
+        s_brk_now[s] = want;
         return want;
     }
 }
@@ -2006,10 +2949,10 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
         if ((flags & 0x10) != 0) {                          // MAP_FIXED
             if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || size > mm.USER_END - addr) { return -EINVAL; }
             at = addr;
-            mm.unmap(cur.root, at, at + size);
+            mm.unmap(root(), at, at + size);
         } else {
-            at = cur.mmap_next;
-            cur.mmap_next += size + mm.PAGE;                // a gap between mappings
+            at = s_mmap_next[cur.space];
+            s_mmap_next[cur.space] += size + mm.PAGE;       // a gap between mappings
         }
         if (prot == 0) { return at as i64; }
         var pte = mm.USER;
@@ -2018,13 +2961,13 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
         if (kind == FB) {
             var p: usize = 0;
             while (p < size) {
-                if (!mm.map(cur.root, at + p, 0xA0000 + p, pte | mm.DEVICE)) { return -ENOMEM; }
+                if (!mm.map(root(), at + p, 0xA0000 + p, pte | mm.DEVICE)) { return -ENOMEM; }
                 p += mm.PAGE;
             }
             return at as i64;
         }
-        if (!mm.map_fresh(cur.root, at, at + size, pte)) {
-            mm.unmap(cur.root, at, at + size);
+        if (!mm.map_fresh(root(), at, at + size, pte)) {
+            mm.unmap(root(), at, at + size);
             return -ENOMEM;
         }
         if (kind == REG) {
@@ -2042,8 +2985,43 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
 
 fn sys_munmap(addr: usize, len: usize) i64 {
     if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || len > mm.USER_END - addr) { return -EINVAL; }
-    mm.unmap(unsafe { cur.root }, addr, addr + len);
+    mm.unmap(root(), addr, addr + len);
     return 0;
+}
+
+// Pages get the protection asked for; pages not there yet come, fresh,
+// and PROT_NONE takes them away (a guard page has nothing in it).
+fn sys_mprotect(addr: usize, len: usize, prot: usize) i64 {
+    if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || len > mm.USER_END - addr) { return -EINVAL; }
+    let end = (addr + len + mm.PAGE - 1) & ~(mm.PAGE - 1);
+    let r = root();
+    if (prot == 0) {
+        mm.unmap(r, addr, end);
+    } else {
+        var flags = mm.USER;
+        if ((prot & 2) != 0) { flags |= mm.WRITABLE; }
+        if ((prot & 4) == 0) { flags |= mm.NO_EXEC; }
+        var va = addr;
+        while (va < end) {
+            let e = mm.lookup(r, va);
+            if ((e & mm.PRESENT) != 0) {
+                mm.set_flags(r, va, flags | (e & mm.DEVICE));
+            } else if (!mm.map_fresh(r, va, va + mm.PAGE, flags)) {
+                return -ENOMEM;
+            }
+            va += mm.PAGE;
+        }
+    }
+    unsafe { write_cr3(r); }                                // the TLB forgets the old protection
+    return 0;
+}
+
+// One CPU.
+fn sys_sched_getaffinity(len: usize, mask: usize) i64 {
+    if (len < 8) { return -EINVAL; }
+    if (!user_ok(mask, 8, true)) { return -EFAULT; }
+    unsafe { *int_to_ptr[u64](mask) = 1; }
+    return 8;
 }
 
 fn sys_arch_prctl(code: usize, addr: usize) i64 {
@@ -2125,19 +3103,29 @@ fn sys_nanosleep(req: usize) i64 {
     return 0;
 }
 
-// One thread: there is never anyone to wake, nor anyone to wake a waiter.
-fn sys_futex(addr: usize, op: usize, val: usize, timeout: usize) i64 {
+// A futex: FUTEX_WAIT(_BITSET) sleeps while the word at addr holds val,
+// until FUTEX_WAKE(_BITSET) on the same word of the same address space, or
+// the timeout: relative for FUTEX_WAIT, a time on the clock for the
+// bitset one (every clock here counts from boot). The bitsets themselves
+// are ignored: everyone matches.
+fn sys_futex(addr: usize, op: usize, val: usize, timeout: usize, val3: usize) i64 {
     let cmd = op & 0x7F;
-    if (cmd == 1) { return 0; }                             // FUTEX_WAKE
-    if (cmd == 0 || cmd == 9) {                             // FUTEX_WAIT(_BITSET)
-        if (!user_ok(addr, 4, false)) { return -EFAULT; }
-        if (unsafe { *int_to_ptr[u32](addr) } as usize != (val & 0xFFFFFFFF)) { return -EAGAIN; }
-        if (timeout != 0) { return -ETIMEDOUT; }
-        say_name();
-        say(": waits forever on a futex\n");
-        do_exit(SIGNALLED + 9);
+    let chan = futex_chan(unsafe { cur.space }, addr);
+    if (cmd == 1 || cmd == 10) { return wake_n(chan, val & 0x7FFFFFFF) as i64; }
+    if (cmd != 0 && cmd != 9) { return -ENOSYS; }
+    if ((addr & 3) != 0 || !user_ok(addr, 4, false)) { return -EFAULT; }
+    if (unsafe { *int_to_ptr[u32](addr) } as usize != (val & 0xFFFFFFFF)) { return -EAGAIN; }
+    var deadline: u64 = 0;
+    if (timeout != 0) {
+        if (!user_ok(timeout, 16, false)) { return -EFAULT; }
+        let ns = unsafe { *int_to_ptr[u64](timeout) * 1000000000 + *int_to_ptr[u64](timeout + 8) };
+        deadline = if (cmd == 0) nanos() + ns else ns;
+        if (deadline <= nanos()) { return -ETIMEDOUT; }
     }
-    return -ENOSYS;
+    _ = val3;
+    let timed_out = block_until(chan, deadline);
+    check_signals();
+    return if (timed_out) -ETIMEDOUT else 0;
 }
 
 fn sys_getrandom(buf: usize, len: usize) i64 {
@@ -2177,7 +3165,7 @@ fn kexception(frame: usize) {
         return;
     }
     let addr = unsafe { read_cr2() };
-    if (vector == 14 && from_user && unsafe { cur.root } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
+    if (vector == 14 && from_user && unsafe { root() } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
     if (from_user) {
         say_name();
         say(": ");
@@ -2318,7 +3306,9 @@ fn command(cmd: []u8, text: []u8, starts: []usize, lens: []usize) bool {
     if (same(cmd, "halt")) {
         return false;
     } else if (same(cmd, "help")) {
-        say("Type a program's path (or name in /bin) and its arguments. Also: files, mem, strace PROGRAM ARGS, halt.\n");
+        say("Type a program's path (or name in /bin) and its arguments. Also: files, mem, keymap us|fi, strace PROGRAM ARGS, halt.\n");
+    } else if (same(cmd, "keymap")) {
+        if (starts.len() < 2 || !set_keymap(text[starts[1]..starts[1] + lens[1]])) { say("keymap: us or fi\n"); }
     } else if (same(cmd, "files")) {
         say_files();
     } else if (same(cmd, "mem")) {
@@ -2382,6 +3372,24 @@ fn run_words(node: usize, words: []u8, starts: []usize, lens: []usize) i64 {
     return run(node, 0, text[..used], at[..count], len[..count], argc);
 }
 
+// The kernel's command line (QEMU's -append): keymap=fi or keymap=us.
+fn kernel_options(info_phys: usize) {
+    unsafe {
+        let info = mm.DIRECT + info_phys;
+        if ((*int_to_ptr[u32](info) & 4) == 0) { return; }
+        let line = mm.DIRECT + *int_to_ptr[u32](info + 16) as usize;
+        var i: usize = 0;
+        while (*int_to_ptr[u8](line + i) != 0) {
+            if (i + 9 <= 256 && same(raw_slice(int_to_ptr[u8](line + i), 7), "keymap=")) {
+                var n: usize = 0;
+                while (*int_to_ptr[u8](line + i + 7 + n) > 32) { n += 1; }
+                if (!set_keymap(raw_slice(int_to_ptr[u8](line + i + 7), n))) { say("unknown keymap\n"); }
+            }
+            i += 1;
+        }
+    }
+}
+
 @export("kmain")
 fn kmain(info_phys: usize) {
     serial_init();
@@ -2391,8 +3399,13 @@ fn kmain(info_phys: usize) {
         boot_tsc = rdtsc();
         seed = boot_tsc | 1;
         cur = new_proc();
+        s_refs[0] = 1;                                      // the kernel's space and the monitor's table: always
+        fdt_refs[0] = 1;
+        console_reader = NONE;
     }
     say("BunnyHopper OS: a kernel in BunnyHopper that runs Linux programs\n");
+    keymaps_init();
+    kernel_options(info_phys);
     read_modules(info_phys);
     unsafe {
         console = add_node("/dev/console".bytes(), CONSOLE, 0, 0);

@@ -1,0 +1,47 @@
+// capture COMMAND [ARGS...]: runs a command with std's os.Command.output,
+// which reads its output and errors through two pipes and waits for it to
+// end through its pidfd: all with epoll, on the runtime's poll thread. Then
+// prints what it said, line by line, and how it ended.
+
+import "std/io";
+import "std/os";
+
+fn show(name: str, bytes: []u8) {
+    var line_no: usize = 1;
+    var start: usize = 0;
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 10) {
+            io.print("{} {}: {}\n", name, line_no, str.from_utf8(bytes[start..i]) catch (_) "(not UTF-8)");
+            line_no += 1;
+            start = i + 1;
+        }
+    }
+    if (start < bytes.len()) {
+        io.print("{} {}: {}\n", name, line_no, str.from_utf8(bytes[start..]) catch (_) "(not UTF-8)");
+    }
+}
+
+pub fn main() {
+    let args = os.args() catch (_) {
+        io.eprint("capture: arguments that aren't UTF-8\n");
+        os.exit(2);
+    };
+    if (args.len() < 2) {
+        io.eprint("usage: capture COMMAND [ARGS...]\n");
+        os.exit(2);
+    }
+    var cmd = os.Command.new(args[1]);
+    cmd.args(args[2..]);
+    let out = cmd.output() catch (e) {
+        io.eprint("capture: {}: {}\n", args[1], e);
+        os.exit(1);
+    };
+    show("out", out.stdout[..]);
+    show("err", out.stderr[..]);
+    io.print("captured {} bytes of output and {} of errors; ", out.stdout.len(), out.stderr.len());
+    if let (sig = out.status.signal()) {
+        io.print("killed by signal {}\n", sig);
+    } else {
+        io.print("exit status {}\n", out.status.code() ?? -1);
+    }
+}

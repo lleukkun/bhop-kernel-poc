@@ -29,6 +29,7 @@ done
 if [ -n "${BHOPC:-}" ]; then
     "$BHOPC" build --opt=3 -o "$root/bin/sh" bsh.bhop
     "$BHOPC" build --opt=3 -o "$root/bin/bhello" bhello.bhop
+    "$BHOPC" build --opt=3 -o "$root/bin/capture" capture.bhop
     (cd .. && "$BHOPC" build --opt=3 -o build/root/bin/fbbunny fbbunny.bhop)
 fi
 cat > "$root/etc/motd" <<'MOTD'
