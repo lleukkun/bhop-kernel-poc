@@ -1,0 +1,110 @@
+// The hopping bunny again, from a Linux program in user mode this time: it
+// renders with hop/hop.bhop into a frame of its own and copies each frame
+// to /dev/fb0, mapped with mmap, with the palette set by FBIOPUTCMAP and
+// each frame shown after FBIO_WAITFORVSYNC, as a program for Linux's fbdev
+// would. On BunnyHopper OS, /dev/fb0 is VGA mode 13h: 320x200 in 256
+// colours.
+//
+// fbbunny [SECONDS]: runs for that long (one lap, 12 s, by default) or
+// until Ctrl-C, then prints its frame rate.
+
+import "std/io";
+import "std/os";
+import "std/time";
+import "gfx";
+import "hop";
+
+extern fn open(path: cstr, flags: c_int, ..) c_int;
+extern fn ioctl(fd: c_int, request: c_ulong, ..) c_int;
+extern fn mmap(addr: ?*c_void, len: c_size_t, prot: c_int, flags: c_int, fd: c_int, off: c_long) ?*c_void;
+extern fn close(fd: c_int) c_int;
+
+let O_RDWR: c_int = 2;
+let PROT_READ_WRITE: c_int = 3;
+let MAP_SHARED: c_int = 1;
+let FBIOGET_VSCREENINFO: c_ulong = 0x4600;
+let FBIOGET_FSCREENINFO: c_ulong = 0x4602;
+let FBIOPUTCMAP: c_ulong = 0x4605;
+let FBIO_WAITFORVSYNC: c_ulong = 0x40044620;
+
+// struct fb_cmap.
+struct Cmap {
+    start: u32;
+    len: u32;
+    red: *u16;
+    green: *u16;
+    blue: *u16;
+    transp: ?*u16;
+}
+
+fn fail_with(what: str) {
+    io.eprint("fbbunny: {}\n", what);
+    os.exit(1);
+}
+
+// The palette, from hop's 6-bit channels to fbdev's 16.
+fn put_palette(fd: c_int, rgb: []u8) {
+    var r = [256]u16{};
+    var g = [256]u16{};
+    var b = [256]u16{};
+    for (i in (0 as usize)..256) {
+        r[i] = (rgb[3 * i] as u16) << 10;
+        g[i] = (rgb[3 * i + 1] as u16) << 10;
+        b[i] = (rgb[3 * i + 2] as u16) << 10;
+    }
+    unsafe {
+        var map = Cmap{ start = 0, len = 256, red = ptr_of(mut r[0]), green = ptr_of(mut g[0]), blue = ptr_of(mut b[0]), transp = null };
+        if (ioctl(fd, FBIOPUTCMAP, ptr_of(mut map)) != 0) { fail_with("FBIOPUTCMAP failed"); }
+    }
+}
+
+fn show(screen: []mut u8, back: []u8) {
+    for (i in 0..back.len()) { screen[i] = back[i]; }
+}
+
+pub fn main() {
+    var seconds: f64 = 12.0;
+    if let (a = os.arg(1)) { seconds = parse_float[f64](a.bytes()) catch 12.0; }
+    let fd = unsafe { open(c"/dev/fb0", O_RDWR) };
+    if (fd < 0) { fail_with("can't open /dev/fb0"); }
+    var var_info = [40]u32{};                               // struct fb_var_screeninfo
+    var fix_info = [20]u32{};                               // struct fb_fix_screeninfo
+    if (unsafe { ioctl(fd, FBIOGET_VSCREENINFO, ptr_of(mut var_info[0])) } != 0 ||
+        unsafe { ioctl(fd, FBIOGET_FSCREENINFO, ptr_of(mut fix_info[0])) } != 0) {
+        fail_with("not a framebuffer");
+    }
+    let (width, height, bpp, pitch) = (var_info[0], var_info[1], var_info[6], fix_info[12]);
+    if (width != 320 || height != 200 || bpp != 8 || pitch != 320) {
+        io.eprint("fbbunny: needs 320x200 in 8 bits a pixel, not {}x{} in {}\n", width, height, bpp);
+        os.exit(1);
+    }
+    let map = unsafe { mmap(null, 64000, PROT_READ_WRITE, MAP_SHARED, fd, 0) };
+    var at: usize = 0;
+    if let (p = map) { at = unsafe { ptr_to_int(p) }; }
+    if (at == 0 || at == ~(0 as usize)) { fail_with("can't map /dev/fb0"); }
+
+    var rgb = [768]u8{};
+    hop.palette(mut rgb[..]);
+    let mesh = hop.new_mesh();
+    let stars = hop.new_stars();
+    var proj = hop.new_proj();
+    var back = [64000]u8{};
+    var zbuf = [64000]f64{};
+    let start = time.now();
+    var frames: u64 = 0;
+    while (true) {
+        let s = ((start.elapsed() as i64) as f64) / 1e9;
+        if (s >= seconds) { break; }
+        _ = hop.render(mesh, mut proj, mut zbuf[..], mut back[..], stars, hop.wrap(s), "IN USER MODE, ON A FRAMEBUFFER");
+        let title = hop.title_rgb(hop.wrap(s));
+        for (k in (0 as usize)..3) { rgb[3 * (hop.TITLE as usize) + k] = title[k]; }
+        var zero: u32 = 0;
+        _ = unsafe { ioctl(fd, FBIO_WAITFORVSYNC, ptr_of(mut zero)) };
+        put_palette(fd, rgb[..]);
+        unsafe { show(mut raw_slice_mut(int_to_ptr[u8](at), 64000), back[..]); }
+        frames += 1;
+    }
+    _ = unsafe { close(fd) };
+    let ms = (start.elapsed() as i64) / 1000000;
+    io.print("fbbunny: {} frames in {} ms\n", frames, ms);
+}

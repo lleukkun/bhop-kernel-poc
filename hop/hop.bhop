@@ -1,0 +1,528 @@
+// The hopping bunny, in software 3D: a mesh of ellipsoids, transformed, lit
+// per vertex (Lambert, Blinn and a rim light), and rasterized with a
+// z-buffer, Gouraud shading and ordered dithering into 64-step colour ramps
+// of a 256-colour palette. The floor is ray-cast per row. Everything moves
+// with a period of LOOP seconds, one lap of 16 hops.
+//
+// Pure computation: bunny.bhop shows it in mode 13h from the kernel,
+// user/fbbunny.bhop from a Linux program through /dev/fb0.
+
+import "std/math";
+import "gfx";
+
+pub let LOOP: f64 = 12.0;               // seconds: 16 hops of 0.75
+let MAXV: usize = 6000;
+let MAXT: usize = 11000;
+let F: f64 = 280.0;                 // focal length in pixels
+let PI: f64 = 3.141592653589793;
+
+// Palette: index bases of the colour ramps.
+let SKY: u8 = 1;                    // 63 shades, top to horizon
+let TILE_A: u8 = 64;                // 32, night to the light tile
+let TILE_B: u8 = 96;                // 32, night to the dark tile
+let FUR: u8 = 128;                  // 64
+let PINK: u8 = 192;                 // 32
+let EYE: u8 = 224;                  // 16
+pub let TITLE: u8 = 240;                // cycles through a rainbow
+let STAR: u8 = 254;
+pub let WHITE: u8 = 255;
+
+// Materials.
+let M_FUR: u8 = 0;
+let M_PINK: u8 = 1;
+let M_EYE: u8 = 2;
+
+// The camera: at EYE_Y, EYE_Z, looking down at the middle of the floor.
+let EYE_Y: f64 = 2.6;
+let EYE_Z: f64 = -8.5;
+
+let BAYER: [16]u8 = [16]u8{ 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+fn sin(a: f64) f64 {
+    // To [-pi, pi], then to [-pi/2, pi/2], then a Taylor series.
+    let k = ((a / (2.0 * PI)) + 1000.5) as i64 - 1000;
+    var x = a - (k as f64) * 2.0 * PI;
+    if (x > PI / 2.0) { x = PI - x; }
+    if (x < -PI / 2.0) { x = -PI - x; }
+    let x2 = x * x;
+    return x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))));
+}
+
+fn cos(a: f64) f64 {
+    return sin(a + PI / 2.0);
+}
+
+fn floor_i(x: f64) i64 {
+    let t = x as i64;
+    return if ((t as f64) > x) t - 1 else t;
+}
+
+fn clamp01(x: f64) f64 {
+    return if (x < 0.0) 0.0 else if (x > 1.0) 1.0 else x;
+}
+
+fn mix(a: f64, b: f64, t: f64) f64 {
+    return a + (b - a) * t;
+}
+
+// n colours from c0 through c1, t1 of the way along, to c2.
+fn ramp(rgb: []mut u8, base: u8, n: usize, c0: [3]f64, t1: f64, c1: [3]f64, c2: [3]f64) {
+    for (j in (0 as usize)..n) {
+        let t = (j as f64) / ((n - 1) as f64);
+        var c = [3]f64{ 0.0, 0.0, 0.0 };
+        for (k in (0 as usize)..3) {
+            c[k] = if (t < t1) mix(c0[k], c1[k], t / t1)
+                   else mix(c1[k], c2[k], (t - t1) / (1.0 - t1));
+        }
+        for (k in (0 as usize)..3) { rgb[3 * (base as usize + j) + k] = c[k] as u8; }
+    }
+}
+
+// The palette, 6 bits a channel as the VGA DAC takes it: 3 bytes for each
+// of the 256 colours. TITLE is set each frame (title_rgb).
+pub fn palette(rgb: []mut u8) {
+    for (k in (0 as usize)..3) { rgb[k] = 0; }
+    ramp(mut rgb, SKY, 63, [3]f64{ 2.0, 2.0, 10.0 }, 0.6, [3]f64{ 12.0, 5.0, 24.0 }, [3]f64{ 24.0, 8.0, 28.0 });
+    ramp(mut rgb, TILE_A, 32, [3]f64{ 5.0, 2.0, 8.0 }, 0.6, [3]f64{ 30.0, 28.0, 40.0 }, [3]f64{ 50.0, 48.0, 58.0 });
+    ramp(mut rgb, TILE_B, 32, [3]f64{ 5.0, 2.0, 8.0 }, 0.6, [3]f64{ 8.0, 9.0, 20.0 }, [3]f64{ 14.0, 16.0, 32.0 });
+    ramp(mut rgb, FUR, 64, [3]f64{ 4.0, 3.0, 9.0 }, 0.6, [3]f64{ 44.0, 40.0, 46.0 }, [3]f64{ 63.0, 62.0, 58.0 });
+    ramp(mut rgb, PINK, 32, [3]f64{ 6.0, 1.0, 4.0 }, 0.7, [3]f64{ 58.0, 28.0, 40.0 }, [3]f64{ 63.0, 50.0, 56.0 });
+    ramp(mut rgb, EYE, 16, [3]f64{ 1.0, 1.0, 3.0 }, 0.75, [3]f64{ 10.0, 8.0, 16.0 }, [3]f64{ 60.0, 60.0, 63.0 });
+    set_rgb(mut rgb, STAR, 36, 36, 46);
+    set_rgb(mut rgb, WHITE, 63, 63, 63);
+}
+
+// The bunny's model: y up, facing +z, its feet at y = 0.
+pub struct Mesh: Plain {
+    px: [6000]f64;
+    py: [6000]f64;
+    pz: [6000]f64;
+    nx: [6000]f64;
+    ny: [6000]f64;
+    nz: [6000]f64;
+    mat: [6000]u8;
+    part: [6000]u8;                 // 0 rigid, 1 left ear, 2 right ear
+    nv: usize;
+    ta: [11000]u16;
+    tb: [11000]u16;
+    tc: [11000]u16;
+    nt: usize;
+}
+
+// An ellipsoid with centre c and radii r, rolled about z and pitched about x
+// around its centre: nu segments around, nv from pole to pole.
+fn add_ellipsoid(m: mut Mesh, c: [3]f64, r: [3]f64, roll: f64, pitch: f64, nu: usize, nv: usize,
+                 mat: u8, part: u8) {
+    let base = m.nv;
+    let cr = cos(roll);
+    let sr = sin(roll);
+    let cp = cos(pitch);
+    let sp = sin(pitch);
+    for (i in (0 as usize)..(nv + 1)) {
+        let th = PI * (i as f64) / (nv as f64);
+        for (j in (0 as usize)..(nu + 1)) {
+            let ph = 2.0 * PI * (j as f64) / (nu as f64);
+            let ux = sin(th) * cos(ph);
+            let uy = cos(th);
+            let uz = sin(th) * sin(ph);
+            var x = ux * r[0];
+            var y = uy * r[1];
+            var z = uz * r[2];
+            var nx = ux / r[0];
+            var ny = uy / r[1];
+            var nz = uz / r[2];
+            let nl = math.sqrt(nx * nx + ny * ny + nz * nz);
+            nx /= nl;
+            ny /= nl;
+            nz /= nl;
+            // Roll, then pitch, both point and normal.
+            let x1 = x * cr - y * sr;
+            let y1 = x * sr + y * cr;
+            x = x1;
+            y = y1 * cp - z * sp;
+            z = y1 * sp + z * cp;
+            let n1 = nx * cr - ny * sr;
+            let m1 = nx * sr + ny * cr;
+            nx = n1;
+            ny = m1 * cp - nz * sp;
+            nz = m1 * sp + nz * cp;
+            let v = m.nv;
+            m.px[v] = c[0] + x;
+            m.py[v] = c[1] + y;
+            m.pz[v] = c[2] + z;
+            m.nx[v] = nx;
+            m.ny[v] = ny;
+            m.nz[v] = nz;
+            m.mat[v] = mat;
+            m.part[v] = part;
+            m.nv += 1;
+        }
+    }
+    for (i in (0 as usize)..nv) {
+        for (j in (0 as usize)..nu) {
+            let v00 = base + i * (nu + 1) + j;
+            let v10 = v00 + nu + 1;
+            let t = m.nt;
+            m.ta[t] = v00 as u16;
+            m.tb[t] = v10 as u16;
+            m.tc[t] = (v10 + 1) as u16;
+            m.ta[t + 1] = v00 as u16;
+            m.tb[t + 1] = (v10 + 1) as u16;
+            m.tc[t + 1] = (v00 + 1) as u16;
+            m.nt += 2;
+        }
+    }
+}
+
+fn build_bunny(m: mut Mesh) {
+    // Body, chest, haunches and feet.
+    add_ellipsoid(mut m, [3]f64{ 0.0, 0.85, -0.15 }, [3]f64{ 0.78, 0.72, 0.95 }, 0.0, 0.0, 32, 20, M_FUR, 0);
+    add_ellipsoid(mut m, [3]f64{ 0.0, 0.95, 0.45 }, [3]f64{ 0.55, 0.6, 0.5 }, 0.0, 0.0, 24, 16, M_FUR, 0);
+    for (s in [2]f64{ -1.0, 1.0 }) {
+        add_ellipsoid(mut m, [3]f64{ 0.5 * s, 0.5, -0.25 }, [3]f64{ 0.3, 0.42, 0.5 }, 0.0, 0.0, 18, 12, M_FUR, 0);
+        add_ellipsoid(mut m, [3]f64{ 0.42 * s, 0.13, 0.15 }, [3]f64{ 0.2, 0.13, 0.45 }, 0.0, 0.0, 16, 10, M_FUR, 0);
+        add_ellipsoid(mut m, [3]f64{ 0.25 * s, 0.15, 0.7 }, [3]f64{ 0.13, 0.15, 0.17 }, 0.0, 0.0, 10, 8, M_FUR, 0);
+    }
+    add_ellipsoid(mut m, [3]f64{ 0.0, 0.95, -1.12 }, [3]f64{ 0.24, 0.24, 0.24 }, 0.0, 0.0, 14, 10, M_FUR, 0);
+    // Head, muzzle, nose, and eyes on the sides of the head, as a rabbit's are.
+    add_ellipsoid(mut m, [3]f64{ 0.0, 1.6, 0.75 }, [3]f64{ 0.5, 0.46, 0.5 }, 0.0, 0.0, 28, 18, M_FUR, 0);
+    add_ellipsoid(mut m, [3]f64{ 0.0, 1.45, 1.12 }, [3]f64{ 0.28, 0.22, 0.2 }, 0.0, 0.0, 16, 10, M_FUR, 0);
+    add_ellipsoid(mut m, [3]f64{ 0.0, 1.52, 1.31 }, [3]f64{ 0.07, 0.05, 0.05 }, 0.0, 0.0, 8, 6, M_PINK, 0);
+    for (s in [2]f64{ -1.0, 1.0 }) {
+        add_ellipsoid(mut m, [3]f64{ 0.42 * s, 1.72, 0.95 }, [3]f64{ 0.07, 0.12, 0.1 }, 0.0, 0.0, 10, 8, M_EYE, 0);
+    }
+    // Ears, each with its pink inside, leaning out and back.
+    var part: u8 = 1;
+    for (s in [2]f64{ -1.0, 1.0 }) {
+        add_ellipsoid(mut m, [3]f64{ 0.21 * s, 2.45, 0.6 }, [3]f64{ 0.18, 0.58, 0.085 }, -0.25 * s, -0.3, 16, 14,
+                      M_FUR, part);
+        add_ellipsoid(mut m, [3]f64{ 0.21 * s, 2.45, 0.65 }, [3]f64{ 0.11, 0.45, 0.05 }, -0.25 * s, -0.3, 12, 10,
+                      M_PINK, part);
+        part += 1;
+    }
+}
+
+// The mesh in screen space for one frame.
+pub struct Proj: Plain {
+    x: [6000]f64;
+    y: [6000]f64;
+    iz: [6000]f64;                  // 1 / depth
+    i: [6000]f64;                   // light, 0 to 1
+    ok: [6000]bool;                 // in front of the camera
+}
+
+// Where the bunny is, and its shape, at one moment.
+struct Pose: Plain {
+    x: f64;
+    z: f64;
+    h: f64;                         // height of the feet above the floor
+    yaw: f64;
+    sy: f64;                        // vertical stretch, and its horizontal pair
+    sxz: f64;
+    ear: f64;                       // ear swing, positive forward
+}
+
+let HOP: f64 = 0.75;                // seconds a hop
+let AIR: f64 = 0.7;                 // of which in the air
+let HEIGHT: f64 = 1.1;
+let STEP: f64 = 0.39269908169872414; // radians of the circle a hop: 2 pi / 16
+let RADIUS: f64 = 2.0;
+let CENTRE_Z: f64 = -0.7;            // of the circle, a little towards the camera
+
+fn smooth(t: f64) f64 {
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn pose_at(s: f64) Pose {
+    let hops = floor_i(s / HOP);
+    let p = s / HOP - (hops as f64);
+    var h = 0.0;
+    var sy = 1.0;
+    var ear = 0.0;
+    var progress = 0.0;
+    if (p < AIR) {
+        let q = p / AIR;
+        h = HEIGHT * 4.0 * q * (1.0 - q);
+        sy = 1.0 + 0.15 * (1.0 - q) * (1.0 - q);
+        ear = -0.5 * (1.0 - 2.0 * q);             // back on the way up, forward coming down
+        progress = smooth(q);
+    } else {
+        let q = (p - AIR) / (1.0 - AIR);
+        let k = sin(PI * q);
+        sy = 1.0 - 0.25 * k + 0.15 * smooth(q);    // squash, then spring
+        ear = mix(0.5, -0.5, smooth(q)) + 0.3 * k;  // flop forward, then back for the next hop
+        progress = 1.0;
+    }
+    let phi = STEP * ((hops as f64) + progress);
+    return Pose{
+        x = RADIUS * cos(phi), z = CENTRE_Z + RADIUS * sin(phi), h = h, yaw = -phi,
+        sy = sy, sxz = 1.0 / math.sqrt(sy), ear = ear,
+    };
+}
+
+// Transforms, lights and projects every vertex of m for pose b.
+fn project(m: Mesh, b: Pose, out: mut Proj) {
+    let cp = 8.5 / math.sqrt(8.5 * 8.5 + 1.6 * 1.6);   // camera pitch, towards (0, 1, 0)
+    let sp = 1.6 / math.sqrt(8.5 * 8.5 + 1.6 * 1.6);
+    let cy = cos(b.yaw);
+    let sy = sin(b.yaw);
+    let ce = cos(b.ear);
+    let se = sin(b.ear);
+    // Light from the upper left, in front; the view from the bunny to the eye.
+    let ll = math.sqrt(0.55 * 0.55 + 0.75 * 0.75 + 0.45 * 0.45);
+    let lx = -0.55 / ll;
+    let ly = 0.75 / ll;
+    let lz = -0.45 / ll;
+    let vx0 = -b.x;
+    let vy0 = EYE_Y - 1.0 - b.h;
+    let vz0 = EYE_Z - b.z;
+    let vl = math.sqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0);
+    let vx = vx0 / vl;
+    let vy = vy0 / vl;
+    let vz = vz0 / vl;
+    let hx0 = lx + vx;
+    let hy0 = ly + vy;
+    let hz0 = lz + vz;
+    let hl = math.sqrt(hx0 * hx0 + hy0 * hy0 + hz0 * hz0);
+    for (v in (0 as usize)..m.nv) {
+        var x = m.px[v];
+        var y = m.py[v];
+        var z = m.pz[v];
+        var nx = m.nx[v];
+        var ny = m.ny[v];
+        var nz = m.nz[v];
+        if (m.part[v] != 0) {
+            // Swing the ear about its root, at y 1.95, z 0.62.
+            let ry = y - 1.95;
+            let rz = z - 0.62;
+            y = 1.95 + ry * ce - rz * se;
+            z = 0.62 + ry * se + rz * ce;
+            let ty = ny * ce - nz * se;
+            nz = ny * se + nz * ce;
+            ny = ty;
+        }
+        // Squash and stretch from the feet: normals by the inverse scale.
+        x *= b.sxz;
+        y *= b.sy;
+        z *= b.sxz;
+        nx /= b.sxz;
+        ny /= b.sy;
+        nz /= b.sxz;
+        let nl = math.sqrt(nx * nx + ny * ny + nz * nz);
+        nx /= nl;
+        ny /= nl;
+        nz /= nl;
+        // Turn to face the way it hops, and place it.
+        let wx = b.x + x * cy + z * sy;
+        let wz = b.z - x * sy + z * cy;
+        let wy = b.h + y;
+        let mx = nx * cy + nz * sy;
+        let mz = -nx * sy + nz * cy;
+        // Light.
+        let diff = mx * lx + ny * ly + mz * lz;
+        let nh = (mx * hx0 + ny * hy0 + mz * hz0) / hl;
+        let nv = mx * vx + ny * vy + mz * vz;
+        var spec = if (nh > 0.0) nh else 0.0;
+        spec *= spec;
+        spec *= spec;
+        spec *= spec;                                 // ^8
+        let mat = m.mat[v];
+        var shine = 0.3;
+        if (mat == M_EYE) {
+            spec *= spec;
+            spec *= spec;                             // ^32
+            shine = 1.0;
+        } else if (mat == M_PINK) {
+            spec *= spec;
+            shine = 0.45;
+        }
+        let rim0 = 1.0 - (if (nv > 0.0) nv else 0.0);
+        let rim = rim0 * rim0 * rim0 * 0.3;
+        var light = 0.14 + 0.72 * (if (diff > 0.0) diff else 0.0) + shine * spec + rim;
+        light *= 0.55 + 0.45 * clamp01(wy / 0.6);     // darker where it meets the floor
+        out.i[v] = clamp01(light);
+        // Camera, then screen.
+        let ry = wy - EYE_Y;
+        let rz = wz - EYE_Z;
+        let yc = ry * cp + rz * sp;
+        let zc = -ry * sp + rz * cp;
+        out.ok[v] = zc > 0.5;
+        if (zc > 0.5) {
+            out.x[v] = 160.0 + F * wx / zc;
+            out.y[v] = 100.0 - F * yc / zc;
+            out.iz[v] = 1.0 / zc;
+        }
+    }
+}
+
+fn shade(base: u8, n: usize, light: f64, x: usize, y: usize) u8 {
+    let d = (BAYER[(y & 3) * 4 + (x & 3)] as f64) / 16.0;
+    var level = (light * ((n - 1) as f64) + d) as usize;
+    if (level > n - 1) { level = n - 1; }
+    return base + level as u8;
+}
+
+fn raster(m: Mesh, p: Proj, back: []mut u8, zbuf: []mut f64) u64 {
+    var drawn: u64 = 0;
+    for (t in (0 as usize)..m.nt) {
+        let a = m.ta[t] as usize;
+        let b = m.tb[t] as usize;
+        let c = m.tc[t] as usize;
+        if (!p.ok[a] || !p.ok[b] || !p.ok[c]) { continue; }
+        let x0 = p.x[a];
+        let y0 = p.y[a];
+        let x1 = p.x[b];
+        let y1 = p.y[b];
+        let x2 = p.x[c];
+        let y2 = p.y[c];
+        let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if (area >= -0.0001) { continue; }            // facing away, or edge-on
+        let minx = math.min(x0, math.min(x1, x2));
+        let maxx = math.max(x0, math.max(x1, x2));
+        let miny = math.min(y0, math.min(y1, y2));
+        let maxy = math.max(y0, math.max(y1, y2));
+        if (maxx < 0.0 || maxy < 0.0 || minx > 319.0 || miny > 199.0) { continue; }
+        let bx0 = if (minx < 0.0) 0 else minx as usize;
+        let by0 = if (miny < 0.0) 0 else miny as usize;
+        let bx1 = if (maxx > 319.0) 319 else maxx as usize;
+        let by1 = if (maxy > 199.0) 199 else maxy as usize;
+        let mat = m.mat[a];
+        let base = if (mat == M_EYE) EYE else if (mat == M_PINK) PINK else FUR;
+        let n: usize = if (mat == M_EYE) 16 else if (mat == M_PINK) 32 else 64;
+        let inv = 1.0 / area;
+        drawn += 1;
+        for (y in by0..(by1 + 1)) {
+            let py = (y as f64) + 0.5;
+            for (x in bx0..(bx1 + 1)) {
+                let px = (x as f64) + 0.5;
+                let w0 = ((x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)) * inv;
+                let w1 = ((x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)) * inv;
+                let w2 = 1.0 - w0 - w1;
+                if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) { continue; }
+                let iz = w0 * p.iz[a] + w1 * p.iz[b] + w2 * p.iz[c];
+                let k = y * gfx.W + x;
+                if (iz <= zbuf[k]) { continue; }
+                zbuf[k] = iz;
+                let light = w0 * p.i[a] + w1 * p.i[b] + w2 * p.i[c];
+                back[k] = shade(base, n, light, x, y);
+            }
+        }
+    }
+    return drawn;
+}
+
+// Sky with stars above the horizon, a ray-cast checkerboard below it, and
+// the bunny's shadow on it.
+fn background(back: []mut u8, b: Pose, stars: [64]u32, tick: usize) {
+    let cp = 8.5 / math.sqrt(8.5 * 8.5 + 1.6 * 1.6);
+    let sp = 1.6 / math.sqrt(8.5 * 8.5 + 1.6 * 1.6);
+    let horizon = 100.0 - F * sp / cp;
+    // The shadow: an ellipse along the bunny, smaller and fainter the higher
+    // it is, pushed away from the light.
+    let lift = b.h / HEIGHT;
+    let scx = b.x + 0.35 * b.h;
+    let scz = b.z + 0.3 * b.h;
+    let ra = 0.95 * (1.0 - 0.3 * lift);
+    let rb = 1.45 * (1.0 - 0.3 * lift);
+    let cy = cos(b.yaw);
+    let sy = sin(b.yaw);
+    for (y in (0 as usize)..gfx.H) {
+        let py = (y as f64) + 0.5;
+        let row = y * gfx.W;
+        let v = (100.0 - py) / F;
+        let dy = v * cp - sp;
+        if (dy > -0.004) {
+            var level = (py / horizon * 62.0) as usize;
+            if (level > 62) { level = 62; }
+            for (x in (0 as usize)..gfx.W) { back[row + x] = SKY + level as u8; }
+            continue;
+        }
+        let dz = v * sp + cp;
+        let t = -EYE_Y / dy;
+        let wz = EYE_Z + t * dz;
+        let fog = clamp01(1.0 - (t - 4.0) / 26.0);
+        for (x in (0 as usize)..gfx.W) {
+            let wx = t * ((x as f64) + 0.5 - 160.0) / F;
+            let spot = clamp01(1.0 - (wx * wx + (wz - CENTRE_Z) * (wz - CENTRE_Z)) / 40.0);
+            var light = fog * (0.45 + 0.55 * spot);
+            let ex = wx - scx;
+            let ez = wz - scz;
+            let lx = (ex * cy - ez * sy) / ra;
+            let lz = (ex * sy + ez * cy) / rb;
+            let d2 = lx * lx + lz * lz;
+            if (d2 < 1.0) {
+                light *= 1.0 - (1.0 - d2) * (0.7 - 0.35 * lift);
+            }
+            let dark = ((floor_i(wx / 1.5) + floor_i(wz / 1.5)) & 1) == 1;
+            back[row + x] = shade(if (dark) TILE_B else TILE_A, 32, light, x, y);
+        }
+    }
+    // Stars: x in the low 16 bits, y in the next 8, twinkling by phase.
+    let top = horizon as u32;
+    for (i in (0 as usize)..64) {
+        let s = stars[i];
+        let sx = (s & 0xFFFF) % 320;
+        let sy2 = ((s >> 16) & 0xFF) % (top - 6);
+        let lit = ((tick + i) % 8) != 0;           // tick: tenths of a second
+        back[(sy2 as usize) * gfx.W + sx as usize] = if (lit) WHITE else STAR;
+    }
+}
+
+// ---- for the programs that show it --------------------------------------
+
+fn set_rgb(rgb: []mut u8, i: u8, r: u8, g: u8, b: u8) {
+    rgb[3 * (i as usize)] = r;
+    rgb[3 * (i as usize) + 1] = g;
+    rgb[3 * (i as usize) + 2] = b;
+}
+
+pub fn new_mesh() Mesh {
+    var mesh = Mesh{
+        px = [6000]f64{}, py = [6000]f64{}, pz = [6000]f64{},
+        nx = [6000]f64{}, ny = [6000]f64{}, nz = [6000]f64{},
+        mat = [6000]u8{}, part = [6000]u8{}, nv = 0,
+        ta = [11000]u16{}, tb = [11000]u16{}, tc = [11000]u16{}, nt = 0,
+    };
+    build_bunny(mut mesh);
+    return mesh;
+}
+
+pub fn vertices(m: Mesh) usize { return m.nv; }
+pub fn triangles(m: Mesh) usize { return m.nt; }
+
+pub fn new_proj() Proj {
+    return Proj{ x = [6000]f64{}, y = [6000]f64{}, iz = [6000]f64{}, i = [6000]f64{}, ok = [6000]bool{} };
+}
+
+pub fn new_stars() [64]u32 {
+    var stars = [64]u32{};
+    var seed: u32 = 12345;
+    for (i in (0 as usize)..64) {
+        seed = seed *% 1103515245 +% 12345;
+        stars[i] = seed;
+    }
+    return stars;
+}
+
+// s seconds into the loop, whatever s is.
+pub fn wrap(s: f64) f64 { return s - LOOP * (floor_i(s / LOOP) as f64); }
+
+// Draws the frame s seconds (in [0, LOOP)) into the loop, with the title and
+// a caption; the number of triangles drawn.
+pub fn render(m: Mesh, p: mut Proj, zbuf: []mut f64, back: []mut u8, stars: [64]u32, s: f64, caption: str) u64 {
+    let b = pose_at(s);
+    background(mut back, b, stars, floor_i(s * 10.0) as usize);
+    for (k in (0 as usize)..64000) { zbuf[k] = 0.0; }
+    project(m, b, mut p);
+    let tris = raster(m, p, mut back, mut zbuf);
+    gfx.draw_text(mut back, 8, "BUNNYHOPPER", 3, TITLE, false);
+    gfx.draw_text(mut back, 186, caption, 1, WHITE, false);
+    return tris;
+}
+
+// The title's colour at s: round the rainbow twice a loop.
+pub fn title_rgb(s: f64) [3]u8 {
+    let hue = s * 2.0 * PI / (LOOP / 2.0);
+    return [3]u8{ (32.0 + 31.0 * sin(hue)) as u8, (32.0 + 31.0 * sin(hue + 2.094)) as u8,
+                  (32.0 + 31.0 * sin(hue + 4.189)) as u8 };
+}

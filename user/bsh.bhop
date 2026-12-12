@@ -1,0 +1,193 @@
+// bsh: a small shell in BunnyHopper, the OS's /bin/sh. It is a hosted
+// program like any other (std over glibc), so it runs on Linux too.
+//
+// Built in: cd, pwd, ls, cat, echo, help and exit. Anything else is a
+// program, looked up in PATH and started with std's os.Command (glibc's
+// posix_spawn: clone, then execve in the child); the shell waits for it.
+// Words are split at spaces, and quotes ('' or "") keep spaces in one.
+
+import "std/fs";
+import "std/io";
+import "std/os";
+import "std/sort";
+
+extern fn chdir(path: cstr) c_int;
+extern fn getcwd(buf: ?*u8, size: c_size_t) ?*u8;
+extern fn free(p: ?*u8);
+extern fn signal(sig: c_int, handler: usize) usize;
+
+fn cwd() str {
+    unsafe {
+        if let (p = getcwd(null, 0)) {
+            let s = cstr.from_ptr(p).to_str() catch "?";
+            free(p);
+            return s;
+        }
+    }
+    return "?";
+}
+
+fn is_space(c: u8) bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+
+fn split_words(line: []u8) List[str] {
+    var words = List[str].new();
+    var i: usize = 0;
+    let n = line.len();
+    while (i < n) {
+        while (i < n && is_space(line[i])) { i += 1; }
+        if (i == n) { break; }
+        var word = List[u8].new();
+        var quote: u8 = 0;
+        while (i < n) {
+            let c = line[i];
+            if (quote != 0) {
+                if (c == quote) { quote = 0; } else { word.push(c); }
+            } else if (c == 34 || c == 39) {
+                quote = c;
+            } else if (is_space(c)) {
+                break;
+            } else {
+                word.push(c);
+            }
+            i += 1;
+        }
+        words.push(str.from_utf8(word[..]) catch "?");
+    }
+    return move words;
+}
+
+// A path below a directory, for ls.
+fn join(dir: str, name: str) str {
+    var sb = StringBuilder.new();
+    sb.push(dir);
+    if (!dir.ends_with("/")) { sb.push("/"); }
+    sb.push(name);
+    return sb.finish();
+}
+
+fn concat(a: str, b: str) str {
+    var sb = StringBuilder.new();
+    sb.push_parts(a, b, "");
+    return sb.finish();
+}
+
+fn ls(args: []str) {
+    var long = false;
+    var dirs = List[str].new();
+    for (a in args) {
+        if (a == "-l") { long = true; } else { dirs.push(a); }
+    }
+    if (dirs.len() == 0) { dirs.push("."); }
+    for (dir in dirs[..]) {
+        if (dirs.len() > 1) { io.print("{}:\n", dir); }
+        let entries = fs.list_dir(dir) catch (e) {
+            io.eprint("ls: {}: {}\n", dir, e);
+            continue;
+        };
+        var names = List[str].new();
+        for (e in entries[..]) {
+            let name = e.name() catch "?";
+            names.push(if (e.kind() == .Dir) concat(name, "/") else name);
+        }
+        sort.sort(mut names[..]);
+        if (long) {
+            for (name in names[..]) {
+                let size = if (name.ends_with("/")) 0 else (fs.metadata(join(dir, name)) catch continue).size();
+                io.print("{:>9}  {}\n", size, name);
+            }
+            continue;
+        }
+        // In columns, across the 80 of the screen.
+        var width: usize = 1;
+        for (name in names[..]) {
+            if (name.byte_len() + 2 > width) { width = name.byte_len() + 2; }
+        }
+        let per_line = if (80 / width > 0) 80 / width else 1;
+        var col: usize = 0;
+        for (name in names[..]) {
+            col += 1;
+            if (col == per_line || name == names[names.len() - 1]) {
+                io.print("{}\n", name);
+                col = 0;
+            } else {
+                io.print("{}", name);
+                for (_ in name.byte_len()..width) { io.print(" "); }
+            }
+        }
+    }
+}
+
+fn cat(args: []str) {
+    for (path in args) {
+        let bytes = fs.read(path) catch (e) {
+            io.eprint("cat: {}: {}\n", path, e);
+            continue;
+        };
+        io.print("{}", str.from_utf8(bytes[..]) catch "(not text)\n");
+    }
+}
+
+fn cd(args: []str) {
+    let dir = if (args.len() > 0) args[0] else (os.env("HOME") ?? "/");
+    let c = CString.from(dir) ?? return;
+    if (unsafe { chdir(c.as_cstr()) } != 0) {
+        io.eprint("cd: {}: no such directory\n", dir);
+    }
+}
+
+// Runs a program and waits for it.
+fn run(words: []str) {
+    var cmd = os.Command.new(words[0]);
+    cmd.args(words[1..]);
+    io.flush();
+    var child = cmd.start() catch (e) {
+        io.eprint("bsh: {}: {}\n", words[0], e);
+        return;
+    };
+    let status = child.wait() catch (e) {
+        io.eprint("bsh: {}: {}\n", words[0], e);
+        return;
+    };
+    if let (sig = status.signal()) {
+        io.print("[{} killed by signal {}]\n", words[0], sig);
+    } else if (!status.success()) {
+        io.print("[{} exited with {}]\n", words[0], status.code() ?? -1);
+    }
+}
+
+// Runs a command line; false to leave.
+fn command(words: []str) bool {
+    match (words[0]) {
+        "exit" => return false,
+        "cd" => cd(words[1..]),
+        "pwd" => io.print("{}\n", cwd()),
+        "ls" => ls(words[1..]),
+        "cat" => cat(words[1..]),
+        "echo" => {
+            for (i in (1 as usize)..words.len()) { io.print(if (i == 1) "{}" else " {}", words[i]); }
+            io.print("\n");
+        },
+        "help" => io.print("bsh, a shell in BunnyHopper. Built in: cd, pwd, ls [-l], cat, echo, help, exit; anything else runs a program from PATH.\n"),
+        _ => run(words),
+    }
+    return true;
+}
+
+pub fn main() {
+    unsafe { _ = signal(2, 1); }                            // SIGINT: SIG_IGN; its programs get SIGINT
+    let motd = fs.read_to_str("/etc/motd") catch "";
+    io.print("{}", motd);
+    var input = io.Reader[io.Stdin].new(io.stdin(), 512);
+    while (true) {
+        io.print("{}$ ", cwd());
+        var line = List[u8].new();
+        let more = input.read_line(mut line) catch false;
+        if (!more) {
+            io.print("\n");
+            return;
+        }
+        let words = split_words(line[..]);
+        if (words.len() == 0) { continue; }
+        if (!command(words[..])) { return; }
+    }
+}

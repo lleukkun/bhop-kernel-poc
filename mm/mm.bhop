@@ -23,6 +23,7 @@ pub let PRESENT: u64 = 1;
 pub let WRITABLE: u64 = 2;
 pub let USER: u64 = 4;
 pub let NO_EXEC: u64 = 0x8000000000000000;
+pub let DEVICE: u64 = 0x200;            // available to software: device memory, not ours to free
 let ADDR: u64 = 0x000FFFFFFFFFF000;
 
 var heads: [11]usize;                   // first free block of each order, 0 if none
@@ -213,7 +214,7 @@ pub fn unmap(root: usize, start: usize, end: usize) {
         if let (e = leaf(root, va, false)) {
             unsafe {
                 if ((*e & PRESENT) != 0) {
-                    free_pages(frame_of(*e), 0);
+                    if ((*e & DEVICE) == 0) { free_pages(frame_of(*e), 0); }
                     *e = 0;
                 }
             }
@@ -233,7 +234,7 @@ fn free_level(table: usize, level: usize, entries: usize) {
         let v = unsafe { *slot(table, i) };
         if ((v & PRESENT) != 0) {
             if (level == 0) {
-                free_pages(frame_of(v), 0);
+                if ((v & DEVICE) == 0) { free_pages(frame_of(v), 0); }
             } else {
                 free_level(frame_of(v), level - 1, 512);
             }
@@ -243,3 +244,41 @@ fn free_level(table: usize, level: usize, entries: usize) {
 }
 
 pub fn kernel_space() usize { return unsafe { kernel_root }; }
+
+// A copy of an address space, for fork: every page of its lower half
+// copied (device pages shared), or 0 if memory ran out.
+pub fn copy_space(root: usize) usize {
+    let copy = new_space();
+    if (copy == 0) { return 0; }
+    if (!copy_level(root, copy, 3, 256)) {
+        free_space(copy);
+        return 0;
+    }
+    return copy;
+}
+
+fn copy_level(from: usize, to: usize, level: usize, entries: usize) bool {
+    for (i in 0..entries) {
+        let v = unsafe { *slot(from, i) };
+        if ((v & PRESENT) == 0) { continue; }
+        if (level == 0 && (v & DEVICE) != 0) {
+            unsafe { *slot(to, i) = v; }
+            continue;
+        }
+        let page = alloc_pages(0);
+        if (page == 0) { return false; }
+        unsafe { *slot(to, i) = (page as u64) | (v & ~ADDR); }
+        if (level == 0) {
+            unsafe { copy_words(mut raw_slice_mut(int_to_ptr[u64](DIRECT + page), 512),
+                                raw_slice(int_to_ptr[u64](DIRECT + frame_of(v)), 512)); }
+        } else {
+            zero(page, PAGE);
+            if (!copy_level(frame_of(v), page, level - 1, 512)) { return false; }
+        }
+    }
+    return true;
+}
+
+fn copy_words(dst: []mut u64, src: []u64) {
+    for (i in 0..src.len()) { dst[i] = src[i]; }
+}

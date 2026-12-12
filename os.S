@@ -7,7 +7,9 @@
  * (syscall_entry -> ksyscall) or a CPU exception (isr_N -> kexception),
  * both on the kernel stack just below enter_user's frame; when it is
  * finished, user_exit restores the kernel's page tables and stack and
- * returns its status from enter_user. */
+ * returns its status from enter_user. A child of clone starts the same
+ * way, from a copy of its parent's registers (resume_user), below the
+ * parent's system call. */
 
     .section .text
     .code64
@@ -51,19 +53,32 @@ kernel_end:     mov $_bss_end_phys, %eax; ret        /* physical */
 
 /* ---- into and out of user mode ----------------------------------------- */
 
-    .global enter_user, user_exit
-enter_user:                            /* enter_user(rip, rsp, cr3) -> status */
+/* Programs nest: a parent's system call (clone) runs its child until the
+ * child ends. So entering a program saves the kernel stack, page tables
+ * and RSP0 of the one it interrupts, and user_exit brings them back. The
+ * frame below keeps kernel_rsp 8 off 16-byte alignment, as syscall_entry
+ * expects. */
+    .macro enter_frame
     push %rbx
     push %rbp
     push %r12
     push %r13
     push %r14
     push %r15
+    push kernel_rsp(%rip)
+    push kernel_cr3(%rip)
+    push tss + 4(%rip)
+    sub $8, %rsp
     mov %rsp, kernel_rsp(%rip)
     mov %rsp, tss + 4(%rip)            /* RSP0: the stack for exceptions from ring 3 */
     mov %cr3, %rax
     mov %rax, kernel_cr3(%rip)
     mov %rdx, %cr3
+    .endm
+
+    .global enter_user, resume_user, user_exit
+enter_user:                            /* enter_user(rip, rsp, cr3) -> status */
+    enter_frame
     push $0x1B                         /* SS: user data */
     push %rsi                          /* RSP */
     push $0x002                        /* RFLAGS: interrupts stay off */
@@ -86,11 +101,43 @@ enter_user:                            /* enter_user(rip, rsp, cr3) -> status */
     xor %r15d, %r15d
     iretq
 
+/* resume_user(frame, fx, cr3) -> status: a program with the registers of
+ * a SysFrame and the FPU and SSE state saved at fx, as a child of clone
+ * starts. */
+resume_user:
+    enter_frame
+    fxrstor64 (%rsi)
+    push $0x1B
+    push 15*8(%rdi)                    /* rsp */
+    push 14*8(%rdi)                    /* rflags */
+    push $0x23
+    push 13*8(%rdi)                    /* rip */
+    mov 0*8(%rdi), %r15
+    mov 1*8(%rdi), %r14
+    mov 2*8(%rdi), %r13
+    mov 3*8(%rdi), %r12
+    mov 4*8(%rdi), %rbp
+    mov 5*8(%rdi), %rbx
+    mov 6*8(%rdi), %r9
+    mov 7*8(%rdi), %r8
+    mov 8*8(%rdi), %r10
+    mov 9*8(%rdi), %rdx
+    mov 10*8(%rdi), %rsi
+    mov 12*8(%rdi), %rax
+    mov 13*8(%rdi), %rcx               /* what syscall leaves in rcx and r11 */
+    mov 14*8(%rdi), %r11
+    mov 11*8(%rdi), %rdi
+    iretq
+
 user_exit:                             /* user_exit(status): never returns */
     mov %rdi, %rax
     mov kernel_cr3(%rip), %rcx
     mov %rcx, %cr3
     mov kernel_rsp(%rip), %rsp
+    add $8, %rsp
+    pop tss + 4(%rip)
+    pop kernel_cr3(%rip)
+    pop kernel_rsp(%rip)
     pop %r15
     pop %r14
     pop %r13

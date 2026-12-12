@@ -69,60 +69,103 @@ every fourth of its 256.
 ## An OS that runs Linux programs
 
 `os.bhop` is a small operating system kernel, in BunnyHopper, that runs
-unmodified Linux x86-64 programs, one at a time, from a shell on the
-console (the serial port, mirrored on the VGA text screen):
+unmodified Linux x86-64 programs. It boots into `/bin/sh`, which is `bsh`,
+a shell written in BunnyHopper (`user/bsh.bhop`), on the console (the
+serial port, mirrored on the VGA text screen):
 
 - static musl programs, and dynamically linked glibc ones through the real
-  `ld-linux-x86-64.so.2`, which opens and maps `libc.so.6` itself; `ld.so`
-  also runs directly (`ld-linux-x86-64.so.2 ./prog`, or `--list`, which is
-  `ldd`);
-- an ordinary BunnyHopper program built by `bhopc build`, runtime and all;
+  `ld-linux-x86-64.so.2`, which finds `libc.so.6` in `/lib/x86_64-linux-gnu`
+  and maps it itself; `ld.so` also runs directly (`ld-linux-x86-64.so.2
+  ./prog`, or `--list`, which is `ldd`);
+- ordinary BunnyHopper programs built by `bhopc build`, runtime and all,
+  including the shell, which starts programs with std's `os.Command`: glibc's
+  `posix_spawn`, so `clone`, then `execve` in the child, `pidfd_open` and
+  `wait4`;
+- processes: `fork` (the child gets a copy of every page), `vfork` and
+  `clone`, `execve`, `wait4`, `kill`. One runs at a time: a parent's
+  `fork` runs the child to its end before the parent goes on, as if the
+  scheduler always chose the child, so a process waits for its children by
+  nesting on the kernel stack (`resume_user` in `os.S`) and no scheduler or
+  timer is needed;
+- a read-only file tree from the Multiboot modules (QEMU's `-initrd`), each
+  given its path, with directories (`getdents64`, `chdir`, `getcwd`,
+  `openat` relative to a directory, `..`) and `/dev/console`, `/dev/null`
+  and `/dev/fb0`;
+- `/dev/fb0`, the Linux framebuffer interface over VGA mode 13h: opening it
+  switches to 320x200 in 256 colours, `mmap` maps the frame into the
+  program, and the fbdev `ioctl`s work (`FBIOGET_VSCREENINFO`,
+  `FBIOGET_FSCREENINFO`, `FBIOPUTCMAP`, `FBIO_WAITFORVSYNC`, ...). When the
+  program ends, the text screen comes back, font, palette and contents.
+  `fbbunny` is the hopping bunny, as a program in user mode;
 - `mm/mm.bhop`: a buddy allocator for physical memory, from the Multiboot
-  memory map, and four-level page tables. Each program gets its own address
-  space, freed when it exits; `mem` shows that every page came back.
+  memory map, and four-level page tables. Each process gets its own address
+  space, freed when it exits; `mem` in the kernel monitor shows that every
+  page came back;
 - `elf/elf.bhop`: the ELF loader (`PT_LOAD`, `PT_INTERP`, position-independent
   files) and the initial stack with argv, envp and the auxiliary vector;
-- `os.bhop`: ring 3 through `syscall`/`sysretq` and a TSS, about 45 Linux
-  system calls (`read`, `write`, `exit`, `brk`, `mmap`, `open`, `fstat`,
-  `arch_prctl`, `futex` for one thread, `clock_gettime`, ...), a terminal
-  line discipline with echo, backspace, Ctrl-D and Ctrl-C, stack pages added
-  on demand, and CPU exceptions that end the program with the status a
-  shell would show for the signal (139 for a segmentation fault).
-- the Multiboot modules (QEMU's `-initrd`) are the programs and a read-only
-  file system, named by the last part of their path.
+- `os.bhop`: ring 3 through `syscall`/`sysretq` and a TSS, about 80 Linux
+  system calls, a terminal line discipline with echo, backspace, Ctrl-D and
+  Ctrl-C (SIGINT for the running program, unless it ignores it, as the
+  shell does), stack pages added on demand, and CPU exceptions that end the
+  program with the signal Linux would send.
 
-![The OS console: a musl program, a segmentation fault, a BunnyHopper program, and the memory afterwards](docs/os-screen.png)
+![bsh, the shell in BunnyHopper, on BunnyHopper OS](docs/os-screen.png)
+
+![fbbunny: the bunny from a user-mode program, through /dev/fb0](docs/os-fb.png)
 
 ```
 KERNEL=os ./build.sh
-BHOPC=... user/build.sh            # the programs, into build/user
-./os-run.sh                        # the console on this terminal; halt to stop
+BHOPC=... user/build.sh            # the programs, into the file tree build/root
+./os-run.sh                        # the console on this terminal; exit, then halt, to stop
 ./os-test.sh                       # a scripted session, checked
-./os-screenshot.py                 # build/os-screen.png
+./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
 ```
 
 ```
-bhop$ hello-glibc "one arg"
-Hello from a dynamically linked glibc program on BunnyHopper 0.1 (x86_64)!
-  argv[0] = "hello-glibc"
+/$ ls
+bin/    dev/    etc/    lib/    lib64/
+/$ cd /bin
+/bin$ ls -l
+   506608  bhello
+   263568  crash
+   670360  fbbunny
+   302528  fork
+...
+/bin$ /lib64/ld-linux-x86-64.so.2 ./hello-glibc "one arg"
+Hello from a dynamically linked glibc program on BunnyHopper 0.2 (x86_64)!
+  argv[0] = "./hello-glibc"
   argv[1] = "one arg"
 ...
-[exit 3]
-bhop$ crash
+[/lib64/ld-linux-x86-64.so.2 exited with 3]
+/bin$ crash
 crash: segmentation fault at 0x0 (rip 0x1002596)
-[exit 139]
-bhop$ strace bhello
-[12(0x0, 0x7ffff7df6a18, 0x0) = 0x555555561000]
-[21(0x7ffff7def5b0, 0x4, 0x55555555fc78) "/etc/ld.so.preload" = -2]
+[crash killed by signal 11]
+/bin$ fork
+child 5 of 4: counter 100, heap "child's"
+parent 4: child 5 exited with 7; counter 1, heap "parent's"
+/bin$ fbbunny 5
+fbbunny: 338 frames in 5007 ms
+/bin$ exit
+kernel monitor: type help
+kernel> strace fork
 ...
-Hello from a BunnyHopper program! 1 + ... + 1000 = 500500
-[1(0x1, 0x555555561480, 0x3a) = 0x3a]
-[231(0)]
+[8 110(0x2, 0x7fffffffecd0, 0x0) = 0x7]
+child 8 of 7: counter 100, heap "child's"
+[8 20(0x1, 0x7fffffffcd00, 0x2) = 0x2a]
+[8 231(7)]
+[7 57(0x1008788, 0x10005b0, 0x7fffffffed50) = 0x8]
+...
+[7 61(0x8, 0x7fffffffee0c, 0x0) = 0x8]
 ```
 
+The strace shows the order: process 8, the child, runs to its `exit`
+before its parent's `fork` (57) returns 8; `wait4` (61) then finds it.
+
 `user/build.sh` builds the musl programs with zig's C compiler
-(`uvx --from ziglang==0.13.0`), and the glibc ones with this machine's
-`cc`, copying its `ld.so` and libraries.
+(`uvx --from ziglang==0.13.0`), the glibc ones with this machine's `cc`,
+copying its `ld.so` and libraries, and the BunnyHopper ones (`bsh`,
+`bhello`, `fbbunny`) with `$BHOPC`. `os-run.sh` gives each file of
+`build/root` to QEMU as a module, with its path after its name.
 
 To make room for programs in the lower half, `boot.S` maps physical memory
 three times (identity, a direct map at `0xFFFF800000000000`, and the
@@ -140,10 +183,11 @@ since QEMU loads only 32-bit ELF.
 | `linker.ld` | the boot code at 1 MiB, the rest at `0xFFFFFFFF80100000` |
 | `build.sh` | `bhopc build --emit-obj`, `cc -ffreestanding -mcmodel=kernel`, `ld`, then `objcopy` to a flat `build/$KERNEL.bin`; `KERNEL=bunny`, `demo` or `os` builds another kernel, with `$KERNEL.S` if there is one |
 | `bunny.bhop`, `demo.bhop` | the mode 13h demos (above) |
-| `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call and exception entry points and the switch to and from ring 3 |
-| `user/` | the programs it runs, and `build.sh` for them |
+| `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
+| `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call and exception entry points and the switch to and from ring 3, nested for children |
+| `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
 | `os-run.sh`, `os-test.sh`, `os-screenshot.py` | run it, test it, picture it |
-| `vga/vga.bhop` | what they share: mode 13h, serial, timing, a 5x7 font, `volatile_store` to the screen, the command line and the recording handshake |
+| `vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
 | `run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success |
 | `screenshot.py`, `record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |
 

@@ -8,6 +8,7 @@
 // it likes, and copied to video memory with volatile_store (spec 13.1), so
 // that every word reaches the device.
 
+import "gfx";
 import "vga";
 
 extern fn qemu_exit(code: u8);
@@ -67,8 +68,8 @@ fn kmain(info: usize) {
         let f = if (record) k * 4 else k;
         let start = vga.now();
         render(mut back[..], sine, f);
-        vga.draw_text(mut back[..], 16, "BUNNYHOPPER", 3, 255, true);
-        vga.draw_text(mut back[..], 180, "MODE 13H VIA VOLATILE_STORE", 1, 255, true);
+        gfx.draw_text(mut back[..], 16, "BUNNYHOPPER", 3, 255, true);
+        gfx.draw_text(mut back[..], 180, "MODE 13H VIA VOLATILE_STORE", 1, 255, true);
         busy += vga.now() - start;
         set_palette(sine, f * 2);
         if (record) {

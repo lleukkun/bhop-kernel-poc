@@ -1,26 +1,38 @@
 #!/bin/sh
-# Builds the user programs in ../build/user:
-# - hello, upper, crash: static Linux x86-64 binaries against musl, with
-#   zig's C compiler (from PyPI, pinned);
-# - hello-glibc: hello.c linked dynamically against this machine's glibc,
-#   with copies of its dynamic loader and libraries to load it with;
-# - bhello: a BunnyHopper program, built as usual by $BHOPC if it is set
-#   (it links glibc dynamically, with libm and libgcc_s).
+# Builds the file tree that the OS kernel boots with, in ../build/root:
+# - /bin/hello, upper, crash and fork: static Linux x86-64 binaries against musl,
+#   with zig's C compiler (from PyPI, pinned);
+# - /bin/hello-glibc: hello.c linked dynamically against this machine's
+#   glibc, with copies of its dynamic loader (/lib64) and libraries
+#   (/lib/x86_64-linux-gnu, where the loader looks first);
+# - with $BHOPC set, BunnyHopper programs, built as usual (they link glibc
+#   dynamically): /bin/sh (bsh.bhop, the shell), /bin/bhello and
+#   /bin/fbbunny (../fbbunny.bhop, which shares the renderer with the
+#   kernel demo);
+# - /etc/motd.
 set -eu
 cd "$(dirname "$0")"
-out=../build/user
-mkdir -p "$out"
+root=../build/root
+rm -rf "$root"
+mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu"
 CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target x86_64-linux-musl -static -O2 -Wall -Wextra"
-for p in hello upper crash; do
-    $CC -o "$out/$p" "$p.c"
+for p in hello upper crash fork; do
+    $CC -o "$root/bin/$p" "$p.c"
 done
-cc -O2 -Wall -Wextra -o "$out/hello-glibc" hello.c
-interp=$(readelf -lW "$out/hello-glibc" | sed -n 's/.*interpreter: \(.*\)]/\1/p')
-cp -L "$interp" "$out/"
+cc -O2 -Wall -Wextra -o "$root/bin/hello-glibc" hello.c
+interp=$(readelf -lW "$root/bin/hello-glibc" | sed -n 's/.*interpreter: \(.*\)]/\1/p')
+mkdir -p "$root$(dirname "$interp")"
+cp -L "$interp" "$root$interp"
 for lib in libc.so.6 libm.so.6 libgcc_s.so.1; do
-    cp -L "$(cc -print-file-name=$lib)" "$out/"
+    cp -L "$(cc -print-file-name=$lib)" "$root/lib/x86_64-linux-gnu/"
 done
 if [ -n "${BHOPC:-}" ]; then
-    "$BHOPC" build --opt=3 -o "$out/bhello" bhello.bhop
+    "$BHOPC" build --opt=3 -o "$root/bin/sh" bsh.bhop
+    "$BHOPC" build --opt=3 -o "$root/bin/bhello" bhello.bhop
+    (cd .. && "$BHOPC" build --opt=3 -o build/root/bin/fbbunny fbbunny.bhop)
 fi
-echo "built $(cd "$out" && echo *)"
+cat > "$root/etc/motd" <<'MOTD'
+Welcome to BunnyHopper OS. This is bsh, a shell in BunnyHopper.
+Try: help, ls -l /bin, cd /lib, cat /etc/motd, hello, fbbunny.
+MOTD
+echo "built $(cd "$root" && find . -type f | sort | tr '\n' ' ')"

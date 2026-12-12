@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Boot the OS kernel with the programs in build/user, type some commands
-into its console over the serial port, and save the VGA text screen as
-build/os-screen.png. The commands are the arguments, or a short tour."""
+"""Boot the OS kernel with the file tree in build/root, type some commands
+into its shell over the serial port, and save the screen as
+build/os-screen.png. The commands are the arguments, or a short tour that
+ends with fbbunny, the bunny on /dev/fb0, caught mid-hop as
+build/os-fb.png. A command `shot:SECONDS:NAME` waits that long, without
+waiting for the prompt, and saves the screen as build/NAME.png."""
 import os
 import socket
 import struct
@@ -12,8 +15,10 @@ import time
 import zlib
 
 here = os.path.dirname(os.path.abspath(__file__))
-user = os.path.join(here, 'build', 'user')
-commands = sys.argv[1:] or ['hello "from the screen"', 'crash', 'bhello', 'mem']
+root = os.path.join(here, 'build', 'root')
+commands = sys.argv[1:] or ['ls -l /bin', 'cd /lib', 'ls', 'cd /', 'hello "from the screen"',
+                            'crash', 'bhello', 'fbbunny 5', 'shot:3:os-fb']
+PROMPT = b'$ '
 
 
 def connect(path):
@@ -39,8 +44,9 @@ def read_until(s, marker, buf=b''):
 with tempfile.TemporaryDirectory() as tmp:
     serial_path = os.path.join(tmp, 'serial.sock')
     monitor_path = os.path.join(tmp, 'monitor.sock')
-    ppm = os.path.join(tmp, 'screen.ppm')
-    modules = ','.join(os.path.join(user, f) for f in sorted(os.listdir(user)))
+    files = sorted(os.path.relpath(os.path.join(d, f), root)
+                   for d, _, fs in os.walk(root) for f in fs)
+    modules = ','.join(f'{os.path.join(root, f)} /{f}' for f in files)
     qemu = subprocess.Popen([
         'qemu-system-x86_64', '-accel', 'kvm', '-accel', 'tcg', '-cpu', 'max', '-m', '512',
         '-kernel', os.path.join(here, 'build', 'os.bin'), '-initrd', modules,
@@ -50,31 +56,49 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         serial = connect(serial_path)
         monitor = connect(monitor_path)
-        rest = read_until(serial, b'bhop$ ')
+        rest = read_until(serial, PROMPT)
+        mon = read_until(monitor, b'(qemu) ')
+        shots = {}
+
+        def shot(name):
+            path = os.path.join(tmp, name + '.ppm')
+            monitor.sendall(f'screendump {path}\n'.encode())
+            read_until(monitor, b'(qemu) ')
+            shots[name] = open(path, 'rb').read()
+
+        waiting = False
         for c in commands:
+            if c.startswith('shot:'):
+                _, seconds, name = c.split(':', 2)
+                time.sleep(float(seconds))
+                shot(name)
+                continue
+            if waiting:
+                rest = read_until(serial, PROMPT, rest)
             serial.sendall(c.encode() + b'\r')
-            rest = read_until(serial, b'bhop$ ', rest)
-        read_until(monitor, b'(qemu) ')
-        monitor.sendall(f'screendump {ppm}\n'.encode())
-        read_until(monitor, b'(qemu) ')
+            waiting = True
+        if waiting:
+            rest = read_until(serial, PROMPT, rest)
+        time.sleep(0.2)
+        shot('os-screen')
         monitor.sendall(b'quit\n')
         qemu.wait(timeout=10)
     finally:
         if qemu.poll() is None:
             qemu.kill()
 
-    data = open(ppm, 'rb').read()
-parts = data.split(b'\n', 3)
-w, h = map(int, parts[1].split())
-pixels = parts[3]
-raw = b''.join(b'\x00' + pixels[y * w * 3:(y + 1) * w * 3] for y in range(h))
 
 
 def chunk(t, d):
     return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
 
 
-png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) \
-    + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
-open(os.path.join(here, 'build', 'os-screen.png'), 'wb').write(png)
-print(f'build/os-screen.png ({w}x{h})')
+for name, data in shots.items():
+    parts = data.split(b'\n', 3)
+    w, h = map(int, parts[1].split())
+    pixels = parts[3]
+    raw = b''.join(b'\x00' + pixels[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) \
+        + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+    open(os.path.join(here, 'build', name + '.png'), 'wb').write(png)
+    print(f'build/{name}.png ({w}x{h})')

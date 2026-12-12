@@ -135,13 +135,15 @@ fn put_str(sp: usize, s: []u8) usize {
     return at;
 }
 
-// Lays out argv (words of line, given by starts and lens) and envp below
-// STACK_TOP, already mapped, and returns the stack pointer for _start.
-pub fn build_stack(line: []u8, starts: []usize, lens: []usize, env: []u8, s: Start) usize {
+// Lays out the strings of text (given by starts and lens: argc arguments,
+// then the environment) below STACK_TOP, already mapped, and returns the
+// stack pointer for _start.
+pub fn build_stack(text: []u8, starts: []usize, lens: []usize, argc_in: usize, s: Start) usize {
     var sp = STACK_TOP;
-    var argv = [32]usize{};
-    var envp = [8]usize{};
-    let argc = min_u(starts.len(), 32);
+    var argv = [64]usize{};
+    var envp = [64]usize{};
+    let argc = min_u(argc_in, 64);
+    let envc = min_u(starts.len() - argc_in, 64);
     // Strings first, at the top.
     sp -= 16;
     let random = sp;
@@ -149,22 +151,17 @@ pub fn build_stack(line: []u8, starts: []usize, lens: []usize, env: []u8, s: Sta
     put(random + 8, (s.random ^ 0x9E3779B97F4A7C15) as usize);
     let platform = put_str(sp, "x86_64".bytes());
     sp = platform;
-    var i = argc;
+    var i = envc;
     while (i > 0) {
         i -= 1;
-        sp = put_str(sp, line[starts[i]..starts[i] + lens[i]]);
-        argv[i] = sp;
+        sp = put_str(sp, text[starts[argc_in + i]..starts[argc_in + i] + lens[argc_in + i]]);
+        envp[i] = sp;
     }
-    // env: NUL-separated
-    var envc: usize = 0;
-    var start: usize = 0;
-    for (k in 0..env.len()) {
-        if (env[k] == 0 && envc < 8) {
-            sp = put_str(sp, env[start..k]);
-            envp[envc] = sp;
-            envc += 1;
-            start = k + 1;
-        }
+    i = argc;
+    while (i > 0) {
+        i -= 1;
+        sp = put_str(sp, text[starts[i]..starts[i] + lens[i]]);
+        argv[i] = sp;
     }
     let execfn = if (argc > 0) argv[0] else 0;
     sp &= ~(15 as usize);
