@@ -11,7 +11,9 @@
 #   kernel demo);
 # - /bin/zsh: this machine's zsh, with the libraries it needs beyond libc
 #   (libcap, libtinfo), the modules it loads (zle, completion, ...), the
-#   terminfo entry for TERM=linux, /etc/passwd and /root/.zshrc;
+#   terminfo entry for TERM=linux, /etc/passwd and /etc/zsh/zshrc;
+# - /bin/busybox, if this machine has a static one, with links for its
+#   applets (ls, grep, sed, awk, vi, less, ...);
 # - /etc/motd.
 set -eu
 cd "$(dirname "$0")"
@@ -48,20 +50,34 @@ if [ -n "$zsh" ]; then
              langinfo rlimits stat system datetime mathfunc zleparameter; do
         cp -L "$moddir/zsh/$m.so" "$root$moddir/zsh/"
     done
-    mkdir -p "$root/usr/share/terminfo/l" "$root/root"
+    mkdir -p "$root/usr/share/terminfo/l" "$root/etc/zsh"
     cp -L /usr/share/terminfo/l/linux "$root/usr/share/terminfo/l/"
     printf 'root:x:0:0:root:/root:/bin/zsh\n' > "$root/etc/passwd"
     printf 'root:x:0:\n' > "$root/etc/group"
-    cat > "$root/root/.zshrc" <<'ZSHRC'
+    cat > "$root/etc/zsh/zshrc" <<'ZSHRC'
 # zsh on BunnyHopper OS
 PROMPT='%F{green}%n@bunnyhopper%f:%F{cyan}%~%f%# '
 HISTSIZE=200
 bindkey -e
-autoload -U colors 2>/dev/null
+bindkey '\e[1~' beginning-of-line '\e[4~' end-of-line '\e[3~' delete-char
+autoload -Uz compinit && compinit -C -D 2>/dev/null
 ZSHRC
+fi
+# Busybox, if this machine has it static, and its applets as links (the
+# kernel gets them as more paths of its module: see os-run.sh).
+busybox=$(command -v busybox || true)
+if [ -n "$busybox" ] && file -L "$busybox" | grep -q 'statically linked'; then
+    cp -L "$busybox" "$root/bin/busybox"
+    for a in ash awk base64 basename bc cal cat clear cmp cut date dc diff dirname du echo \
+             egrep env expand expr factor false fgrep find fold grep head hexdump id less ls \
+             md5sum more nl nproc od paste printf readlink realpath reset rev sed seq sha1sum \
+             sha256sum sleep sort stat strings stty tac tail tee test time timeout tr true tty \
+             uname uniq vi watch wc which whoami xargs xxd yes; do
+        ln -s busybox "$root/bin/$a"
+    done
 fi
 cat > "$root/etc/motd" <<'MOTD'
 Welcome to BunnyHopper OS. This is bsh, a shell in BunnyHopper.
 Try: help, ls -l /bin, cd /lib, cat /etc/motd, hello, fbbunny.
 MOTD
-echo "built $(cd "$root" && find . -type f | sort | tr '\n' ' ')"
+echo "built $(cd "$root" && find . -type f | sort | tr '\n' ' ')and $(cd "$root" && find . -type l | wc -l) links"

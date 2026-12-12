@@ -4,13 +4,16 @@ into its shell over the serial port, and save the screen as
 build/os-screen.png. The commands are the arguments, or a short tour that
 ends with fbbunny, the bunny on /dev/fb0, caught mid-hop as
 build/os-fb.png. A command `shot:SECONDS:NAME` waits that long, without
-waiting for the prompt, and saves the screen as build/NAME.png."""
+waiting for the prompt, and saves the screen as build/NAME.png; one
+`raw:TEXT` types TEXT and Enter without waiting for bsh's prompt (for
+zsh, say), then waits a second and a half."""
 import os
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -41,12 +44,43 @@ def read_until(s, marker, buf=b''):
     return buf.split(marker, 1)[1]
 
 
+class Drain:
+    """Reads the serial port all along, so that the kernel never waits to
+    write to it (it would, with interrupts off, once QEMU's buffer is
+    full); prompt() waits for the next PROMPT in what came."""
+
+    def __init__(self, s):
+        self.s, self.buf, self.at, self.cond = s, b'', 0, threading.Condition()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while part := self.s.recv(4096):
+            with self.cond:
+                self.buf += part
+                self.cond.notify_all()
+
+    def prompt(self):
+        with self.cond:
+            while (i := self.buf.find(PROMPT, self.at)) < 0:
+                if not self.cond.wait(timeout=60):
+                    raise SystemExit('no prompt')
+            self.at = i + len(PROMPT)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     serial_path = os.path.join(tmp, 'serial.sock')
     monitor_path = os.path.join(tmp, 'monitor.sock')
-    files = sorted(os.path.relpath(os.path.join(d, f), root)
-                   for d, _, fs in os.walk(root) for f in fs)
-    modules = ','.join(f'{os.path.join(root, f)} /{f}' for f in files)
+    files, links = [], {}
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            path = os.path.join(d, f)
+            if os.path.islink(path):        # one more path of its target's module
+                target = os.path.relpath(os.path.realpath(path), root)
+                links.setdefault(target, []).append('/' + os.path.relpath(path, root))
+            else:
+                files.append(os.path.relpath(path, root))
+    modules = ','.join(' '.join([os.path.join(root, f), '/' + f] + sorted(links.get(f, [])))
+                       for f in sorted(files))
     qemu = subprocess.Popen([
         'qemu-system-x86_64', '-accel', 'kvm', '-accel', 'tcg', '-cpu', 'max', '-m', '512',
         '-kernel', os.path.join(here, 'build', 'os.bin'), '-initrd', modules,
@@ -56,7 +90,8 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         serial = connect(serial_path)
         monitor = connect(monitor_path)
-        rest = read_until(serial, PROMPT)
+        drain = Drain(serial)
+        drain.prompt()
         mon = read_until(monitor, b'(qemu) ')
         shots = {}
 
@@ -68,17 +103,24 @@ with tempfile.TemporaryDirectory() as tmp:
 
         waiting = False
         for c in commands:
+            if c.startswith('raw:'):
+                if waiting:
+                    drain.prompt()
+                    waiting = False
+                serial.sendall(c[4:].encode() + b'\r')
+                time.sleep(1.5)
+                continue
             if c.startswith('shot:'):
                 _, seconds, name = c.split(':', 2)
                 time.sleep(float(seconds))
                 shot(name)
                 continue
             if waiting:
-                rest = read_until(serial, PROMPT, rest)
+                drain.prompt()
             serial.sendall(c.encode() + b'\r')
             waiting = True
         if waiting:
-            rest = read_until(serial, PROMPT, rest)
+            drain.prompt()
         time.sleep(0.2)
         shot('os-screen')
         monitor.sendall(b'quit\n')

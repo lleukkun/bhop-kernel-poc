@@ -127,8 +127,300 @@ fn cp437(cp: u32) u8 {
     };
 }
 
+// The screen is a terminal, as TERM=linux says: control characters and
+// the escape sequences of the Linux console that programs use (cursor
+// movement, erasing, inserting and deleting, scrolling regions, colours).
+var esc_state: u8;              // 0 text, 1 after ESC, 2 in CSI, 3 ESC ( and the like, 4 OSC
+var esc_private: bool;          // CSI ?
+var esc_params: [8]usize;
+var esc_count: usize;
+var sgr_fg: u8;                 // 0xFF: as the writer's colour
+var sgr_bg: u8;
+var sgr_bold: bool;
+var sgr_reverse: bool;
+var saved_row: usize;
+var saved_col: usize;
+var region_top: usize;
+var region_bot: usize;          // the scrolling region, its last row; 0 at boot: the whole screen
+var insert_mode: bool;
+
+let ANSI_TO_VGA: [8]u8 = [8]u8{ 0, 4, 2, 6, 1, 5, 3, 7 };
+
+fn bottom() usize { return unsafe { if (region_bot == 0) 24 else region_bot }; }
+
+fn attr(colour: u8) u8 {
+    unsafe {
+        var fg = if (sgr_fg == 0xFF) colour & 0x0F else sgr_fg;
+        var bg = if (sgr_bg == 0xFF) colour >> 4 else sgr_bg;
+        if (sgr_bold) { fg |= 8; }
+        if (sgr_reverse) {
+            let t = fg;
+            fg = bg & 7;
+            bg = t & 7;
+        }
+        return (bg << 4) | fg;
+    }
+}
+
+fn blank(colour: u8) u16 { return 32 | ((attr(colour) as u16 & 0xF0) << 8); }
+
+// Rows top..bot (inclusive) move up by n; new rows at the bottom are blank.
+fn scroll_up(top: usize, bot: usize, n: usize, colour: u8) {
+    unsafe {
+        let k = min_u(n, bot + 1 - top);
+        var r = top;
+        while (r + k <= bot) {
+            for (c in (0 as usize)..80) { set_cell(r * 80 + c, screen[(r + k) * 80 + c]); }
+            r += 1;
+        }
+        while (r <= bot) {
+            for (c in (0 as usize)..80) { set_cell(r * 80 + c, blank(colour)); }
+            r += 1;
+        }
+    }
+}
+
+fn scroll_down(top: usize, bot: usize, n: usize, colour: u8) {
+    unsafe {
+        let k = min_u(n, bot + 1 - top);
+        var r = bot;
+        while (r >= top + k) {
+            for (c in (0 as usize)..80) { set_cell(r * 80 + c, screen[(r - k) * 80 + c]); }
+            r -= 1;
+        }
+        var i = top;
+        while (i < top + k) {
+            for (c in (0 as usize)..80) { set_cell(i * 80 + c, blank(colour)); }
+            i += 1;
+        }
+    }
+}
+
+fn line_feed(colour: u8) {
+    unsafe {
+        if (row == bottom()) {
+            scroll_up(region_top, bottom(), 1, colour);
+        } else if (row < 24) {
+            row += 1;
+        }
+    }
+}
+
+// The whole screen moves up a row, the kernel's own way to make room.
+fn scroll() {
+    unsafe {
+        scroll_up(0, 24, 1, 0x07);
+        row = 24;
+    }
+}
+
+fn erase(from: usize, to: usize, colour: u8) {
+    for (i in from..to) { set_cell(i, blank(colour)); }
+}
+
+fn param(i: usize, default: usize) usize {
+    unsafe {
+        if (i >= esc_count || esc_params[i] == 0) { return default; }
+        return esc_params[i];
+    }
+}
+
+fn sgr(colour: u8) {
+    unsafe {
+        if (esc_count == 0) { esc_count = 1; esc_params[0] = 0; }
+        var i: usize = 0;
+        while (i < esc_count) {
+            let p = esc_params[i];
+            if (p == 0) {
+                sgr_fg = 0xFF;
+                sgr_bg = 0xFF;
+                sgr_bold = false;
+                sgr_reverse = false;
+            } else if (p == 1) {
+                sgr_bold = true;
+            } else if (p == 2 || p == 22) {
+                sgr_bold = false;
+            } else if (p == 7) {
+                sgr_reverse = true;
+            } else if (p == 27) {
+                sgr_reverse = false;
+            } else if (p >= 30 && p <= 37) {
+                sgr_fg = ANSI_TO_VGA[p - 30];
+            } else if (p == 39) {
+                sgr_fg = 0xFF;
+            } else if (p >= 40 && p <= 47) {
+                sgr_bg = ANSI_TO_VGA[p - 40];
+            } else if (p == 49) {
+                sgr_bg = 0xFF;
+            } else if (p >= 90 && p <= 97) {
+                sgr_fg = ANSI_TO_VGA[p - 90] | 8;
+            } else if (p >= 100 && p <= 107) {
+                sgr_bg = ANSI_TO_VGA[p - 100];
+            } else if ((p == 38 || p == 48) && i + 2 < esc_count && esc_params[i + 1] == 5) {
+                let n = esc_params[i + 2];
+                let v = if (n < 8) ANSI_TO_VGA[n] else if (n < 16) ANSI_TO_VGA[n - 8] | 8 else 7;
+                if (p == 38) { sgr_fg = v; } else { sgr_bg = v & 7; }
+                i += 2;
+            }
+            i += 1;
+        }
+        _ = colour;
+    }
+}
+
+fn csi(final: u8, colour: u8) {
+    unsafe {
+        let n = param(0, 1);
+        if (esc_private) {
+            if (final == 104 || final == 108) { return; }  // ?25h, ?25l, ?2004h and the like
+            return;
+        }
+        match (final) {
+            65 => { row = if (row >= region_top && row < region_top + n) region_top else if (n > row) 0 else row - n; },  // A
+            66 => { row = min_u(row + n, if (row <= bottom()) bottom() else 24); },                                   // B
+            67 => { col = min_u(col + n, 79); },                                                                      // C
+            68 => { col = if (n > min_u(col, 79)) 0 else min_u(col, 79) - n; },                                       // D
+            69 => { row = min_u(row + n, bottom()); col = 0; },                                                  // E
+            70 => { row = if (n > row) 0 else row - n; col = 0; },                                               // F
+            71, 96 => { col = min_u(n, 80) - 1; },                                                                    // G
+            100 => { row = min_u(n, 25) - 1; },                                                                       // d
+            72, 102 => {                                                                                         // H f
+                row = min_u(param(0, 1), 25) - 1;
+                col = min_u(param(1, 1), 80) - 1;
+            },
+            74 => {                                                                                              // J
+                let at = row * 80 + min_u(col, 79);
+                match (param(0, 0)) {
+                    0 => { erase(at, 2000, colour); }
+                    1 => { erase(0, at + 1, colour); }
+                    _ => erase(0, 2000, colour),
+                }
+            },
+            75 => {                                                                                              // K
+                let start = row * 80;
+                let at = start + min_u(col, 79);
+                match (param(0, 0)) {
+                    0 => { erase(at, start + 80, colour); }
+                    1 => { erase(start, at + 1, colour); }
+                    _ => erase(start, start + 80, colour),
+                }
+            },
+            88 => {                                                                                              // X
+                let at = row * 80 + min_u(col, 79);
+                erase(at, min_u(at + n, row * 80 + 80), colour);
+            },
+            80 => {                                                                                              // P
+                let c0 = min_u(col, 79);
+                let k = min_u(n, 80 - c0);
+                for (c in c0..(80 - k)) { set_cell(row * 80 + c, screen[row * 80 + c + k]); }
+                erase(row * 80 + 80 - k, row * 80 + 80, colour);
+            },
+            64 => {                                                                                              // @
+                let c0 = min_u(col, 79);
+                let k = min_u(n, 80 - c0);
+                var c: usize = 79;
+                while (c >= c0 + k) {
+                    set_cell(row * 80 + c, screen[row * 80 + c - k]);
+                    c -= 1;
+                }
+                erase(row * 80 + c0, row * 80 + c0 + k, colour);
+            },
+            76 => { if (row >= region_top && row <= bottom()) { scroll_down(row, bottom(), n, colour); } },          // L
+            77 => { if (row >= region_top && row <= bottom()) { scroll_up(row, bottom(), n, colour); } },            // M
+            83 => { scroll_up(region_top, bottom(), n, colour); },                                                    // S
+            84 => { scroll_down(region_top, bottom(), n, colour); },                                                  // T
+            109 => { sgr(colour); },                                                                                  // m
+            114 => {                                                                                             // r
+                let (top, bot) = (param(0, 1) - 1, min_u(param(1, 25), 25) - 1);
+                if (top < bot) {
+                    region_top = top;
+                    region_bot = bot;
+                    row = 0;
+                    col = 0;
+                }
+            },
+            115 => { saved_row = row; saved_col = col; },                                                        // s
+            117 => { row = saved_row; col = saved_col; },                                                        // u
+            104 => { if (param(0, 0) == 4) { insert_mode = true; } },                                                // h
+            108 => { if (param(0, 0) == 4) { insert_mode = false; } },                                               // l
+            _ => {},
+        }
+    }
+}
+
+// One byte of an escape sequence (esc_state is not 0); whether the
+// cursor moved.
+fn escape_byte(b: u8, colour: u8) {
+    unsafe {
+        if (esc_state == 1) {
+            esc_state = 0;
+            if (b == 91) {                                  // [
+                esc_state = 2;
+                esc_private = false;
+                esc_count = 0;
+                for (i in (0 as usize)..8) { esc_params[i] = 0; }
+            } else if (b == 93) {                           // ]: an operating system command, to BEL or ST
+                esc_state = 4;
+            } else if (b == 40 || b == 41 || b == 35 || b == 37) {
+                esc_state = 3;                              // ( ) # %: one more byte
+            } else if (b == 55) {                           // 7
+                saved_row = row;
+                saved_col = col;
+            } else if (b == 56) {                           // 8
+                row = saved_row;
+                col = saved_col;
+            } else if (b == 77) {                           // M: up, scrolling down at the top
+                if (row == region_top) { scroll_down(region_top, bottom(), 1, colour); } else if (row > 0) { row -= 1; }
+            } else if (b == 68) {                           // D
+                line_feed(colour);
+            } else if (b == 69) {                           // E
+                line_feed(colour);
+                col = 0;
+            } else if (b == 99) {                           // c: reset
+                sgr_fg = 0xFF;
+                sgr_bg = 0xFF;
+                sgr_bold = false;
+                sgr_reverse = false;
+                region_top = 0;
+                region_bot = 0;
+                insert_mode = false;
+                erase(0, 2000, colour);
+                row = 0;
+                col = 0;
+            }
+        } else if (esc_state == 2) {
+            if (b >= 48 && b <= 57) {
+                if (esc_count == 0) { esc_count = 1; }
+                if (esc_count <= 8) { esc_params[esc_count - 1] = min_u(esc_params[esc_count - 1] * 10 + (b - 48) as usize, 9999); }
+            } else if (b == 59) {
+                if (esc_count == 0) { esc_count = 1; }
+                esc_count += 1;
+            } else if (b == 63 || b == 62 || b == 61) {
+                esc_private = true;
+            } else if (b >= 64 && b <= 126) {
+                esc_state = 0;
+                if (esc_count > 8) { esc_count = 8; }
+                csi(b, colour);
+            } else if (b == 27) {
+                esc_state = 1;
+            } else if (b == 24 || b == 26) {
+                esc_state = 0;
+            }
+        } else if (esc_state == 3) {
+            esc_state = 0;
+        } else if (esc_state == 4) {
+            if (b == 7) { esc_state = 0; } else if (b == 27) { esc_state = 1; }
+        }
+    }
+}
+
 fn screen_byte(b: u8, colour: u8) {
     unsafe {
+        if (esc_state != 0 && b != 24 && b != 26) {
+            escape_byte(b, colour);
+            if (!graphics) { place_cursor(); }
+            return;
+        }
         if (b >= 0x80) {
             if (b >= 0xC0) {
                 utf_need = if (b >= 0xF0) 3 else if (b >= 0xE0) 2 else 1;
@@ -145,20 +437,24 @@ fn screen_byte(b: u8, colour: u8) {
             return;
         }
         utf_need = 0;
-        if (b == 10) {
-            col = 0;
-            row += 1;
-        } else if (b == 13) {
-            col = 0;
-        } else if (b == 8) {
-            if (col > 0) { col -= 1; }
-        } else if (b == 9) {
-            col = min_u(80, (col + 8) & ~(7 as usize));
-        } else {
+        if (b >= 32 && b != 127) {
             glyph(b, colour);
             return;
         }
-        if (row >= 25) { scroll(); }
+        if (b == 10 || b == 11 || b == 12) {
+            col = 0;
+            line_feed(colour);
+        } else if (b == 13) {
+            col = 0;
+        } else if (b == 8) {
+            if (col > 0) { col = min_u(col, 80) - 1; }
+        } else if (b == 9) {
+            col = min_u(79, (col + 8) & ~(7 as usize));
+        } else if (b == 27) {
+            esc_state = 1;
+        } else if (b == 24 || b == 26) {
+            esc_state = 0;
+        }
         if (!graphics) { place_cursor(); }
     }
 }
@@ -167,10 +463,16 @@ fn glyph(g: u8, colour: u8) {
     unsafe {
         if (col >= 80) {
             col = 0;
-            row += 1;
+            line_feed(colour);
         }
-        if (row >= 25) { scroll(); }
-        set_cell(row * 80 + col, g as u16 | ((colour as u16) << 8));
+        if (insert_mode) {
+            var c: usize = 79;
+            while (c > col) {
+                set_cell(row * 80 + c, screen[row * 80 + c - 1]);
+                c -= 1;
+            }
+        }
+        set_cell(row * 80 + col, g as u16 | ((attr(colour) as u16) << 8));
         col += 1;
         if (!graphics) { place_cursor(); }
     }
@@ -183,14 +485,6 @@ fn place_cursor() {
         outb(0x3D5, (at & 0xFF) as u8);
         outb(0x3D4, 0x0E);
         outb(0x3D5, (at >> 8) as u8);
-    }
-}
-
-fn scroll() {
-    unsafe {
-        for (i in 0..(24 * 80 as usize)) { set_cell(i, screen[i + 80]); }
-        for (i in (24 * 80 as usize)..(25 * 80)) { set_cell(i, 0x0720); }
-        row = 24;
     }
 }
 
@@ -732,9 +1026,16 @@ fn keyboard_interrupt() {
             kb_caps = !kb_caps;
             return;
         }
-        if (e0) {                                           // the keypad's Enter and /; the rest do nothing
+        if (e0) {                                           // the keypad's Enter and /, the arrows and the like
             if (key == 0x1C) { emit(13); }
             if (key == 0x35) { emit(47); }
+            let seq = match (key) {
+                0x48 => "\x1B[A", 0x50 => "\x1B[B", 0x4D => "\x1B[C", 0x4B => "\x1B[D",
+                0x47 => "\x1B[1~", 0x4F => "\x1B[4~", 0x53 => "\x1B[3~", 0x52 => "\x1B[2~",
+                0x49 => "\x1B[5~", 0x51 => "\x1B[6~",
+                _ => "",
+            };
+            for (b in seq.bytes()) { emit(b as u32); }
             return;
         }
         let base = keymaps[keymap * 3 * 128 + key] & ~DEAD_KEY;
@@ -743,8 +1044,13 @@ fn keyboard_interrupt() {
         if (kb_altgr) { level = 2; }
         var cp = keymaps[(keymap * 3 + level) * 128 + key];
         if (cp == 0) { return; }
+        if (kb_alt) { emit(27); }                           // Alt: Meta, as ESC first
         if ((kb_ctrl || kb_rctrl) && ((cp | 32) >= 97 && (cp | 32) <= 122)) {
             emit((cp | 32) & 0x1F);
+            return;
+        }
+        if ((kb_ctrl || kb_rctrl) && (cp == 32 || cp == 64)) {   // Ctrl-Space, Ctrl-@
+            emit(0);
             return;
         }
         if ((cp & DEAD_KEY) != 0) {
@@ -783,14 +1089,14 @@ let NULL: u8 = 4;
 let FB: u8 = 5;
 let PIDFD: u8 = 6;                      // not a node: a descriptor for a process
 
-let MAX_NODES: usize = 256;
+let MAX_NODES: usize = 512;
 let PATH_MAX: usize = 96;
-var node_path: [24576]u8;               // PATH_MAX bytes each
-var node_len: [256]usize;
-var node_kind: [256]u8;
-var node_parent: [256]usize;
-var node_start: [256]usize;             // a file's bytes, physical
-var node_end: [256]usize;
+var node_path: [49152]u8;               // PATH_MAX bytes each
+var node_len: [512]usize;
+var node_kind: [512]u8;
+var node_parent: [512]usize;
+var node_start: [512]usize;             // a file's bytes, physical
+var node_end: [512]usize;
 var node_count: usize;
 var mods_top: usize;                    // the end of the last module
 var console: usize;
@@ -904,7 +1210,8 @@ fn resolve(base: usize, path: []u8) usize {
 }
 
 // The modules, each at the path after its name in its string, or at
-// /bin/NAME without one.
+// /bin/NAME without one; more paths after that are links to it, as hard
+// links (busybox's applets).
 fn read_modules(info: usize) {
     _ = add_node("/".bytes(), DIR, 0, 0);
     if ((rd32(info) & 8) == 0) { return; }
@@ -935,10 +1242,20 @@ fn read_modules(info: usize) {
             len += 1;
             s += 1;
         }
-        if (add_node(path[..len], REG, start, end) == MAX_NODES) {
-            say("no room for module ");
-            say_u64(i as u64);
-            say("\n");
+        while (true) {
+            if (add_node(path[..len], REG, start, end) == MAX_NODES) {
+                say("no room for module ");
+                say_u64(i as u64);
+                say("\n");
+            }
+            while (byte_at(s) == 32) { s += 1; }
+            if (byte_at(s) != 47) { break; }
+            len = 0;
+            while (byte_at(s) != 0 && byte_at(s) != 32 && len < 95) {
+                path[len] = byte_at(s);
+                len += 1;
+                s += 1;
+            }
         }
     }
 }
@@ -2602,6 +2919,9 @@ fn ksyscall(frame: usize) {
         115 => 0,                                           // getgroups: none
         116, 117, 119 => 0,                                 // setgroups, setresuid, setresgid
         118, 120 => sys_getres(a, b, c),                    // getresuid, getresgid: root
+        122, 123 => 0,                                      // setfsuid, setfsgid: it was root
+        140 => 20,                                          // getpriority: nice 0 (as 20 - nice)
+        141 => 0,                                           // setpriority: as asked, as far as anyone can tell
         127 => sys_sigpending(a),
         130 => sys_sigsuspend(a),
         157 => -EINVAL,                                     // prctl
@@ -4124,6 +4444,10 @@ fn kernel_options(info_phys: usize) {
 
 @export("kmain")
 fn kmain(info_phys: usize) {
+    unsafe {
+        sgr_fg = 0xFF;
+        sgr_bg = 0xFF;
+    }
     serial_init();
     unsafe {
         for (i in 0..(25 * 80 as usize)) { set_cell(i, 0x0720); }
