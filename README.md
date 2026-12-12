@@ -180,12 +180,14 @@ BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
   function that uses it.
 - The native backend loses a quotient used as `raw_slice`'s length
   (`raw_slice(p, n / 8)` gets a garbage length at `--opt=1` and above; the C
-  backend and `--opt=debug` are right). `mm.zero` uses `n >> 3` instead.
+  backend and `--opt=debug` are right; bhop-lang/bhop#17). `mm.zero` uses
+  `n >> 3` instead.
 
 ## Related
 
 - bhop-lang/bhop#13: freestanding builds, what's missing.
 - bhop-lang/bhop#14: draft spec for GCC-style inline assembly.
 - bhop-lang/bhop#15: `volatile_load` and `volatile_store`.
+- bhop-lang/bhop#17: the `raw_slice` length miscompile.
 - `pkg/digest` is a copy of bhop-lang/bhop#10, under BunnyHopper's license
   (`pkg/digest/README.md`).

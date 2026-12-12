@@ -112,7 +112,7 @@ pub fn free_blocks(order: usize) usize {
 
 pub fn zero(pa: usize, len: usize) {
     // len >> 3, not len / 8: bhopc's native backend loses a quotient used as
-    // raw_slice's length.
+    // raw_slice's length (bhop-lang/bhop#17).
     unsafe { zero_words(mut raw_slice_mut(int_to_ptr[u64](DIRECT + pa), len >> 3)); }
 }
 
