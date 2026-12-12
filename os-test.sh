@@ -1,13 +1,21 @@
 #!/bin/sh
 # Boots the OS kernel, types a session into its console and checks the
 # transcript: first into /bin/sh (bsh, the shell in BunnyHopper), then,
-# after its exit, into the kernel monitor. Needs build/os.bin
+# after its exit, into the kernel monitor. It starts with programs running
+# at once: two busy ones whose lines interleave, and a Ctrl-C, typed after
+# a pause so that the program is running, which ends the program in the
+# foreground but not the job in the background. Needs build/os.bin
 # (KERNEL=os ./build.sh) and build/root (user/build.sh, with BHOPC set).
 set -u
 cd "$(dirname "$0")"
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
-printf '%s\n' \
+{
+printf '%s\n' 'spin a 3 &' 'spin b 3 &' 'jobs' 'wait' 'spin job 100 &' 'spin fg 100'
+sleep 3
+printf '\003'
+sleep 0.5
+printf '%s\n' 'jobs' 'kill 4' 'wait' \
     'pwd' 'ls /' 'ls -l /bin' 'cd /lib' 'pwd' 'ls' 'cd x86_64-linux-gnu' 'cd ../..' 'pwd' 'cd /nowhere' \
     'cat /etc/motd' 'echo "two  spaces" kept' \
     'hello one "two words"' \
@@ -23,12 +31,26 @@ printf '%s\n' \
     'fbbunny 1' \
     'nosuch' \
     'exit' \
-    'strace hello' 'nosuch' 'mem' 'halt' |
+    'strace hello' 'nosuch' 'mem' 'halt'
+} |
     timeout 90 ./os-run.sh 2>&1 | tr -d '\r' > "$out"
 status=0
 check() {
     if grep -qF -- "$1" "$out"; then echo "ok    $1"; else echo "FAIL  $1"; status=1; fi
 }
+check '[2] 3 spin'
+check '[2] done: spin (pid 3)'
+# Interleaved: b's first line before a's last.
+first_b=$(grep -n '^b 1 (' "$out" | head -1 | cut -d: -f1)
+last_a=$(grep -n '^a 3 (' "$out" | head -1 | cut -d: -f1)
+if [ -n "$first_b" ] && [ -n "$last_a" ] && [ "$first_b" -lt "$last_a" ]; then
+    echo "ok    a and b ran at once"
+else
+    echo "FAIL  a and b ran at once"; status=1
+fi
+check '[spin killed by signal 2]'
+check '[1] 4 spin'
+check '[spin killed by signal 15]'
 check '/$ pwd'
 check 'bin/    dev/    etc/    lib/    lib64/'
 check '16304  hello-glibc'
@@ -61,7 +83,7 @@ check 'exited with 7; counter 1, heap "parent'"'"'s"'
 check 'nested'
 check 'argv[1] = "deeper"'
 check 'fbbunny: '
-check 'bsh: nosuch: spawn nosuch: no such file or directory'
+check 'bsh: nosuch: not found'
 check 'kernel monitor: type help'
 check '12(0x0'
 check '231(3)]'

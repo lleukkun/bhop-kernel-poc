@@ -78,15 +78,19 @@ serial port, mirrored on the VGA text screen):
   and maps it itself; `ld.so` also runs directly (`ld-linux-x86-64.so.2
   ./prog`, or `--list`, which is `ldd`);
 - ordinary BunnyHopper programs built by `bhopc build`, runtime and all,
-  including the shell, which starts programs with std's `os.Command`: glibc's
-  `posix_spawn`, so `clone`, then `execve` in the child, `pidfd_open` and
-  `wait4`;
-- processes: `fork` (the child gets a copy of every page), `vfork` and
-  `clone`, `execve`, `wait4`, `kill`. One runs at a time: a parent's
-  `fork` runs the child to its end before the parent goes on, as if the
-  scheduler always chose the child, so a process waits for its children by
-  nesting on the kernel stack (`resume_user` in `os.S`) and no scheduler or
-  timer is needed;
+  including the shell, which starts programs with glibc's `posix_spawnp`
+  (`clone`, then `execve` in the child) and waits for them with `waitpid`,
+  or leaves them running in the background (`prog &`, then `jobs`, `wait`
+  and `kill PID`);
+- processes, running at once: `fork` (the child gets a copy of every
+  page), `vfork` and `clone` (the parent waits until the child calls
+  `execve` or ends, as for `vfork`, since the two share a stack), `execve`,
+  `wait4`, `waitid`, `kill`. Each task has its own kernel stack, and tasks
+  switch inside the kernel, round-robin, after the scheduler of
+  [zsos](https://github.com/ztane/zsos) (C++, i386): the timer (the PIT on IRQ 0, at 1000 Hz) ends
+  a program's time slice every 10 ms, and a task waiting for a child, a
+  key or the clock blocks until it comes. The kernel itself is never
+  preempted: it runs with interrupts off, and halts when nothing is ready;
 - a read-only file tree from the Multiboot modules (QEMU's `-initrd`), each
   given its path, with directories (`getdents64`, `chdir`, `getcwd`,
   `openat` relative to a directory, `..`) and `/dev/console`, `/dev/null`
@@ -105,8 +109,9 @@ serial port, mirrored on the VGA text screen):
   files) and the initial stack with argv, envp and the auxiliary vector;
 - `os.bhop`: ring 3 through `syscall`/`sysretq` and a TSS, about 80 Linux
   system calls, a terminal line discipline with echo, backspace, Ctrl-D and
-  Ctrl-C (SIGINT for the running program, unless it ignores it, as the
-  shell does), stack pages added on demand, and CPU exceptions that end the
+  Ctrl-C (SIGINT for every process that doesn't ignore it: the shell does,
+  and so do its background jobs, as POSIX has it for a shell without job
+  control), stack pages added on demand, and CPU exceptions that end the
   program with the signal Linux would send.
 
 ![bsh, the shell in BunnyHopper, on BunnyHopper OS](docs/os-screen.png)
@@ -148,27 +153,66 @@ child 5 of 4: counter 100, heap "child's"
 parent 4: child 5 exited with 7; counter 1, heap "parent's"
 /bin$ fbbunny 5
 fbbunny: 338 frames in 5007 ms
-/bin$ exit
+/bin$ cd /
+/$ spin a 3 &
+[1] 2
+/$ spin b 3 &
+[2] 3
+/$ wait
+a 1 (269 rounds)
+b 1 (257 rounds)
+a 2 (291 rounds)
+b 2 (288 rounds)
+a 3 (261 rounds)
+[1] done: spin (pid 2)
+b 3 (310 rounds)
+[2] done: spin (pid 3)
+/$ spin job 100 &
+[1] 4
+/$ spin fg 100
+...
+^C
+[spin killed by signal 2]
+/$ job 15 (364 rounds)
+kill 4
+/$ wait
+[1] done: spin (pid 4)
+[spin killed by signal 15]
+/$ exit
 kernel monitor: type help
 kernel> strace fork
 ...
-[8 110(0x2, 0x7fffffffecd0, 0x0) = 0x7]
-child 8 of 7: counter 100, heap "child's"
-[8 20(0x1, 0x7fffffffcd00, 0x2) = 0x2a]
-[8 231(7)]
-[7 57(0x1008788, 0x10005b0, 0x7fffffffed50) = 0x8]
+[8 57(0x1008788, 0x10005b0, 0x7fffffffed50) = 0x9]
+[9 218(0x1008784, 0x10005b0, 0x7fffffffed50) = 0x9]
+[9 14(0x2, 0x7fffffffed50, 0x0) = 0x0]
+[8 14(0x2, 0x7fffffffed50, 0x0) = 0x0]
+[8 14(0x2, 0x7fffffffecd0, 0x0) = 0x0]
+[9 14(0x2, 0x7fffffffecd0, 0x0) = 0x0]
 ...
-[7 61(0x8, 0x7fffffffee0c, 0x0) = 0x8]
+child 9 of 8: counter 100, heap "child's"
+[9 20(0x1, 0x7fffffffcd00, 0x2) = 0x2a]
+[9 231(7)]
+[8 61(0x9, 0x7fffffffee0c, 0x0) = 0x9]
+...
+parent 8: child 9 exited with 7; counter 1, heap "parent's"
 ```
 
-The strace shows the order: process 8, the child, runs to its `exit`
-before its parent's `fork` (57) returns 8; `wait4` (61) then finds it.
+`spin` keeps the CPU busy for 100 ms between lines, with no system call
+that could give it up, so the two take turns only because the timer
+takes it from them; each gets half as many rounds done as one alone. In
+the strace, the parent's `fork` (57) returns the child's pid, 9, and then
+both run: their system calls alternate until the parent's `wait4` (61)
+waits for the child to `exit`.
 
 `user/build.sh` builds the musl programs with zig's C compiler
 (`uvx --from ziglang==0.13.0`), the glibc ones with this machine's `cc`,
 copying its `ld.so` and libraries, and the BunnyHopper ones (`bsh`,
 `bhello`, `fbbunny`) with `$BHOPC`. `os-run.sh` gives each file of
 `build/root` to QEMU as a module, with its path after its name.
+
+The shell starts programs with `posix_spawnp` and `waitpid` rather than
+std's `os.Command`, which waits for a child with `epoll` on its pidfd, and
+`epoll` isn't here yet.
 
 To make room for programs in the lower half, `boot.S` maps physical memory
 three times (identity, a direct map at `0xFFFF800000000000`, and the
@@ -187,7 +231,7 @@ since QEMU loads only 32-bit ELF.
 | `build.sh` | `bhopc build --emit-obj`, `cc -ffreestanding -mcmodel=kernel`, `ld`, then `objcopy` to a flat `build/$KERNEL.bin`; `KERNEL=bunny`, `demo` or `os` builds another kernel, with `$KERNEL.S` if there is one |
 | `bunny.bhop`, `demo.bhop` | the mode 13h demos (above) |
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
-| `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call and exception entry points and the switch to and from ring 3, nested for children |
+| `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
 | `os-run.sh`, `os-test.sh`, `os-screenshot.py` | run it, test it, picture it |
 | `vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
@@ -216,9 +260,10 @@ BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
   survive because the native backend doesn't remove them, not because
   anything guarantees it; the demo uses `volatile_store`.
 - No freestanding target, no way to replace the allocator, no sections or
-  interrupt-handler functions. Interrupts stay off throughout; CPU
-  exceptions reach BunnyHopper through `os.S`, which saves the registers,
-  SSE included, since generated code uses them.
+  interrupt-handler functions. CPU exceptions and interrupts reach
+  BunnyHopper through `os.S`, which saves the registers, SSE included,
+  since generated code uses them. In the OS kernel interrupts are on only
+  in user mode and while idle; the other kernels keep them off.
 - Codegen assumptions (red zone, SSE use, code model) are unchecked. Linking
   at `-2 GiB` works because the native backend's code is RIP-relative or
   uses 64-bit absolute relocations.

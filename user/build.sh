@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the file tree that the OS kernel boots with, in ../build/root:
-# - /bin/hello, upper, crash and fork: static Linux x86-64 binaries against musl,
+# - /bin/hello, upper, crash, fork and spin: static Linux x86-64 binaries against musl,
 #   with zig's C compiler (from PyPI, pinned);
 # - /bin/hello-glibc: hello.c linked dynamically against this machine's
 #   glibc, with copies of its dynamic loader (/lib64) and libraries
@@ -16,7 +16,7 @@ root=../build/root
 rm -rf "$root"
 mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu"
 CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target x86_64-linux-musl -static -O2 -Wall -Wextra"
-for p in hello upper crash fork; do
+for p in hello upper crash fork spin; do
     $CC -o "$root/bin/$p" "$p.c"
 done
 cc -O2 -Wall -Wextra -o "$root/bin/hello-glibc" hello.c

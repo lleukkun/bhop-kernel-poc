@@ -1,14 +1,14 @@
 // A small operating system kernel that runs unmodified Linux x86-64
 // programs: static ones, dynamically linked ones through their interpreter
-// (glibc's dynamic loader), and the processes they start. One process runs
-// at a time: fork, vfork and clone run the child to its end before the
-// parent goes on, as if the scheduler always chose the child.
+// (glibc's dynamic loader), and the processes they start, several at once:
+// each a task with its own kernel stack, switched round-robin when the
+// timer ends a time slice or the task blocks (see "tasks" below).
 //
 // - mm/mm.bhop: a buddy allocator for physical memory, and page tables;
 // - elf/elf.bhop: the ELF loader and the initial stack;
 // - vga/vga.bhop: the VGA registers, for /dev/fb0;
-// - here: the console, the files, the CPU tables, processes, the Linux
-//   system calls, exceptions, and a kernel monitor. os.S has the entry
+// - here: the console, the files, the CPU tables, processes and tasks, the
+//   timer, the Linux system calls, exceptions, and a kernel monitor. os.S has the entry
 //   points the CPU jumps to.
 //
 // Files come as Multiboot modules (QEMU's -initrd), each with its path in
@@ -40,9 +40,10 @@ extern fn gdt_address() usize;
 extern fn isr_address(n: usize) usize;
 extern fn syscall_entry_address() usize;
 extern fn kernel_end() usize;
-extern fn enter_user(rip: usize, rsp: usize, root: usize) i64;
-extern fn resume_user(frame: usize, fx: usize, root: usize) i64;
-extern fn user_exit(status: i64);
+extern fn switch_stack(save: usize, rsp: usize);
+extern fn set_kernel_stack(top: usize);
+extern fn syscall_return_address() usize;
+extern fn idle_wait();
 
 let COM1: u16 = 0x3F8;
 let PIE_BASE: usize = 0x555555554000;
@@ -219,34 +220,40 @@ var ahead_len: usize;
 
 fn serial_ready() bool { return unsafe { (inb(COM1 + 5) & 1) != 0 }; }
 
+// The next key, typed ahead or waited for: other tasks run meanwhile.
 fn serial_read() u8 {
-    unsafe {
-        if (ahead_len > 0) {
-            let c = ahead[0];
-            for (i in (1 as usize)..ahead_len) { ahead[i - 1] = ahead[i]; }
-            ahead_len -= 1;
-            return c;
+    while (true) {
+        unsafe {
+            if (ahead_len > 0) {
+                let c = ahead[0];
+                for (i in (1 as usize)..ahead_len) { ahead[i - 1] = ahead[i]; }
+                ahead_len -= 1;
+                return c;
+            }
+            if (serial_ready()) { return inb(COM1); }
         }
-        while (!serial_ready()) { cpu_relax(); }
-        return inb(COM1);
+        block(CH_TICK);
+        check_signals();
     }
+    return 0;
 }
 
 fn line_end(c: u8) bool { return c == 13 || c == 10 || c == 4; }
 
-// Looked at on each system call: a Ctrl-C typed while a program runs
-// interrupts it (SIGINT) unless it ignores that, as at a terminal; other
-// keys wait for it to read them. Keys are taken up to the end of a line
-// only, so that a Ctrl-C typed after it, for a later program, waits too.
+// Looked at on each timer tick and system call: a Ctrl-C sends SIGINT to
+// every process that doesn't ignore it, as to a terminal's foreground;
+// other keys wait to be read. Keys are taken up to the end of a line only,
+// so that a Ctrl-C typed after it, for a later program, waits too. A Ctrl-C
+// that ends nothing is read as a key: a shell prompts again.
 fn poll_keys() {
     unsafe {
         while (ahead_len < 256 && serial_ready()) {
             if (ahead_len > 0 && line_end(ahead[ahead_len - 1])) { return; }
             let c = inb(COM1);
-            if (c == 3 && ends_on(2)) {
+            if (c == 3 && interrupt_all()) {
                 ahead_len = 0;
                 write_bytes("^C\n".bytes(), TYPED);
-                user_exit(SIGNALLED + 2);
+                return;
             }
             ahead[ahead_len] = c;
             ahead_len += 1;
@@ -261,9 +268,9 @@ var line_len: usize;
 var line_pos: usize;
 
 // Reads a line; false at end of file (Ctrl-D on an empty line). Ctrl-C
-// ends a program that doesn't ignore SIGINT; otherwise the line is dropped
-// for an empty one, so a shell prompts again.
-fn read_line(in_program: bool) bool {
+// sends SIGINT (interrupt_all); a reader that lives on gets an empty line,
+// so a shell prompts again.
+fn read_line() bool {
     unsafe {
         line_len = 0;
         line_pos = 0;
@@ -273,7 +280,8 @@ fn read_line(in_program: bool) bool {
                 return line_len > 0;
             } else if (c == 3) {
                 write_bytes("^C\n".bytes(), TYPED);
-                if (in_program && ends_on(2)) { user_exit(SIGNALLED + 2); }
+                _ = interrupt_all();
+                check_signals();
                 line[0] = 10;
                 line_len = 1;
                 return true;
@@ -515,23 +523,24 @@ fn read_memory(info: usize) {
 
 fn cpu_init() {
     unsafe {
-        // The TSS: where the stack is when ring 3 is interrupted (enter_user
-        // sets it), and no I/O permission map.
+        // The TSS: where the stack is when ring 3 is interrupted (each task's
+        // own, set_kernel_stack), and no I/O permission map.
         let tss = tss_address() as u64;
         *int_to_ptr[u16](tss as usize + 102) = 104;
         let gdt = gdt_address();
         *int_to_ptr[u64](gdt + 0x28) = 103 | ((tss & 0xFFFFFF) << 16) | ((0x89 as u64) << 40) | (((tss >> 24) & 0xFF) << 56);
         *int_to_ptr[u64](gdt + 0x30) = tss >> 32;
         ltr(0x28);
-        // CPU exceptions 0-31 go to os.S's isr_N; int3 may come from ring 3.
+        // CPU exceptions 0-31 and the interrupts 32-47 go to os.S's isr_N;
+        // int3 may come from ring 3.
         let idt = idt_address();
-        for (i in 0..(32 as usize)) {
+        for (i in 0..(48 as usize)) {
             let at = isr_address(i) as u64;
             let kind: u64 = if (i == 3) 0xEE else 0x8E;
             *int_to_ptr[u64](idt + 16 * i) = (at & 0xFFFF) | ((0x08 as u64) << 16) | (kind << 40) | (((at >> 16) & 0xFFFF) << 48);
             *int_to_ptr[u64](idt + 16 * i + 8) = at >> 32;
         }
-        lidt(idt, 32 * 16 - 1);
+        lidt(idt, 48 * 16 - 1);
         // syscall: on in EFER, to syscall_entry in ring 0, back to ring 3's
         // selectors (0x18 + 8 = data, + 16 = code), with IF, DF, TF and AC cleared.
         wrmsr(0xC0000080, rdmsr(0xC0000080) | 1);
@@ -590,9 +599,9 @@ let MAX_FDS: usize = 16;
 
 struct Proc: Plain {
     pid: usize;
-    ppid: usize;
+    ppid: usize;                // NONE: nobody waits for it
     root: usize;                // page tables
-    borrowed: bool;               // root is the parent's (vfork): not this one's to free
+    borrowed: bool;             // root is the parent's (vfork): not this one's to free
     brk_start: usize;
     brk_now: usize;
     mmap_next: usize;
@@ -608,22 +617,15 @@ struct Proc: Plain {
 
 fn new_proc() Proc {
     return Proc{
-        pid = 0, ppid = 0, root = 0, borrowed = false, brk_start = 0, brk_now = 0, mmap_next = MMAP_BASE,
+        pid = 0, ppid = NONE, root = 0, borrowed = false, brk_start = 0, brk_now = 0, mmap_next = MMAP_BASE,
         cwd = 0, name = [32]u8{}, name_len = 0,
         fd_node = [16]usize{}, fd_pos = [16]usize{}, fd_cloexec = [16]bool{},
         sig_ign = 0, sig_caught = 0,
     };
 }
 
-var cur: Proc;                  // the running process; pid 0 in the kernel monitor
+var cur: Proc;                  // the running process; pid 0 is the kernel monitor
 var next_pid: usize;
-var depth: usize;               // processes waiting for a child
-
-// Zombies: ended children that their parents have not waited for.
-var z_pid: [32]usize;
-var z_ppid: [32]usize;
-var z_status: [32]i64;
-var z_count: usize;
 
 var tracing: bool;              // strace: print each system call
 var tsc_ms: u64;
@@ -644,26 +646,281 @@ fn say_name() {
     unsafe { write_bytes(raw_slice(ptr_of(cur.name[0]), cur.name_len), KERNEL); }
 }
 
-fn set_name(node: usize) {
+fn set_name(p: mut Proc, node: usize) {
     let start = name_start(node);
     unsafe {
         let n = min_u(node_len[node] - start, 32);
-        for (k in 0..n) { cur.name[k] = node_path[PATH_MAX * node + start + k]; }
-        cur.name_len = n;
+        for (k in 0..n) { p.name[k] = node_path[PATH_MAX * node + start + k]; }
+        p.name_len = n;
     }
 }
 
 fn bit(sig: usize) u64 { return (1 as u64) << ((sig - 1) as u64); }
 
-// Whether signal sig, sent now, ends the running process: what it does by
-// default, unless the process ignores it or has a handler for it.
-fn ends_on(sig: usize) bool {
+// ---- tasks ------------------------------------------------------------------
+
+// The scheduler, after zsos's: a table of tasks, each with its own kernel
+// stack, run round-robin, preempted by the timer in user mode only (the
+// kernel runs with interrupts off), and blocked on wait channels.
+let MAX_TASKS: usize = 32;
+let NONE: usize = 0xFFFFFFFF;
+
+let FREE: u8 = 0;
+let READY: u8 = 1;
+let RUNNING: u8 = 2;
+let BLOCKED: u8 = 3;
+let ZOMBIE: u8 = 4;             // ended, for its parent to wait for
+let DEAD: u8 = 5;               // ended with nobody to wait for it: its stack goes at the next switch
+
+let KSTACK_ORDER: usize = 4;    // 64 KiB of kernel stack a task
+let KSTACK_SIZE: usize = 0x10000;
+let SLICE_TICKS: u64 = 10;      // 10 ms, at 1000 ticks a second
+
+// What a blocked task waits for.
+let CH_TICK: usize = 1;                 // the next timer tick
+let CH_CHILD: usize = 0x100000000;      // + pid: a child of that process to end
+let CH_VFORK: usize = 0x200000000;      // + pid: that vfork child to exec or end
+
+var t_state: [32]u8;
+var t_proc: [32]Proc;           // each task's process, but the running one's, which is cur
+var t_rsp: [32]usize;           // the kernel stack pointer of a task switched out
+var t_kstack: [32]usize;        // its kernel stack, physical; 0 for the kernel monitor's (task 0)
+var t_fs: [32]u64;              // its thread pointer
+var t_chan: [32]usize;          // what it waits for, if blocked
+var t_status: [32]i64;          // its status, once ended
+var t_pending: [32]u64;         // the signals sent to it that will end it
+var t_vfork_parent: [32]usize;  // the task waiting for this vfork child to exec or end, or NONE
+var current: usize;
+var ticks: u64;
+
+fn pid_of(k: usize) usize { return unsafe { if (k == current) cur.pid else t_proc[k].pid }; }
+fn ppid_of(k: usize) usize { return unsafe { if (k == current) cur.ppid else t_proc[k].ppid }; }
+fn alive(k: usize) bool { return unsafe { t_state[k] == READY || t_state[k] == RUNNING || t_state[k] == BLOCKED }; }
+
+// A free task with a kernel stack, or NONE.
+fn new_task() usize {
+    for (k in (1 as usize)..MAX_TASKS) {
+        unsafe {
+            if (t_state[k] != FREE) { continue; }
+            let stack = mm.alloc_pages(KSTACK_ORDER);
+            if (stack == 0) { return NONE; }
+            t_kstack[k] = stack;
+            t_pending[k] = 0;
+            t_vfork_parent[k] = NONE;
+            t_chan[k] = 0;
+            t_status[k] = 0;
+            t_fs[k] = 0;
+            return k;
+        }
+    }
+    return NONE;
+}
+
+fn free_task(k: usize) {
     unsafe {
-        if (cur.pid == 0) { return false; }
+        mm.free_pages(t_kstack[k], KSTACK_ORDER);
+        t_kstack[k] = 0;
+        t_state[k] = FREE;
+    }
+}
+
+// The top of a task's kernel stack, 8 off 16-byte alignment as
+// syscall_entry expects, and the frame it saves there: the program's
+// registers, with its FPU state 520 bytes below.
+fn stack_top(k: usize) usize { return mm.DIRECT + unsafe { t_kstack[k] } + KSTACK_SIZE - 8; }
+fn task_frame(k: usize) usize { return stack_top(k) - 128; }
+
+// Readies task k to start by returning from a system call, through
+// syscall_return, to the program its frame describes.
+fn start_task(k: usize, p: Proc) {
+    let sp = task_frame(k) - 520 - 56;
+    unsafe {
+        for (i in (0 as usize)..6) { *int_to_ptr[u64](sp + 8 * i) = 0; }   // the callee-saved registers
+        *int_to_ptr[usize](sp + 48) = syscall_return_address();
+        t_rsp[k] = sp;
+        t_proc[k] = p;
+        t_state[k] = READY;
+    }
+}
+
+// The FPU and SSE state as after a reset: fxsave's image of it.
+fn reset_fpu(fx: usize) {
+    unsafe {
+        for (k in (0 as usize)..64) { *int_to_ptr[u64](fx + 8 * k) = 0; }
+        *int_to_ptr[u16](fx) = 0x037F;
+        *int_to_ptr[u32](fx + 24) = 0x1F80;
+    }
+}
+
+// A frame that starts a program at entry with its stack at sp, every other
+// register zero, and interrupts on.
+fn fresh_frame(frame: usize, entry: usize, sp: usize) {
+    unsafe {
+        *int_to_ptr[SysFrame](frame) = SysFrame{
+            r15 = 0, r14 = 0, r13 = 0, r12 = 0, rbp = 0, rbx = 0, r9 = 0, r8 = 0, r10 = 0,
+            rdx = 0, rsi = 0, rdi = 0, rax = 0, rip = entry as u64, rflags = 0x202, rsp = sp as u64,
+        };
+    }
+    reset_fpu(frame - 520);
+}
+
+fn switch_to(k: usize) {
+    unsafe {
+        let prev = current;
+        t_state[k] = RUNNING;
+        if (k == prev) { return; }
+        if (t_state[prev] == RUNNING) { t_state[prev] = READY; }
+        t_proc[prev] = cur;
+        t_fs[prev] = rdmsr(FS_BASE);
+        current = k;
+        cur = t_proc[k];
+        if (t_kstack[k] != 0) { set_kernel_stack(stack_top(k)); }
+        write_cr3(if (cur.root != 0) cur.root else mm.kernel_space());
+        wrmsr(FS_BASE, t_fs[k]);
+        switch_stack(ptr_to_int(ptr_of(mut t_rsp[prev])), t_rsp[k]);
+        // Back in prev, which another task switched to.
+        for (d in (1 as usize)..MAX_TASKS) {
+            if (t_state[d] == DEAD && d != current) { free_task(d); }
+        }
+    }
+}
+
+// Runs the next ready task after the current one, round-robin; the
+// current one again only if no other is ready; and if none is, waits for
+// an interrupt to make one ready. Returns when the current task runs again.
+fn schedule() {
+    unsafe {
+        while (true) {
+            for (i in (1 as usize)..(MAX_TASKS + 1)) {
+                let k = (current + i) % MAX_TASKS;
+                if (t_state[k] == READY || (k == current && t_state[k] == RUNNING)) {
+                    switch_to(k);
+                    return;
+                }
+            }
+            idle_wait();
+        }
+    }
+}
+
+fn block(chan: usize) {
+    unsafe {
+        t_state[current] = BLOCKED;
+        t_chan[current] = chan;
+    }
+    schedule();
+}
+
+fn wake(chan: usize) {
+    for (k in 0..MAX_TASKS) {
+        unsafe {
+            if (t_state[k] == BLOCKED && t_chan[k] == chan) { t_state[k] = READY; }
+        }
+    }
+}
+
+// Whether signal sig ends task k: what it does by default, unless the
+// process ignores it or has a handler for it.
+fn ends_task(k: usize, sig: usize) bool {
+    unsafe {
+        let p = if (k == current) cur else t_proc[k];
+        if (p.pid == 0) { return false; }
         if (sig == 9) { return true; }
         if (sig == 17 || sig == 18 || sig == 23 || sig == 28) { return false; }   // CHLD, CONT, URG, WINCH
-        return ((cur.sig_ign | cur.sig_caught) & bit(sig)) == 0;
+        return ((p.sig_ign | p.sig_caught) & bit(sig)) == 0;
     }
+}
+
+// A signal that ends task k: it ends when it next runs, woken if blocked.
+fn signal_task(k: usize, sig: usize) {
+    if (!alive(k) || !ends_task(k, sig)) { return; }
+    unsafe {
+        t_pending[k] |= bit(sig);
+        if (t_state[k] == BLOCKED) { t_state[k] = READY; }
+    }
+}
+
+// Ctrl-C: SIGINT for every process that doesn't ignore it; whether any did.
+fn interrupt_all() bool {
+    var any = false;
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (alive(k) && ends_task(k, 2)) {
+            signal_task(k, 2);
+            any = true;
+        }
+    }
+    return any;
+}
+
+// Ends the running task if a signal was sent to end it.
+fn check_signals() {
+    let pending = unsafe { t_pending[current] };
+    if (pending == 0) { return; }
+    var sig: usize = 1;
+    while ((pending & bit(sig)) == 0) { sig += 1; }
+    do_exit(SIGNALLED + sig as i64);
+}
+
+// The running process ends: its memory goes, its children are orphaned,
+// and it waits as a zombie for its parent. Never returns.
+fn do_exit(status: i64) {
+    end_process();
+    unsafe {
+        let me = current;
+        let pid = cur.pid;
+        for (k in (1 as usize)..MAX_TASKS) {
+            if (k == me || t_state[k] == FREE || t_state[k] == DEAD || t_proc[k].ppid != pid) { continue; }
+            if (t_state[k] == ZOMBIE) { t_state[k] = DEAD; } else { t_proc[k].ppid = NONE; }
+        }
+        if (t_vfork_parent[me] != NONE) {
+            t_vfork_parent[me] = NONE;
+            wake(CH_VFORK + pid);
+        }
+        t_status[me] = status;
+        t_pending[me] = 0;
+        t_state[me] = if (cur.ppid == NONE) DEAD else ZOMBIE;
+        wake(CH_CHILD + cur.ppid);
+    }
+    schedule();
+}
+
+// What goes when a process ends, or replaces its program.
+fn end_process() {
+    unsafe {
+        if (graphics && fb_owner == cur.pid) { text_mode(); }
+        if (cur.root != 0 && !cur.borrowed) {
+            write_cr3(mm.kernel_space());
+            mm.free_space(cur.root);
+        }
+        cur.root = 0;
+    }
+}
+
+// A child of the running process that pid names (any, for pid <= 0): one
+// that has ended if there is one, else MAX_TASKS if one is running, else NONE.
+fn find_child(pid: i64) usize {
+    var found = NONE;
+    for (k in (1 as usize)..MAX_TASKS) {
+        unsafe {
+            if (k == current || t_state[k] == FREE || t_state[k] == DEAD) { continue; }
+            if (t_proc[k].ppid != cur.pid || (pid > 0 && t_proc[k].pid as i64 != pid)) { continue; }
+            if (t_state[k] == ZOMBIE) { return k; }
+            found = MAX_TASKS;
+        }
+    }
+    return found;
+}
+
+// Waits for a child to end, unless nohang: its task, MAX_TASKS if none has
+// ended (nohang), NONE if there is no such child.
+fn wait_child(pid: i64, nohang: bool) usize {
+    while (true) {
+        let k = find_child(pid);
+        if (k != MAX_TASKS || nohang) { return k; }
+        block(CH_CHILD + unsafe { cur.pid });
+        check_signals();
+    }
+    return NONE;
 }
 
 // Whether the program may read (or write) [addr, addr + len): every page
@@ -754,58 +1011,46 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
     return l;
 }
 
-// The running process takes the loaded program.
-fn begin(l: Loaded, node: usize) {
-    unsafe {
-        cur.root = l.root;
-        cur.borrowed = false;
-        cur.brk_start = l.brk;
-        cur.brk_now = l.brk;
-        cur.mmap_next = MMAP_BASE;
-        set_name(node);
-        wrmsr(FS_BASE, 0);                                  // no thread pointer yet
-    }
+// A process takes the loaded program.
+fn begin(p: mut Proc, l: Loaded, node: usize) {
+    p.root = l.root;
+    p.borrowed = false;
+    p.brk_start = l.brk;
+    p.brk_now = l.brk;
+    p.mmap_next = MMAP_BASE;
+    set_name(mut p, node);
 }
 
-// What is left to do when the running process has ended.
-fn end_process() {
-    unsafe {
-        if (graphics && fb_owner == cur.pid) { text_mode(); }
-        // Its children that it didn't wait for go with it.
-        var k: usize = 0;
-        for (i in 0..z_count) {
-            if (z_ppid[i] != cur.pid) {
-                z_pid[k] = z_pid[i];
-                z_ppid[k] = z_ppid[i];
-                z_status[k] = z_status[i];
-                k += 1;
-            }
-        }
-        z_count = k;
-        if (!cur.borrowed) { mm.free_space(cur.root); }
-        cur.root = 0;
-    }
-}
-
-// Runs the program at node as a new process from the kernel monitor, in
-// directory cwd; its status.
+// Starts the program at node as a child of the kernel monitor, in
+// directory cwd, and waits for it to end; its status.
 fn run(node: usize, cwd: usize, text: []u8, starts: []usize, lens: []usize, argc: usize) i64 {
     let l = load_program(node, text, starts, lens, argc);
     if (l.err != 0) { return if (l.err == ENOENT) 127 else 126; }
+    let k = new_task();
+    if (k == NONE) {
+        mm.free_space(l.root);
+        say("no room for another task\n");
+        return 126;
+    }
+    var p = new_proc();
     unsafe {
-        cur = new_proc();
         next_pid += 1;
-        cur.pid = next_pid;
-        cur.cwd = cwd;
-        for (fd in (0 as usize)..3) { cur.fd_node[fd] = console + 1; }
-        begin(l, node);
+        p.pid = next_pid;
+    }
+    p.ppid = 0;
+    p.cwd = cwd;
+    for (fd in (0 as usize)..3) { p.fd_node[fd] = unsafe { console } + 1; }
+    begin(mut p, l, node);
+    fresh_frame(task_frame(k), l.entry, l.sp);
+    start_task(k, p);
+    unsafe {
         line_len = 0;
         line_pos = 0;
-        let status = enter_user(l.entry, l.sp, l.root);
-        end_process();
-        cur = new_proc();
-        return status;
     }
+    let child = wait_child(p.pid as i64, false);
+    let status = unsafe { t_status[child] };
+    free_task(child);
+    return status;
 }
 
 // What os.S's syscall_entry saved: the program's registers.
@@ -816,63 +1061,63 @@ struct SysFrame {
 }
 
 let CLONE_VM: usize = 0x100;
+let CLONE_VFORK: usize = 0x4000;
 let CLONE_THREAD: usize = 0x10000;
 let CLONE_SETTLS: usize = 0x80000;
 let CLONE_PARENT_SETTID: usize = 0x100000;
 let CLONE_CHILD_SETTID: usize = 0x1000000;
 
-// fork, vfork and clone: the child runs now, to its end, from a copy of
-// the parent's registers (and FPU state, which syscall_entry saved just
-// below the frame); then the parent goes on, with the child a zombie to
-// wait for. With CLONE_VM the child shares the parent's memory, as a
-// vfork child does until it calls execve; otherwise it gets a copy.
+// fork, vfork and clone: a new task that starts by returning 0 from this
+// system call, with a copy of the parent's registers and FPU state (the
+// top of its kernel stack is a copy of the parent's) and of its memory,
+// or, with CLONE_VM, the parent's memory itself; then the parent waits
+// until the child calls execve or ends, as for vfork, since two programs
+// can't share a stack.
 fn sys_clone(frame: usize, flags: usize, stack: usize, parent_tid: usize, child_tid: usize, tls: usize) i64 {
-    if ((flags & CLONE_THREAD) != 0) { return -EAGAIN; }   // threads would have to run side by side
-    if (unsafe { depth >= 8 || z_count >= 32 }) { return -EAGAIN; }
-    let parent = unsafe { cur };
-    var child = parent;
-    if ((flags & CLONE_VM) != 0) {
+    if ((flags & CLONE_THREAD) != 0) { return -EAGAIN; }   // no threads
+    let shares = (flags & CLONE_VM) != 0;
+    let k = new_task();
+    if (k == NONE) { return -EAGAIN; }
+    var child = unsafe { cur };
+    if (shares) {
         child.borrowed = true;
     } else {
-        child.root = mm.copy_space(parent.root);
-        if (child.root == 0) { return -ENOMEM; }
+        child.root = mm.copy_space(child.root);
+        if (child.root == 0) {
+            unsafe { t_state[k] = DEAD; }
+            return -ENOMEM;
+        }
         child.borrowed = false;
     }
-    var regs = unsafe { *int_to_ptr[SysFrame](frame) };
-    regs.rax = 0;
-    if (stack != 0) { regs.rsp = stack as u64; }
     unsafe {
         next_pid += 1;
         child.pid = next_pid;
-        child.ppid = parent.pid;
+        child.ppid = cur.pid;
+        copy_bytes(mut raw_slice_mut(int_to_ptr[u8](task_frame(k) - 520), 648), raw_slice(int_to_ptr[u8](frame - 520), 648));
+        let regs = int_to_ptr[SysFrame](task_frame(k));
+        (*regs).rax = 0;
+        if (stack != 0) { (*regs).rsp = stack as u64; }
+        t_fs[k] = if ((flags & CLONE_SETTLS) != 0) tls as u64 else rdmsr(FS_BASE);
         if ((flags & CLONE_PARENT_SETTID) != 0 && user_ok(parent_tid, 4, true)) {
             *int_to_ptr[u32](parent_tid) = child.pid as u32;
         }
-        let fs = rdmsr(FS_BASE);
-        cur = child;
-        if ((flags & CLONE_SETTLS) != 0) { wrmsr(FS_BASE, tls as u64); }
         if ((flags & CLONE_CHILD_SETTID) != 0) {
+            let mine = cur.root;
+            cur.root = child.root;
             write_cr3(child.root);
             if (user_ok(child_tid, 4, true)) { *int_to_ptr[u32](child_tid) = child.pid as u32; }
-            write_cr3(parent.root);
+            cur.root = mine;
+            write_cr3(mine);
         }
-        depth += 1;
-        let status = resume_user(ptr_to_int(ptr_of(mut regs)), frame - 520, child.root);
-        depth -= 1;
-        let still_borrowed = cur.borrowed;
-        let (child_brk, child_mmap) = (cur.brk_now, cur.mmap_next);
-        end_process();
-        let pid = cur.pid;
-        cur = parent;
-        if (still_borrowed) {                                 // what the child did to the memory stays
-            cur.brk_now = child_brk;
-            cur.mmap_next = child_mmap;
+        let pid = child.pid;
+        start_task(k, child);
+        if (shares) {
+            t_vfork_parent[k] = current;
+            while (t_vfork_parent[k] == current && t_state[k] != FREE) {
+                block(CH_VFORK + pid);
+                check_signals();
+            }
         }
-        wrmsr(FS_BASE, fs);
-        z_pid[z_count] = pid;
-        z_ppid[z_count] = parent.pid;
-        z_status[z_count] = status;
-        z_count += 1;
         return pid as i64;
     }
 }
@@ -919,7 +1164,7 @@ fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
     if (l.err != 0) { return -l.err; }
     unsafe {
         let (old, borrowed) = (cur.root, cur.borrowed);
-        begin(l, node);
+        begin(mut cur, l, node);
         for (fd in 0..MAX_FDS) {
             if (cur.fd_cloexec[fd]) {
                 cur.fd_node[fd] = 0;
@@ -929,15 +1174,12 @@ fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
         cur.sig_caught = 0;                                 // handlers are gone with the old program
         write_cr3(l.root);
         if (!borrowed) { mm.free_space(old); }
-        *int_to_ptr[SysFrame](frame) = SysFrame{
-            r15 = 0, r14 = 0, r13 = 0, r12 = 0, rbp = 0, rbx = 0, r9 = 0, r8 = 0, r10 = 0,
-            rdx = 0, rsi = 0, rdi = 0, rax = 0, rip = l.entry as u64, rflags = 0x2, rsp = l.sp as u64,
-        };
-        // The FPU and SSE state as after a reset: fxsave's image of it.
-        let fx = frame - 520;
-        for (k in (0 as usize)..64) { *int_to_ptr[u64](fx + 8 * k) = 0; }
-        *int_to_ptr[u16](fx) = 0x037F;
-        *int_to_ptr[u32](fx + 24) = 0x1F80;
+        wrmsr(FS_BASE, 0);
+        fresh_frame(frame, l.entry, l.sp);
+        if (t_vfork_parent[current] != NONE) {             // the parent can have its memory back
+            t_vfork_parent[current] = NONE;
+            wake(CH_VFORK + cur.pid);
+        }
     }
     return 0;
 }
@@ -947,50 +1189,65 @@ fn sign32(v: usize) i64 {
     return if (low >= 0x80000000) low - 0x100000000 else low;
 }
 
-// wait4: a zombie child's status, as Linux encodes it. Children have
-// always ended by the time their parent runs again.
-fn sys_wait4(pid_in: usize, wstatus: usize, rusage: usize) i64 {
-    let pid = sign32(pid_in);
-    unsafe {
-        for (i in 0..z_count) {
-            if (z_ppid[i] != cur.pid || (pid > 0 && z_pid[i] as i64 != pid)) { continue; }
-            let status = z_status[i];
-            let w: u32 = if (status >= SIGNALLED) ((status - SIGNALLED) & 127) as u32 else ((status & 255) << 8) as u32;
-            if (wstatus != 0) {
-                if (!user_ok(wstatus, 4, true)) { return -EFAULT; }
-                *int_to_ptr[u32](wstatus) = w;
-            }
-            if (rusage != 0 && user_ok(rusage, 144, true)) {
-                for (k in (0 as usize)..18) { *int_to_ptr[u64](rusage + 8 * k) = 0; }
-            }
-            let found = z_pid[i];
-            for (k in (i + 1)..z_count) {
-                z_pid[k - 1] = z_pid[k];
-                z_ppid[k - 1] = z_ppid[k];
-                z_status[k - 1] = z_status[k];
-            }
-            z_count -= 1;
-            return found as i64;
-        }
-    }
-    return -ECHILD;
+// A child's status as wait4 encodes it.
+fn wait_status(status: i64) u32 {
+    return if (status >= SIGNALLED) ((status - SIGNALLED) & 127) as u32 else ((status & 255) << 8) as u32;
 }
 
-// A signal for the process itself takes its default action, which ends
-// it, unless it ignores the signal (or has a handler: never delivered).
-// One for a zombie does nothing.
+fn sys_wait4(pid_in: usize, wstatus: usize, options: usize, rusage: usize) i64 {
+    let k = wait_child(sign32(pid_in), (options & 1) != 0);         // WNOHANG
+    if (k == NONE) { return -ECHILD; }
+    if (k == MAX_TASKS) { return 0; }
+    let pid = pid_of(k);
+    unsafe {
+        if (wstatus != 0) {
+            if (!user_ok(wstatus, 4, true)) { return -EFAULT; }
+            *int_to_ptr[u32](wstatus) = wait_status(t_status[k]);
+        }
+        if (rusage != 0 && user_ok(rusage, 144, true)) {
+            for (i in (0 as usize)..18) { *int_to_ptr[u64](rusage + 8 * i) = 0; }
+        }
+    }
+    free_task(k);
+    return pid as i64;
+}
+
+// waitid(P_ALL or P_PID, ...): as wait4, with WNOWAIT to leave the child
+// to wait for again.
+fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
+    let pid: i64 = if (idtype == 1) sign32(id) else -1;
+    if (idtype > 1) { return -EINVAL; }
+    if (info != 0 && !user_ok(info, 128, true)) { return -EFAULT; }
+    let k = wait_child(pid, (options & 1) != 0);
+    if (k == NONE) { return -ECHILD; }
+    if (info != 0) {
+        unsafe {
+            for (i in (0 as usize)..16) { *int_to_ptr[u64](info + 8 * i) = 0; }
+            if (k != MAX_TASKS) {
+                let status = t_status[k];
+                *int_to_ptr[u32](info) = 17;                // SIGCHLD
+                *int_to_ptr[u32](info + 8) = if (status >= SIGNALLED) 2 else 1;   // CLD_KILLED, CLD_EXITED
+                *int_to_ptr[u32](info + 16) = pid_of(k) as u32;
+                *int_to_ptr[u32](info + 24) = (if (status >= SIGNALLED) status - SIGNALLED else status & 255) as u32;
+            }
+        }
+    }
+    if (k != MAX_TASKS && (options & 0x01000000) == 0) { free_task(k); }   // not WNOWAIT
+    return 0;
+}
+
+// kill: pid > 0 names a process; 0 and the others mean this one. A signal
+// for a zombie does nothing.
 fn sys_kill(pid_in: usize, signal: usize) i64 {
     let pid = sign32(pid_in);
     let sig = signal & 0xFFFFFFFF;
     if (sig > 64) { return -EINVAL; }
-    unsafe {
-        if (pid == cur.pid as i64 || pid == 0 || pid == -1) {
-            if (sig != 0 && ends_on(sig)) { user_exit(SIGNALLED + sig as i64); }
-            return 0;
-        }
-        for (i in 0..z_count) {
-            if (z_pid[i] as i64 == pid) { return 0; }
-        }
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (unsafe { t_state[k] } == FREE || unsafe { t_state[k] } == DEAD) { continue; }
+        if (if (pid > 0) pid_of(k) as i64 != pid else k != unsafe { current }) { continue; }
+        if (sig != 0) { signal_task(k, sig); }
+        check_signals();
+        return 0;
     }
     return -ESRCH;
 }
@@ -1028,6 +1285,61 @@ fn sys_sigprocmask(old: usize) i64 {
     return 0;
 }
 
+// ---- the timer ------------------------------------------------------------------
+
+// The 8259 interrupt controllers, moved to vectors 32-47, with only the
+// timer (IRQ 0) let through; and the PIT at 1000 ticks a second.
+fn timer_init() {
+    unsafe {
+        outb(0x20, 0x11);
+        outb(0xA0, 0x11);
+        outb(0x21, 32);
+        outb(0xA1, 40);
+        outb(0x21, 4);
+        outb(0xA1, 2);
+        outb(0x21, 1);
+        outb(0xA1, 1);
+        outb(0x21, 0xFE);
+        outb(0xA1, 0xFF);
+        outb(0x43, 0x34);                                   // channel 0, rate generator
+        let divisor: u16 = 1193;                            // 1193182 Hz / 1000
+        outb(0x40, (divisor & 0xFF) as u8);
+        outb(0x40, (divisor >> 8) as u8);
+    }
+}
+
+// An interrupt: the timer wakes what waits for ticks, takes keys, and, in
+// a program, ends its time slice every SLICE_TICKS.
+fn interrupt(vector: u64, from_user: bool) {
+    if (vector != 32) {
+        if (vector != 39 && vector != 47) {                 // not spurious
+            unsafe {
+                if (vector >= 40) { outb(0xA0, 0x20); }
+                outb(0x20, 0x20);
+            }
+        }
+        return;
+    }
+    unsafe {
+        ticks += 1;
+        outb(0x20, 0x20);
+    }
+    poll_keys();
+    wake(CH_TICK);
+    if (from_user) {
+        if (unsafe { ticks } % SLICE_TICKS == 0) { schedule(); }
+        check_signals();
+    }
+}
+
+// Sleeps until the clock reads until, in nanoseconds since boot.
+fn sleep_until(until: u64) {
+    while (nanos() < until) {
+        block(CH_TICK);
+        check_signals();
+    }
+}
+
 // ---- system calls -----------------------------------------------------------
 
 let AT_FDCWD: usize = 0xFFFFFF9C;      // -100, as the low 32 bits of a register
@@ -1035,6 +1347,7 @@ let AT_FDCWD: usize = 0xFFFFFF9C;      // -100, as the low 32 bits of a register
 @export("ksyscall")
 fn ksyscall(frame: usize) {
     poll_keys();
+    check_signals();
     let f = unsafe { int_to_ptr[SysFrame](frame) };
     let (nr, a, b, c, d) = unsafe { ((*f).rax, (*f).rdi as usize, (*f).rsi as usize, (*f).rdx as usize, (*f).r10 as usize) };
     let (e, g) = unsafe { ((*f).r8 as usize, (*f).r9 as usize) };
@@ -1074,13 +1387,13 @@ fn ksyscall(frame: usize) {
         39, 186, 218 => unsafe { cur.pid } as i64,          // getpid, gettid, set_tid_address
         56 => sys_clone(frame, a, b, c, d, e),
         57 => sys_clone(frame, 0, 0, 0, 0, 0),              // fork
-        58 => sys_clone(frame, CLONE_VM, 0, 0, 0, 0),       // vfork
+        58 => sys_clone(frame, CLONE_VM | CLONE_VFORK, 0, 0, 0, 0),   // vfork
         59 => sys_execve(frame, a, b, c),
         60, 231 => {                                        // exit, exit_group
-            unsafe { user_exit((a & 255) as i64); }
+            do_exit((a & 255) as i64);
             0
         },
-        61 => sys_wait4(a, b, d),
+        61 => sys_wait4(a, b, c, d),
         62 => sys_kill(a, b),
         63 => sys_uname(a),
         72 => sys_fcntl(a, b, c),
@@ -1101,6 +1414,7 @@ fn ksyscall(frame: usize) {
         217 => sys_getdents64(a, b, c),
         228 => sys_clock_gettime(a, b),
         234 => sys_kill(a, c),                              // tgkill: one thread per process
+        247 => sys_waitid(a, b, c, d),
         257 => sys_openat(a, b, c),
         262 => sys_newfstatat(a, b, c, d),
         269, 439 => sys_access(a, b),                       // faccessat(2)
@@ -1147,6 +1461,7 @@ fn ksyscall(frame: usize) {
         }
         say("]\n");
     }
+    check_signals();
 }
 
 // ---- descriptors --------------------------------------------------------------
@@ -1220,7 +1535,7 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
     if (!user_ok(buf, len, true)) { return -EFAULT; }
     if (len == 0) { return 0; }
     unsafe {
-        if (line_pos == line_len && !read_line(true)) { return 0; }
+        if (line_pos == line_len && !read_line()) { return 0; }
         let n = min_u(len, line_len - line_pos);
         for (i in 0..n) { *int_to_ptr[u8](buf + i) = line[line_pos + i]; }
         line_pos += n;
@@ -1652,11 +1967,7 @@ fn fb_ioctl(request: usize, arg: usize) i64 {
         // The next of mode 13h's 70 frames a second, by the clock: QEMU's
         // retrace bit flips on every read.
         let period: u64 = 1000000000 / 70;
-        let next = (nanos() / period + 1) * period;
-        while (nanos() < next) {
-            poll_keys();
-            unsafe { cpu_relax(); }
-        }
+        sleep_until((nanos() / period + 1) * period);
         return 0;
     }
     return -EINVAL;
@@ -1810,11 +2121,7 @@ fn sys_time(at: usize) i64 {
 fn sys_nanosleep(req: usize) i64 {
     if (!user_ok(req, 16, false)) { return -EFAULT; }
     let ns = unsafe { *int_to_ptr[u64](req) * 1000000000 + *int_to_ptr[u64](req + 8) };
-    let until = nanos() + ns;
-    while (nanos() < until) {
-        poll_keys();
-        unsafe { cpu_relax(); }
-    }
+    sleep_until(nanos() + ns);
     return 0;
 }
 
@@ -1828,7 +2135,7 @@ fn sys_futex(addr: usize, op: usize, val: usize, timeout: usize) i64 {
         if (timeout != 0) { return -ETIMEDOUT; }
         say_name();
         say(": waits forever on a futex\n");
-        unsafe { user_exit(SIGNALLED + 9); }
+        do_exit(SIGNALLED + 9);
     }
     return -ENOSYS;
 }
@@ -1865,6 +2172,10 @@ fn exception_name(v: u64) str {
 fn kexception(frame: usize) {
     let f = unsafe { int_to_ptr[IntFrame](frame) };
     let (vector, from_user, rip) = unsafe { ((*f).vector, ((*f).cs & 3) == 3, (*f).rip) };
+    if (vector >= 32) {
+        interrupt(vector, from_user);
+        return;
+    }
     let addr = unsafe { read_cr2() };
     if (vector == 14 && from_user && unsafe { cur.root } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
     if (from_user) {
@@ -1879,7 +2190,7 @@ fn kexception(frame: usize) {
         say_hex(rip);
         say(")\n");
         let signal: i64 = match (vector) { 0 => 8, 3 => 5, 6 => 4, _ => 11 };
-        unsafe { user_exit(SIGNALLED + signal); }
+        do_exit(SIGNALLED + signal);
         return;
     }
     say("\nKERNEL PANIC: ");
@@ -1966,7 +2277,7 @@ fn monitor() {
     var lens = [32]usize{};
     while (true) {
         write_bytes("kernel> ".bytes(), PROMPT);
-        if (!read_line(false)) {
+        if (!read_line()) {
             say("\n");
             return;
         }
@@ -2093,6 +2404,11 @@ fn kmain(info_phys: usize) {
     mm.init();
     cpu_init();
     save_text_mode();
+    unsafe {
+        t_state[0] = RUNNING;                               // task 0: the kernel monitor, on the boot stack
+        current = 0;
+    }
+    timer_init();
     say_memory();
     let sh = find_node("/bin/sh".bytes());
     if (sh != MAX_NODES) {

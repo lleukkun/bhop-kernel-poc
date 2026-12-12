@@ -1,10 +1,16 @@
 // bsh: a small shell in BunnyHopper, the OS's /bin/sh. It is a hosted
 // program like any other (std over glibc), so it runs on Linux too.
 //
-// Built in: cd, pwd, ls, cat, echo, help and exit. Anything else is a
-// program, looked up in PATH and started with std's os.Command (glibc's
-// posix_spawn: clone, then execve in the child); the shell waits for it.
-// Words are split at spaces, and quotes ('' or "") keep spaces in one.
+// Built in: cd, pwd, ls, cat, echo, jobs, wait, kill, help and exit. Anything
+// else is a program, looked up in PATH and started with glibc's
+// posix_spawnp (clone, then execve in the child). The shell waits for it
+// with waitpid, unless the line ends with `&`: then it runs as a job in
+// the background, and the shell says when it has ended, at its next
+// prompt. The shell ignores SIGINT (Ctrl-C); a program in the foreground
+// has it back at its default, and a job keeps ignoring it, as POSIX has
+// it for a shell without job control: Ctrl-C ends the foreground program
+// only, and `kill PID` a job. Words are split
+// at spaces, and quotes ('' or "") keep spaces in one.
 
 import "std/fs";
 import "std/io";
@@ -15,6 +21,25 @@ extern fn chdir(path: cstr) c_int;
 extern fn getcwd(buf: ?*u8, size: c_size_t) ?*u8;
 extern fn free(p: ?*u8);
 extern fn signal(sig: c_int, handler: usize) usize;
+extern fn posix_spawnp(pid: *i32, file: cstr, actions: ?*c_void, attr: *u64, argv: *?cstr, envp: *?cstr) c_int;
+extern fn posix_spawnattr_init(attr: *u64) c_int;
+extern fn posix_spawnattr_destroy(attr: *u64) c_int;
+extern fn posix_spawnattr_setflags(attr: *u64, flags: c_short) c_int;
+extern fn posix_spawnattr_setsigdefault(attr: *u64, set: *u64) c_int;
+extern fn sigemptyset(set: *u64) c_int;
+extern fn sigaddset(set: *u64, sig: c_int) c_int;
+extern fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+extern fn kill(pid: c_int, sig: c_int) c_int;
+extern fn bhop_std_os_environ_at(i: c_size_t) ?cstr;
+
+let POSIX_SPAWN_SETSIGDEF: c_short = 4;
+let WNOHANG: c_int = 1;
+
+// The jobs in the background: pid and command line.
+struct Job {
+    pid: i32;
+    line: str;
+}
 
 fn cwd() str {
     unsafe {
@@ -135,28 +160,93 @@ fn cd(args: []str) {
     }
 }
 
-// Runs a program and waits for it.
-fn run(words: []str) {
-    var cmd = os.Command.new(words[0]);
-    cmd.args(words[1..]);
+// Starts a program, SIGINT at its default unless in the background; its
+// pid, or 0 if it couldn't be started.
+fn launch(words: []str, background: bool) i32 {
+    var args = List[CString].new();
+    for (w in words) {
+        if let (c = CString.from(w)) { args.push(move c); }
+    }
+    var argv = [64]?cstr{};
+    for (i in 0..args.len()) {
+        if (i < 63) { argv[i] = args[i].as_cstr(); }
+    }
+    var envp = [64]?cstr{};
+    var n: usize = 0;
+    while (n < 63) {
+        let e = unsafe { bhop_std_os_environ_at(n) } ?? break;
+        envp[n] = e;
+        n += 1;
+    }
+    var attr = [64]u64{};                                   // posix_spawnattr_t
+    var set = [16]u64{};                                    // sigset_t
+    var pid: i32 = 0;
     io.flush();
-    var child = cmd.start() catch (e) {
-        io.eprint("bsh: {}: {}\n", words[0], e);
-        return;
+    let err = unsafe {
+        _ = posix_spawnattr_init(ptr_of(mut attr[0]));
+        _ = sigemptyset(ptr_of(mut set[0]));
+        _ = sigaddset(ptr_of(mut set[0]), 2);
+        _ = posix_spawnattr_setsigdefault(ptr_of(mut attr[0]), ptr_of(mut set[0]));
+        if (!background) { _ = posix_spawnattr_setflags(ptr_of(mut attr[0]), POSIX_SPAWN_SETSIGDEF); }
+        let r = posix_spawnp(ptr_of(mut pid), args[0].as_cstr(), null, ptr_of(mut attr[0]),
+                             ptr_of(mut argv[0]), ptr_of(mut envp[0]));
+        _ = posix_spawnattr_destroy(ptr_of(mut attr[0]));
+        r
     };
-    let status = child.wait() catch (e) {
-        io.eprint("bsh: {}: {}\n", words[0], e);
-        return;
-    };
-    if let (sig = status.signal()) {
-        io.print("[{} killed by signal {}]\n", words[0], sig);
-    } else if (!status.success()) {
-        io.print("[{} exited with {}]\n", words[0], status.code() ?? -1);
+    if (err != 0) {
+        io.eprint("bsh: {}: {}\n", words[0], if (err == 2) "not found" else "can't run it");
+        return 0;
+    }
+    return pid;
+}
+
+// What waitpid's status says, if anything is worth saying.
+fn say_status(name: str, status: c_int) {
+    if ((status & 0x7F) != 0) {
+        io.print("[{} killed by signal {}]\n", name, status & 0x7F);
+    } else if ((status >> 8) & 0xFF != 0) {
+        io.print("[{} exited with {}]\n", name, (status >> 8) & 0xFF);
     }
 }
 
+// Runs a program and waits for it, or, with `&`, leaves it running as a job.
+fn run(words: []str, background: bool, jobs: mut List[Job]) {
+    let pid = launch(words, background);
+    if (pid == 0) { return; }
+    if (background) {
+        jobs.push(Job{ pid = pid, line = words[0] });
+        io.print("[{}] {}\n", jobs.len(), pid);
+        return;
+    }
+    var status: c_int = 0;
+    if (unsafe { waitpid(pid, ptr_of(mut status), 0) } == pid) { say_status(words[0], status); }
+}
+
+// Says which jobs have ended (all of them, waiting for each, if wait_all),
+// and forgets them.
+fn reap(jobs: mut List[Job], wait_all: bool) {
+    var left = List[Job].new();
+    for (i in 0..jobs.len()) {
+        let job = jobs[i];
+        var status: c_int = 0;
+        let r = unsafe { waitpid(job.pid, ptr_of(mut status), if (wait_all) 0 else WNOHANG) };
+        if (r == job.pid) {
+            io.print("[{}] done: {} (pid {})\n", i + 1, job.line, job.pid);
+            say_status(job.line, status);
+        } else if (r == 0) {
+            left.push(job);
+        }
+    }
+    jobs.clear();
+    for (job in left[..]) { jobs.push(job); }
+}
+
 // Runs a command line; false to leave.
-fn command(words: []str) bool {
+fn command(words: []str, jobs: mut List[Job]) bool {
+    if (words[words.len() - 1] == "&") {
+        if (words.len() > 1) { run(words[..words.len() - 1], true, mut jobs); }
+        return true;
+    }
     match (words[0]) {
         "exit" => return false,
         "cd" => cd(words[1..]),
@@ -167,8 +257,21 @@ fn command(words: []str) bool {
             for (i in (1 as usize)..words.len()) { io.print(if (i == 1) "{}" else " {}", words[i]); }
             io.print("\n");
         },
-        "help" => io.print("bsh, a shell in BunnyHopper. Built in: cd, pwd, ls [-l], cat, echo, help, exit; anything else runs a program from PATH.\n"),
-        _ => run(words),
+        "jobs" => {
+            for (i in 0..jobs.len()) { io.print("[{}] {} {}\n", i + 1, jobs[i].pid, jobs[i].line); }
+        },
+        "wait" => reap(mut jobs, true),
+        "kill" => {
+            for (w in words[1..]) {
+                let pid = parse_int[i32](w.bytes(), 10) catch (_) {
+                    io.eprint("kill: {}: not a pid\n", w);
+                    continue;
+                };
+                if (unsafe { kill(pid, 15) } != 0) { io.eprint("kill: {}: no such process\n", w); }
+            }
+        },
+        "help" => io.print("bsh, a shell in BunnyHopper. Built in: cd, pwd, ls [-l], cat, echo, jobs, wait, kill PID, help, exit; anything else runs a program from PATH, in the background with a last word &.\n"),
+        _ => run(words, false, mut jobs),
     }
     return true;
 }
@@ -178,7 +281,9 @@ pub fn main() {
     let motd = fs.read_to_str("/etc/motd") catch "";
     io.print("{}", motd);
     var input = io.Reader[io.Stdin].new(io.stdin(), 512);
+    var jobs = List[Job].new();
     while (true) {
+        reap(mut jobs, false);
         io.print("{}$ ", cwd());
         var line = List[u8].new();
         let more = input.read_line(mut line) catch false;
@@ -188,6 +293,9 @@ pub fn main() {
         }
         let words = split_words(line[..]);
         if (words.len() == 0) { continue; }
-        if (!command(words[..])) { return; }
+        if (!command(words[..], mut jobs)) {
+            reap(mut jobs, true);
+            return;
+        }
     }
 }

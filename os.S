@@ -1,15 +1,10 @@
 /* What the OS kernel (os.bhop) can't say in BunnyHopper: privileged
  * instructions, and the entry points the CPU jumps to.
  *
- * One user program runs at a time. enter_user saves the kernel's
- * callee-saved registers and stack pointer, switches to the program's page
- * tables and drops to ring 3. The program comes back through `syscall`
- * (syscall_entry -> ksyscall) or a CPU exception (isr_N -> kexception),
- * both on the kernel stack just below enter_user's frame; when it is
- * finished, user_exit restores the kernel's page tables and stack and
- * returns its status from enter_user. A child of clone starts the same
- * way, from a copy of its parent's registers (resume_user), below the
- * parent's system call. */
+ * A program comes into the kernel through `syscall` (syscall_entry ->
+ * ksyscall), a CPU exception or an interrupt (isr_N -> kexception), on the
+ * kernel stack of its task, and leaves the same way. Tasks switch inside
+ * the kernel (switch_stack), never in the middle of an entry or exit. */
 
     .section .text
     .code64
@@ -51,99 +46,44 @@ isr_address:    lea isr_table(%rip), %rax; mov (%rax,%rdi,8), %rax; ret
 syscall_entry_address: lea syscall_entry(%rip), %rax; ret
 kernel_end:     mov $_bss_end_phys, %eax; ret        /* physical */
 
-/* ---- into and out of user mode ----------------------------------------- */
+/* ---- switching tasks --------------------------------------------------- */
 
-/* Programs nest: a parent's system call (clone) runs its child until the
- * child ends. So entering a program saves the kernel stack, page tables
- * and RSP0 of the one it interrupts, and user_exit brings them back. The
- * frame below keeps kernel_rsp 8 off 16-byte alignment, as syscall_entry
- * expects. */
-    .macro enter_frame
+/* Each task has its own kernel stack. switch_stack(save, rsp) saves the
+ * callee-saved registers and the stack pointer at *save and goes on with
+ * the task whose stack pointer is rsp, as zsos's doContextSwitch did: the
+ * caller-saved registers, SSE included, are the caller's to keep, and the
+ * program's own registers and FPU state are on its stack already
+ * (syscall_entry, isr_common). A new task's stack is made to return to
+ * syscall_return, with the frame of the program to start above. */
+    .global switch_stack, set_kernel_stack, syscall_return_address, idle_wait
+switch_stack:
     push %rbx
     push %rbp
     push %r12
     push %r13
     push %r14
     push %r15
-    push kernel_rsp(%rip)
-    push kernel_cr3(%rip)
-    push tss + 4(%rip)
-    sub $8, %rsp
-    mov %rsp, kernel_rsp(%rip)
-    mov %rsp, tss + 4(%rip)            /* RSP0: the stack for exceptions from ring 3 */
-    mov %cr3, %rax
-    mov %rax, kernel_cr3(%rip)
-    mov %rdx, %cr3
-    .endm
-
-    .global enter_user, resume_user, user_exit
-enter_user:                            /* enter_user(rip, rsp, cr3) -> status */
-    enter_frame
-    push $0x1B                         /* SS: user data */
-    push %rsi                          /* RSP */
-    push $0x002                        /* RFLAGS: interrupts stay off */
-    push $0x23                         /* CS: user code */
-    push %rdi                          /* RIP */
-    xor %eax, %eax                     /* no kernel values reach the program */
-    xor %ebx, %ebx
-    xor %ecx, %ecx
-    xor %edx, %edx
-    xor %esi, %esi
-    xor %edi, %edi
-    xor %ebp, %ebp
-    xor %r8d, %r8d
-    xor %r9d, %r9d
-    xor %r10d, %r10d
-    xor %r11d, %r11d
-    xor %r12d, %r12d
-    xor %r13d, %r13d
-    xor %r14d, %r14d
-    xor %r15d, %r15d
-    iretq
-
-/* resume_user(frame, fx, cr3) -> status: a program with the registers of
- * a SysFrame and the FPU and SSE state saved at fx, as a child of clone
- * starts. */
-resume_user:
-    enter_frame
-    fxrstor64 (%rsi)
-    push $0x1B
-    push 15*8(%rdi)                    /* rsp */
-    push 14*8(%rdi)                    /* rflags */
-    push $0x23
-    push 13*8(%rdi)                    /* rip */
-    mov 0*8(%rdi), %r15
-    mov 1*8(%rdi), %r14
-    mov 2*8(%rdi), %r13
-    mov 3*8(%rdi), %r12
-    mov 4*8(%rdi), %rbp
-    mov 5*8(%rdi), %rbx
-    mov 6*8(%rdi), %r9
-    mov 7*8(%rdi), %r8
-    mov 8*8(%rdi), %r10
-    mov 9*8(%rdi), %rdx
-    mov 10*8(%rdi), %rsi
-    mov 12*8(%rdi), %rax
-    mov 13*8(%rdi), %rcx               /* what syscall leaves in rcx and r11 */
-    mov 14*8(%rdi), %r11
-    mov 11*8(%rdi), %rdi
-    iretq
-
-user_exit:                             /* user_exit(status): never returns */
-    mov %rdi, %rax
-    mov kernel_cr3(%rip), %rcx
-    mov %rcx, %cr3
-    mov kernel_rsp(%rip), %rsp
-    add $8, %rsp
-    pop tss + 4(%rip)
-    pop kernel_cr3(%rip)
-    pop kernel_rsp(%rip)
+    mov %rsp, (%rdi)
+    mov %rsi, %rsp
     pop %r15
     pop %r14
     pop %r13
     pop %r12
     pop %rbp
     pop %rbx
+    ret
+
+set_kernel_stack:                      /* the stack for syscall and, as RSP0, for interrupts from ring 3 */
+    mov %rdi, kernel_rsp(%rip)
+    mov %rdi, tss + 4(%rip)
+    ret
+
+syscall_return_address: lea syscall_return(%rip), %rax; ret
+
+idle_wait:                             /* until an interrupt: sti's shadow keeps it from slipping in before hlt */
+    sti
+    hlt
+    cli
     ret
 
 /* ---- syscall ----------------------------------------------------------- */
@@ -175,6 +115,7 @@ syscall_entry:
     fxsave64 (%rsp)
     lea 520(%rsp), %rdi
     call ksyscall
+syscall_return:
     fxrstor64 (%rsp)
     add $520, %rsp
     pop %r15
@@ -209,7 +150,7 @@ isr\n:
     jmp isr_common
     .endm
 
-    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
     isr \n
     .endr
 
@@ -259,7 +200,7 @@ isr_common:
     .section .rodata
     .align 8
 isr_table:
-    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
     .quad isr\n
     .endr
 
@@ -269,7 +210,6 @@ idt:        .skip 4096
 tss:        .skip 104
     .align 8
 kernel_rsp: .skip 8
-kernel_cr3: .skip 8
 user_rsp:   .skip 8
 
     .section .note.GNU-stack, "", @progbits
