@@ -113,6 +113,9 @@ serial port, mirrored on the VGA text screen):
 
 ![fbbunny: the bunny from a user-mode program, through /dev/fb0](docs/os-fb.png)
 
+[kernel-demo.mp4](kernel-demo.mp4): a screencast of a session: the shell, `fork`, a crash, a
+BunnyHopper program, and `fbbunny` on the framebuffer and back.
+
 ```
 KERNEL=os ./build.sh
 BHOPC=... user/build.sh            # the programs, into the file tree build/root
