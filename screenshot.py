@@ -8,7 +8,7 @@ sock_path = os.path.join(here, 'build', 'monitor.sock')
 ppm = os.path.join(here, 'build', 'screen.ppm')
 if os.path.exists(sock_path):
     os.unlink(sock_path)
-qemu = subprocess.Popen(['qemu-system-x86_64', '-kernel', os.path.join(here, 'build', 'kernel.elf'),
+qemu = subprocess.Popen(['qemu-system-x86_64', '-accel', 'kvm', '-accel', 'tcg', '-cpu', 'max', '-kernel', os.path.join(here, 'build', os.environ.get('KERNEL', 'kernel') + '.elf'),
                          '-display', 'none', '-serial', 'null', '-no-reboot',
                          '-monitor', f'unix:{sock_path},server,nowait'])
 try:

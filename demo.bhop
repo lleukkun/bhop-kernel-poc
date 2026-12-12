@@ -1,0 +1,96 @@
+// A VGA mode 13h demo: 320x200 pixels in 256 colours, one byte per pixel at
+// 0xA0000. Long mode has no BIOS to set the mode, so vga.set_mode_13h
+// programs the VGA registers directly; this animates a plasma with palette
+// cycling. Its animation repeats every 256 frames; given `record` on the
+// command line it hands every fourth frame of one loop to record.py.
+//
+// Frames are drawn into an ordinary array, which the optimizer may treat as
+// it likes, and copied to video memory with volatile_store (spec 13.1), so
+// that every word reaches the device.
+
+import "vga";
+
+extern fn qemu_exit(code: u8);
+
+let FRAMES: usize = 360;
+
+// 128 + 127 sin(2 pi i / 256), from a Taylor series: there is no libm.
+fn make_sine() [256]u8 {
+    var t = [256]u8{};
+    for (i in (0 as usize)..256) {
+        var x = (i as f64) * 6.283185307179586 / 256.0;
+        if (x > 3.141592653589793) { x -= 6.283185307179586; }
+        let x2 = x * x;
+        let s = x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))));
+        t[i] = (128.5 + 127.0 * s) as u8;
+    }
+    return t;
+}
+
+// Colours 1 to 254 cycle through a rainbow; 0 stays black and 255 white.
+fn set_palette(sine: [256]u8, shift: usize) {
+    vga.set_colour(0, 0, 0, 0);
+    for (i in (1 as usize)..255) {
+        let k = (i * 2 + shift) & 255;
+        vga.set_colour(i as u8, sine[k] >> 2, sine[(k + 85) & 255] >> 2, sine[(k + 170) & 255] >> 2);
+    }
+    vga.set_colour(255, 63, 63, 63);
+}
+
+fn render(back: []mut u8, sine: [256]u8, t: usize) {
+    for (y in (0 as usize)..vga.H) {
+        let a = sine[(y * 2 + t) & 255] as usize;
+        for (x in (0 as usize)..vga.W) {
+            let v = a + sine[(x + t * 3) & 255] as usize
+                + sine[((x + y) / 2 + t) & 255] as usize
+                + sine[(sine[(x / 2 + t) & 255] as usize + y) & 255] as usize;
+            back[y * vga.W + x] = (1 + v * 253 / 1020) as u8;
+        }
+    }
+}
+
+@export("kmain")
+fn kmain(info: usize) {
+    let record = vga.cmdline_has(info, "record");
+    vga.serial_init();
+    vga.serial_str("BunnyHopper mode 13h demo\n");
+    vga.set_mode_13h();
+    let sine = make_sine();
+    var back = [64000]u8{};
+    let tpm = vga.tsc_per_ms();
+    let per_frame = tpm * 1000 / 60;
+    var busy: u64 = 0;
+    let t0 = vga.now();
+    let frames = if (record) 64 else FRAMES;
+    if (record) { vga.record_start(64, 67); }
+    for (k in (0 as usize)..frames) {
+        let f = if (record) k * 4 else k;
+        let start = vga.now();
+        render(mut back[..], sine, f);
+        vga.draw_text(mut back[..], 16, "BUNNYHOPPER", 3, 255, true);
+        vga.draw_text(mut back[..], 180, "MODE 13H VIA VOLATILE_STORE", 1, 255, true);
+        busy += vga.now() - start;
+        set_palette(sine, f * 2);
+        if (record) {
+            vga.blit(back[..]);
+            vga.recorded(k);
+            continue;
+        }
+        // 60 frames a second: QEMU's VGA does not time its retrace.
+        let due = t0 + (f as u64 + 1) * per_frame;
+        while (vga.now() < due) {}
+        vga.wait_retrace();
+        vga.blit(back[..]);
+    }
+    let t1 = vga.now();
+    vga.serial_str("frames: ");
+    vga.serial_u64(frames as u64);
+    vga.serial_str(" in ");
+    vga.serial_u64((t1 - t0) / tpm);
+    vga.serial_str(" ms, drawing ");
+    vga.serial_u64(busy * 1000 / tpm / (frames as u64));
+    vga.serial_str(" us a frame\nbye\n");
+    unsafe { qemu_exit(0x10); }
+}
+
+pub fn main() {}

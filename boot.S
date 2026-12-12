@@ -18,7 +18,7 @@ pdpt:   .skip 4096
 pd:     .skip 4096
     .align 16
 stack_bottom:
-    .skip 1 << 20                      /* 1 MiB stack */
+    .skip 8 << 20                      /* 8 MiB stack */
 stack_top:
 
     .section .rodata
@@ -80,6 +80,7 @@ long_mode:
     mov %ax, %fs
     mov %ax, %gs
     mov $stack_top, %rsp
+    mov %ebx, %edi                     /* the Multiboot information, kmain's argument */
     call kmain
 2:  cli
     hlt

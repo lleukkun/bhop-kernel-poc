@@ -1,0 +1,269 @@
+// What the mode 13h demos share: the serial port, the switch to mode 13h,
+// timing, a 5x7 font, and the copy of a frame to video memory.
+
+extern fn outb(port: u16, value: u8);
+extern fn inb(port: u16) u8;
+extern fn rdtsc() u64;
+
+let COM1: u16 = 0x3F8;
+let VRAM: usize = 0xA0000;
+pub let W: usize = 320;
+pub let H: usize = 200;
+
+// The register values of mode 13h, in the order they are written.
+let MISC: u8 = 0x63;
+let SEQ: [5]u8 = [5]u8{ 0x03, 0x01, 0x0F, 0x00, 0x0E };
+let CRTC: [25]u8 = [25]u8{
+    0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0x41, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x9C, 0x0E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3, 0xFF,
+};
+let GC: [9]u8 = [9]u8{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x0F, 0xFF };
+let AC: [21]u8 = [21]u8{
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+    0x0D, 0x0E, 0x0F, 0x41, 0x00, 0x0F, 0x00, 0x00,
+};
+
+// A 5x7 font for the letters the captions use: seven rows of five bits each.
+let GLYPHS: str = "ABCDEFGHIKLMNOPRSTUVWY0123468_,.-!";
+let FONT: [238]u8 = [238]u8{
+    0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11,   // A
+    0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E,   // B
+    0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E,   // C
+    0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E,   // D
+    0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F,   // E
+    0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10,   // F
+    0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F,   // G
+    0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11,   // H
+    0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E,   // I
+    0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11,   // K
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F,   // L
+    0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11,   // M
+    0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11,   // N
+    0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,   // O
+    0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10,   // P
+    0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11,   // R
+    0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E,   // S
+    0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,   // T
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,   // U
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04,   // V
+    0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A,   // W
+    0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04,   // Y
+    0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E,   // 0
+    0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,   // 1
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,   // 2
+    0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E,   // 3
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,   // 4
+    0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E,   // 6
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,   // 8
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F,   // _
+    0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08,   // ,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C,   // .
+    0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00,   // -
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04,   // !
+};
+
+pub fn serial_init() {
+    unsafe {
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x80);
+        outb(COM1 + 0, 0x01);
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x03);
+        outb(COM1 + 2, 0xC7);
+        outb(COM1 + 4, 0x0B);
+    }
+}
+
+fn serial_byte(b: u8) {
+    unsafe {
+        while ((inb(COM1 + 5) & 0x20) == 0) {}
+        outb(COM1, b);
+    }
+}
+
+pub fn serial_str(s: str) {
+    for (b in s.bytes()) { serial_byte(b); }
+}
+
+pub fn serial_u64(n: u64) {
+    var buf = [20]u8{};
+    var i: usize = 0;
+    var v = n;
+    while (true) {
+        buf[i] = (48 + v % 10) as u8;
+        i += 1;
+        v /= 10;
+        if (v == 0) { break; }
+    }
+    while (i > 0) {
+        i -= 1;
+        serial_byte(buf[i]);
+    }
+}
+
+pub fn set_mode_13h() {
+    unsafe {
+        outb(0x3C2, MISC);
+        for (i in (0 as usize)..5) {
+            outb(0x3C4, i as u8);
+            outb(0x3C5, SEQ[i]);
+        }
+        // CRTC registers 0 to 7 are write-protected until bit 7 of 0x11 clears.
+        outb(0x3D4, 0x11);
+        outb(0x3D5, inb(0x3D5) & 0x7F);
+        for (i in (0 as usize)..25) {
+            outb(0x3D4, i as u8);
+            outb(0x3D5, CRTC[i]);
+        }
+        for (i in (0 as usize)..9) {
+            outb(0x3CE, i as u8);
+            outb(0x3CF, GC[i]);
+        }
+        // Reading 0x3DA puts the attribute controller's flip-flop at index.
+        for (i in (0 as usize)..21) {
+            let _ = inb(0x3DA);
+            outb(0x3C0, i as u8);
+            outb(0x3C0, AC[i]);
+        }
+        let _ = inb(0x3DA);
+        outb(0x3C0, 0x20);        // video on
+    }
+}
+
+// Sets colour `index` to r, g, b, each 0 to 63.
+pub fn set_colour(index: u8, r: u8, g: u8, b: u8) {
+    unsafe {
+        outb(0x3C8, index);
+        outb(0x3C9, r);
+        outb(0x3C9, g);
+        outb(0x3C9, b);
+    }
+}
+
+// Whether the Multiboot command line (QEMU's -append) has `word`; info is
+// the Multiboot information boot.S passes to kmain.
+pub fn cmdline_has(info: usize, word: str) bool {
+    if (info == 0) { return false; }
+    unsafe {
+        let flags = *int_to_ptr[u32](info);
+        if ((flags & 4) == 0) { return false; }
+        let line = (*int_to_ptr[u32](info + 16)) as usize;
+        var i: usize = 0;
+        while (*int_to_ptr[u8](line + i) != 0) {
+            var k: usize = 0;
+            while (k < word.len() && *int_to_ptr[u8](line + i + k) == word.bytes()[k]) { k += 1; }
+            if (k == word.len()) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+}
+
+// Recording (record.py): announces the frames, then hands over each one on
+// the screen and waits until the recorder has saved it.
+pub fn record_start(frames: usize, delay_ms: usize) {
+    serial_str("record ");
+    serial_u64(frames as u64);
+    serial_str(" ");
+    serial_u64(delay_ms as u64);
+    serial_str("\n");
+}
+
+pub fn recorded(n: usize) {
+    serial_str("frame ");
+    serial_u64(n as u64);
+    serial_str("\n");
+    unsafe {
+        while ((inb(COM1 + 5) & 1) == 0) {}
+        let _ = inb(COM1);
+    }
+}
+
+pub fn now() u64 {
+    return unsafe { rdtsc() };
+}
+
+// TSC ticks per millisecond, against 10 ms of PIT channel 2 (1193182 Hz) in
+// mode 0, whose output goes high at the end of the count.
+pub fn tsc_per_ms() u64 {
+    unsafe {
+        outb(0x61, (inb(0x61) & 0xFD) | 0x01);    // gate on, speaker off
+        outb(0x43, 0xB0);                         // channel 2, mode 0, both bytes
+        outb(0x42, 0x9B);                         // 11932: 10 ms
+        outb(0x42, 0x2E);
+        let t0 = rdtsc();
+        var n: u64 = 0;
+        while ((inb(0x61) & 0x20) == 0 && n < 100000000) { n += 1; }
+        return (rdtsc() - t0) / 10;
+    }
+}
+
+// Waits for the start of the next vertical retrace, if the card reports it.
+pub fn wait_retrace() {
+    unsafe {
+        var n: u32 = 0;
+        while ((inb(0x3DA) & 8) != 0 && n < 1000000) { n += 1; }
+        n = 0;
+        while ((inb(0x3DA) & 8) == 0 && n < 1000000) { n += 1; }
+    }
+}
+
+// The frame to video memory, four pixels to each volatile store (spec 13.1):
+// the frame is ordinary memory, the screen is not.
+pub fn blit(back: []u8) {
+    unsafe {
+        let fb = int_to_ptr[u32](VRAM);
+        for (i in (0 as usize)..(W * H / 4)) {
+            let j = i * 4;
+            let w = (back[j] as u32) | ((back[j + 1] as u32) << 8)
+                | ((back[j + 2] as u32) << 16) | ((back[j + 3] as u32) << 24);
+            volatile_store(fb + i, w);
+        }
+    }
+}
+
+pub fn fill(back: []mut u8, x0: usize, y0: usize, w: usize, h: usize, colour: u8) {
+    for (y in y0..(y0 + h)) {
+        for (x in x0..(x0 + w)) { back[y * W + x] = colour; }
+    }
+}
+
+fn glyph_index(b: u8) usize {
+    var k: usize = 0;
+    for (g in GLYPHS.bytes()) {
+        if (g == b) { return k; }
+        k += 1;
+    }
+    return 999;
+}
+
+fn glyphs(back: []mut u8, x: usize, y0: usize, text: str, scale: usize, colour: u8) {
+    var x0 = x;
+    for (b in text.bytes()) {
+        let g = glyph_index(b);
+        if (g != 999) {
+            for (row in (0 as usize)..7) {
+                let bits = FONT[g * 7 + row];
+                for (col in (0 as usize)..5) {
+                    if ((bits >> (4 - col) as u8) & 1 == 1) {
+                        fill(mut back, x0 + col * scale, y0 + row * scale, scale, scale, colour);
+                    }
+                }
+            }
+        }
+        x0 += 6 * scale;
+    }
+}
+
+// Text centred at row y0, each font pixel a scale by scale block, on a black
+// box or, without one, over a black drop shadow.
+pub fn draw_text(back: []mut u8, y0: usize, text: str, scale: usize, colour: u8, boxed: bool) {
+    let width = text.len() * 6 * scale - scale;
+    let x0 = (W - width) / 2;
+    if (boxed) {
+        fill(mut back, x0 - 2 * scale, y0 - 2 * scale, width + 4 * scale, 11 * scale, 0);
+    } else {
+        glyphs(mut back, x0 + scale, y0 + scale, text, scale, 0);
+    }
+    glyphs(mut back, x0, y0, text, scale, colour);
+}
