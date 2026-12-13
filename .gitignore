@@ -1,2 +1,4 @@
 build/
 __pycache__/
+# Screen recordings are never committed (the docs videos are mp4, in LFS)
+*.mkv
