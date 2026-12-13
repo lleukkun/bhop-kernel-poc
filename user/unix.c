@@ -184,6 +184,34 @@ int main(void) {
     kill(getpid(), SIGUSR1);
     check(read(sf, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR1, "signalfd: SIGUSR1, blocked, not fatal");
 
+    // mremap: what Wayland's shared memory pools need (the compositor
+    // grows its mapping of a client's memfd), and realloc of big blocks.
+    char *m = mmap(0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(m, 'a', 3 * 4096);
+    char *m2 = mremap(m, 3 * 4096, 4096, 0);
+    check(m2 == m && m[4095] == 'a', "mremap: smaller, where it was");
+    char *blocker = mmap(m + 4096, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    check(mremap(m, 4096, 8 * 4096, 0) == MAP_FAILED && errno == ENOMEM, "mremap: no room, may not move: ENOMEM");
+    m2 = mremap(m, 4096, 8 * 4096, MREMAP_MAYMOVE);
+    check(m2 != MAP_FAILED && m2 != m && m2[0] == 'a' && m2[4095] == 'a' && m2[8 * 4096 - 1] == 0,
+          "mremap: moved to grow, its pages with it, the rest zeros");
+    munmap(blocker, 4096);
+    int pool = memfd_create("pool", MFD_CLOEXEC);
+    ftruncate(pool, 4096);
+    char *pa = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, pool, 0);
+    close(pool);                                            // the mapping keeps the file
+    pool = -1;
+    strcpy(pa, "first page");
+    char *pc = mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   // what follows: taken
+    (void)pc;
+    char *pb = mremap(pa, 4096, 3 * 4096, MREMAP_MAYMOVE);
+    check(pb != MAP_FAILED && strcmp(pb, "first page") == 0, "mremap: a shared memfd mapping grown, the fd closed");
+    strcpy(pb + 2 * 4096, "third page");
+    char *pd = mremap(pb, 3 * 4096, 3 * 4096, MREMAP_MAYMOVE | MREMAP_FIXED, pc + 64 * 4096);
+    check(pd == pc + 64 * 4096 && strcmp(pd + 2 * 4096, "third page") == 0, "mremap: MREMAP_FIXED, the file's pages there");
+    munmap(pd, 3 * 4096);
+    munmap(m2, 8 * 4096);
+
     printf("unix: %s\n", failed ? "some FAILED" : "all ok");
     return failed;
 }

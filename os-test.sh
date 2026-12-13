@@ -35,7 +35,7 @@ printf '%s\n' 'jobs' 'kill %1' 'wait' \
     'fbbunny 1' \
     'nosuch' \
     'exit' \
-    'strace hello' 'nosuch' 'unix' 'mem' 'halt'
+    'strace hello' 'nosuch' 'unix' 'kms' 'pty' 'mem' 'halt'
 } |
     timeout 90 ./os-run.sh 2>&1 | tr -d '\r' > "$out"
 status=0
@@ -106,7 +106,18 @@ check 'bye'
 # (user/unix.c): its checks, then its pages back with the rest below.
 check 'unix: ok SO_PEERCRED'
 check 'unix: ok MAP_SHARED: a child'
+check 'unix: ok mremap: a shared memfd mapping grown, the fd closed'
 check 'unix: all ok'
+# Mode setting on the Bochs display (user/kms.c): dumb buffers, a mode,
+# page flips with their events.
+check 'kms: ok the plane: primary'
+check 'kms: ok page flips at 60 a second'
+check 'kms: all ok'
+# Pseudo-terminals (user/pty.c): the line discipline, signals, hang-ups,
+# a shell in one.
+check 'pty: ok Ctrl-C: SIGINT to the foreground process group'
+check 'pty: ok forkpty: ash in it, its output'
+check 'pty: all ok'
 # Every program's memory came back: the `mem` at the end matches the boot.
 first=$(grep '^memory:' "$out" | head -1)
 last=$(grep '^memory:' "$out" | tail -1)

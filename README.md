@@ -127,7 +127,8 @@ serial port, mirrored on the VGA text screen):
   (`dup`, `dup2`, `O_CLOEXEC`, fork's copy);
 - pipes (`pipe2`, blocking or `O_NONBLOCK`, end of file, `SIGPIPE`), and
   waiting on many descriptors: `poll`, `ppoll`, `select`, `pselect6`,
-  `epoll` (level-triggered, `EPOLLONESHOT`) and `pidfd_open`. That is what
+  `epoll` (level-triggered, `EPOLLONESHOT`, one epoll in another) and
+  `pidfd_open`. That is what
   BunnyHopper's std needs for `os.Command`: `user/capture.bhop` runs a
   program with `Command.output()`, which waits for it on a pidfd from a
   second thread;
@@ -135,10 +136,20 @@ serial port, mirrored on the VGA text screen):
   in the tree, `listen`, `connect`, `accept4`), with open files passed in
   `SCM_RIGHTS` and the peer's pid in `SO_PEERCRED`; `memfd_create`,
   `fallocate` and `MAP_SHARED` (a file's own pages, seen by every process
-  that maps it, a child after `fork` too); `eventfd`, `timerfd` and
+  that maps it, a child after `fork` too) and `mremap` (a mapping shrinks,
+  grows, or moves to grow: a shared mapping of a file with the file's
+  pages, the descriptor closed or not); `eventfd`, `timerfd` and
   `signalfd` (a signal every thread blocks stays pending for it, even one
   ignored by default, as `SIGCHLD`). A netlink socket takes what it is sent
   and never has anything to read. `user/unix.c` checks them all;
+- pseudo-terminals: `/dev/ptmx` makes one at each open, its slave
+  `/dev/pts/N` (`TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTPEER`, so `openpty` and
+  `forkpty`, musl's or glibc's), with a line discipline of its own between
+  them as the console has (canonical lines with erase and kill, echo,
+  `\n` as `\r\n`, Ctrl-C and its kin to the foreground process group,
+  raw mode), a window size that sends `SIGWINCH`, a controlling terminal
+  for a session (`/dev/tty` is it) and a hang-up each way. `user/pty.c`
+  checks them, a shell in one too;
 - signals as Linux has them: actions per process and masks per thread,
   handlers that run on the program's stack in an `rt_sigframe` with every
   register and the FPU state, `rt_sigreturn`, `SA_RESTART` (a blocking
@@ -462,6 +473,43 @@ the compiler, by default `bhopc` on `PATH`:
 BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
 ```
 
+### The display: DRM
+
+`bochs/` drives QEMU's standard VGA, the Bochs display (PCI 1234:1111),
+through its memory regions only (no port I/O): its video memory in BAR 0,
+its mode registers in BAR 2. The kernel offers it as `/dev/dri/card0`
+with the DRM ioctls libdrm and Weston use: the card's resources, one
+connector (with modes from 800x600 to 1280x800) and encoder, one CRTC and
+its primary plane (with its `type` property, as universal planes need),
+dumb buffers in video memory (outside the first 256 KiB, where VGA keeps
+the text screen) mapped into programs, framebuffers of them (`ADDFB`,
+`ADDFB2`), `SETCRTC`, and page flips: a flip is three register writes, the
+offset of what shows, and its event comes on the descriptor at the next
+vertical blank, 60 a second by the clock. No atomic mode setting, cursor
+planes or gamma. When the last descriptor closes, the text screen comes
+back as it was. `user/kms.c` sets a mode, flips for a second and holds a
+test card.
+
+libudev finds the card as udev would have it: the kernel makes, in
+memory, the sysfs of the devices it has (`/sys/devices/...` with their
+`uevent` files and attributes, the `/sys/class`, `/sys/bus` and
+`/sys/dev` links) and udev's database in `/run/udev/data`. For that it
+has symbolic links in memory, `O_PATH`, `readlinkat` on a descriptor,
+`statx`, `/proc/self/fd/N`, and `statfs` saying procfs and sysfs.
+
+### Input: evdev
+
+`/dev/input/event0` is the keyboard, every one of them (the PS/2 one and
+USB ones, as their keys come through the same scancodes), and
+`/dev/input/event1` the PS/2 mouse (the i8042's second port, IRQ 12):
+Linux's input event interface, `struct input_event` to read, with the
+ioctls that say what a device has (`EVIOCGNAME`, `EVIOCGID`, `EVIOCGBIT`
+and the like). While a program has the keyboard open its keys go to it
+and not to the console. Their sysfs (`/sys/class/input`, `/sys/dev/char`)
+and udev entries (`ID_INPUT_KEYBOARD`, `ID_INPUT_MOUSE`) are there for
+libinput, which finds them as it would on Linux. `user/evtest.c` prints
+what a device says it is and its events.
+
 ### Weston
 
 `user/weston.sh` (after `user/build.sh`) adds Weston 13, the Wayland
@@ -471,14 +519,22 @@ machine (Ubuntu 24.04 too) and the xkb files of a US keyboard. On the OS,
 in busybox's `ash`:
 
 ```
-weston-headless &              # no screen yet: clients draw into memory
+weston-desktop &               # on the screen: its desktop shell, a terminal on its panel
+weston-drm &                   # or its kiosk shell: one client, fullscreen
+weston-headless &              # or with no screen: clients draw into memory
 wl weston-simple-shm           # a client, on /run/user/0/wayland-0
 ```
 
 `os-weston-test.sh` counts the frames `weston-simple-shm` gets through
-Weston in three seconds (about 110), checks that Weston quits on
-`SIGTERM` (through its `signalfd`), and that every page comes back. It is
-skipped when the tree has no Weston.
+headless Weston in three seconds (about 110), checks that Weston quits on
+`SIGTERM` (through its `signalfd`) and that every page comes back; then
+runs it on the screen and checks the screenshot, and gives
+`weston-clickdot` a click and two keys through QEMU's PS/2 mouse and
+keyboard: libinput has them from `/dev/input`, Weston passes them on.
+Last the desktop shell: a click on its panel's launcher starts
+`weston-terminal` (`ash` in a pseudo-terminal, DejaVu Sans Mono through
+fontconfig), and a command typed into it runs. It is skipped when the
+tree has no Weston.
 
 ## What it relies on, and what's missing
 

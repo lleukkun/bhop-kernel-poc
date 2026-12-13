@@ -30,6 +30,7 @@ import "acpi";
 import "apic";
 import "usb";
 import "ahci";
+import "bochs";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -97,6 +98,7 @@ let ENXIO: i64 = 6;
 let ENOTBLK: i64 = 15;
 let ENAMETOOLONG: i64 = 36;
 let EPIPE: i64 = 32;
+let ELOOP: i64 = 40;
 let ENOBUFS: i64 = 105;
 let ETOOMANYREFS: i64 = 109;
 let ETIMEDOUT: i64 = 110;
@@ -620,6 +622,7 @@ let IGNCR: u32 = 0x80;
 
 var termios: [36]u8;            // struct termios, as TCGETS gives it
 var tty_pgrp: usize;            // the foreground process group
+var tty_node: usize;            // /dev/tty: the console, or the session's pseudo-terminal
 var inq: [1024]u8;              // what read can have
 var inq_len: usize;
 var inq_eof: bool;              // a Ctrl-D on an empty line: read gives 0, once
@@ -1020,7 +1023,10 @@ fn keyboard_interrupt() {
     let status = unsafe { inb(0x64) };
     if ((status & 1) == 0) { return; }
     let code = unsafe { inb(0x60) };
-    if ((status & 0x20) != 0) { return; }                   // the mouse's
+    if ((status & 0x20) != 0) {                             // the mouse's
+        mouse_byte(code);
+        return;
+    }
     scancode(code);
 }
 
@@ -1076,6 +1082,15 @@ fn scancode(code: u8) {
         let key = (code & 0x7F) as usize;
         let e0 = kb_e0;
         kb_e0 = false;
+        if (ev_key(key, e0, up)) {                          // a program's, not the console's
+            kb_lshift = false;
+            kb_rshift = false;
+            kb_ctrl = false;
+            kb_rctrl = false;
+            kb_alt = false;
+            kb_altgr = false;
+            return;
+        }
         if (key == 0x2A || key == 0x36) {
             if (!e0) { if (key == 0x2A) { kb_lshift = !up; } else { kb_rshift = !up; } }
             return;
@@ -1158,7 +1173,7 @@ let PIDFD: u8 = 6;                      // not a node: a descriptor for a proces
 let ZERO: u8 = 10;                      // /dev/zero
 let RANDOM: u8 = 11;                    // /dev/random, /dev/urandom
 let BLK: u8 = 12;                       // a disk or a partition: node_start is its device
-let LNK: u8 = 13;                       // a symbolic link, on a disk
+let LNK: u8 = 13;                       // a symbolic link: on a disk, or in memory with its target as its text
 let SPECIAL: u8 = 14;                   // a device or a FIFO on a disk: not opened here
 
 let MAX_NODES: usize = 1024;
@@ -1234,7 +1249,7 @@ fn lookup_path(path_in: []u8, follow: bool) usize {
             return if (done == len) n else MAX_NODES;
         }
         var target = [256]u8{};
-        let t = unsafe { ext2.readlink(node_fs[n] as usize - 1, node_ino[n], mut target[..]) };
+        let t = link_target(n, mut target[..]);
         if (t <= 0) { return MAX_NODES; }
         var next = [512]u8{};
         var nl: usize = 0;
@@ -1615,6 +1630,8 @@ fn graphics_mode() {
 
 fn text_mode() {
     unsafe {
+        let (w, _) = bochs.mode();
+        if (w != 0) { bochs.off(); }
         vga.set_text_mode();
         vga.font_plane();
         for (i in (0 as usize)..8192) { *int_to_ptr[u8](mm.DIRECT + 0xA0000 + i) = font[i]; }
@@ -1725,6 +1742,7 @@ fn release_space(s: usize) {
     unsafe {
         s_refs[s] -= 1;
         if (s_refs[s] > 0) { return; }
+        shmap_forget(s, 0, mm.USER_END);
         if (read_cr3() == s_root[s]) { write_cr3(mm.kernel_space()); }
         mm.free_space(s_root[s]);
         s_root[s] = 0;
@@ -1784,6 +1802,12 @@ fn put_file(f: usize) {
             ep_used[f_obj[f]] = false;
         } else if (kind == SOCK) {
             sock_release(f_obj[f]);
+        } else if (kind == DRM) {
+            drm_release();
+        } else if (kind == EVDEV) {
+            evdev_closed(f);
+        } else if (kind == PTM || kind == PTS) {
+            pty_closed(f, kind == PTM);
         } else if (kind == EVENTFD) {
             ev_used[f_obj[f]] = false;
         } else if (kind == TIMERFD) {
@@ -3291,6 +3315,12 @@ fn sys_sigsuspend(mask: usize) i64 {
     return -EINTR;
 }
 
+// pause: until a signal is caught (or ends the process).
+fn sys_pause() i64 {
+    while (!interrupted()) { block(CH_SIGWAIT); }
+    return -EINTR;
+}
+
 // ---- process groups ----------------------------------------------------------------
 
 fn set_group_field(tgid: usize, pgid: usize, sid: usize) {
@@ -3379,6 +3409,12 @@ fn interrupt(vector: u64, from_user: bool) {
         poll_keys();
         return;
     }
+    if (vector == 44) {
+        mouse_interrupt();
+        if (unsafe { ioapic }) { apic.eoi(); } else { unsafe { outb(0xA0, 0x20); outb(0x20, 0x20); } }
+        poll_keys();
+        return;
+    }
     if (vector != 32) {
         if (vector != 39 && vector != 47) {                 // not spurious
             unsafe {
@@ -3397,6 +3433,7 @@ fn interrupt(vector: u64, from_user: bool) {
             if (t_state[k] == BLOCKED && t_deadline[k] != 0 && now >= t_deadline[k]) { t_state[k] = READY; }
         }
         timers_tick(now);
+        drm_tick(now);
     }
     if (!unsafe { usb_irq }) {
         usb_keys();
@@ -3564,6 +3601,7 @@ fn ksyscall(frame: usize) {
         141 => 0,                                           // setpriority: as asked, as far as anyone can tell
         127 => sys_sigpending(a),
         130 => sys_sigsuspend(a),
+        34 => sys_pause(),
         157 => -EINVAL,                                     // prctl
         160 => 0,                                           // setrlimit
         110 => unsafe { cur.ppid } as i64,                  // getppid
@@ -3594,6 +3632,9 @@ fn ksyscall(frame: usize) {
         260 => sys_chown(a, b, c, d, (e & 0x100) == 0),       // fchownat
         280 => sys_utimensat(a, b, c, d),
         262 => sys_newfstatat(a, b, c, d),
+        332 => sys_statx(a, b, c, e),
+        25 => sys_mremap(a, b, c, d, e),
+        303 => -EOPNOTSUPP,                                 // name_to_handle_at: no file handles
         269, 439 => sys_access(a, b),                       // faccessat(2)
         270 => sys_select(a, b, c, d, deadline_ts(e)),      // pselect6
         271 => sys_poll(a, b, deadline_ts(c)),              // ppoll
@@ -3696,7 +3737,7 @@ fn open_node(node: usize, flags: usize) i64 {
 
 fn sys_write(fd: usize, buf: usize, len: usize) i64 {
     let f = file_of(fd);
-    if (f == NONE) { return -EBADF; }
+    if (f == NONE || unsafe { f_flags[f] & 0x200000 } != 0) { return -EBADF; }   // O_PATH: not for I/O
     if (!user_ok(buf, len, false)) { return -EFAULT; }
     let kind = unsafe { f_kind[f] };
     if (kind == CONSOLE) {
@@ -3707,6 +3748,8 @@ fn sys_write(fd: usize, buf: usize, len: usize) i64 {
     if (kind == PIPE_W) { return pipe_write(f, buf, len); }
     if (kind == SOCK) { return sock_write(f, buf, len); }
     if (kind == EVENTFD) { return eventfd_write(f, buf, len); }
+    if (kind == PTM) { return ptm_write(f, buf, len); }
+    if (kind == PTS) { return pts_write(f, buf, len); }
     if (kind == BLK) {
         if (unsafe { f_flags[f] & 3 } == 0) { return -EBADF; }
         let r = blk_rw(unsafe { node_start[f_node[f]] }, unsafe { f_pos[f] }, buf, len, true);
@@ -3752,7 +3795,7 @@ fn sys_writev(fd: usize, iov: usize, count: usize) i64 {
 // typed line, reading a new line first if none is left, 0 at end of file.
 fn sys_read(fd: usize, buf: usize, len: usize) i64 {
     let f = file_of(fd);
-    if (f == NONE) { return -EBADF; }
+    if (f == NONE || unsafe { f_flags[f] & 0x200000 } != 0) { return -EBADF; }
     let kind = unsafe { f_kind[f] };
     if ((kind == REG || kind == BLK) && unsafe { f_flags[f] & 3 } == 1) { return -EBADF; }   // O_WRONLY
     if (kind == REG) {
@@ -3779,6 +3822,10 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
     if (kind == EVENTFD) { return eventfd_read(f, buf, len); }
     if (kind == TIMERFD) { return timerfd_read(f, buf, len); }
     if (kind == SIGNALFD) { return signalfd_read(f, buf, len); }
+    if (kind == DRM) { return drm_read(f, buf, len); }
+    if (kind == EVDEV) { return evdev_read(f, buf, len); }
+    if (kind == PTM) { return ptm_read(f, buf, len); }
+    if (kind == PTS) { return pts_read(f, buf, len); }
     if (kind != CONSOLE) { return -EINVAL; }
     if (len == 0) { return 0; }
     return console_read(buf, len, unsafe { (f_flags[f] & O_NONBLOCK) != 0 });
@@ -4779,6 +4826,1613 @@ fn sys_fallocate(fd: usize, mode: usize, off: usize, len: usize) i64 {
     return 0;
 }
 
+// ---- DRM: the Bochs display as /dev/dri/card0 -------------------------------------------------
+
+// Kernel mode setting as Linux's DRM has it, for Weston's drm backend and
+// anything else that uses libdrm: one connector, its encoder, one CRTC
+// and its primary plane; dumb buffers in the display's video memory,
+// mapped into programs; framebuffers made of them; a mode set on the CRTC
+// (SETCRTC) and page flips, each with an event read from the descriptor
+// at the next vertical blank (60 a second, by the clock: the display has
+// none). No atomic mode setting, cursor planes or gamma: Weston does
+// without them.
+let DRM: u8 = 20;
+
+let CONNECTOR_ID: usize = 31;
+let ENCODER_ID: usize = 32;
+let CRTC_ID: usize = 33;
+let PLANE_ID: usize = 34;
+let PROP_TYPE: usize = 1;               // a plane's type: Overlay, Primary, Cursor
+let PROP_DPMS: usize = 2;               // the connector's power: On, Standby, Suspend, Off
+let OBJ_CRTC: usize = 0xCCCCCCCC;
+let OBJ_CONNECTOR: usize = 0xC0C0C0C0;
+let OBJ_PLANE: usize = 0xEEEEEEEE;
+let XRGB8888: usize = 0x34325258;
+let ARGB8888: usize = 0x34325241;
+let VBLANK_NS: u64 = 16666667;
+
+let MAX_DUMBS: usize = 32;
+let MAX_FBS: usize = 32;
+var d_live: [32]bool;                   // the handle is there
+var d_fbs: [32]usize;                   // framebuffers made of it: its memory stays while there are
+var d_off: [32]usize;                   // in video memory
+var d_size: [32]usize;
+var d_pitch: [32]usize;
+var d_height: [32]usize;
+var fb_used: [32]bool;
+var fb_dumb: [32]usize;
+var fb_width: [32]usize;
+var fb_height: [32]usize;
+var fb_pitch: [32]usize;
+var fb_offset: [32]usize;               // of its first pixel in its buffer
+var fb_format: [32]usize;
+var vram_pages: [16384]bool;            // which pages of video memory buffers have
+var drm_files: usize;                   // open files of the device
+var crtc_fb: usize;                     // the framebuffer shown (id), 0: none
+var crtc_mode: usize;                   // index in the modes, while one is set
+var crtc_on: bool;
+var flip_due: u64;                      // when the event of the last flip is: 0, none
+var flip_data: u64;
+var flip_seq: u64;
+var dpms: usize;
+
+// The modes offered: width, height, refresh 60.
+fn mode_w(m: usize) usize { return match (m) { 0 => 1024, 1 => 1280, 2 => 1280, _ => 800 }; }
+fn mode_h(m: usize) usize { return match (m) { 0 => 768, 1 => 800, 2 => 720, _ => 600 }; }
+let MODES: usize = 4;
+
+fn fb_id(k: usize) usize { return 100 + k; }
+fn fb_of(id: usize) usize {
+    if (id < 100 || id >= 100 + MAX_FBS || !unsafe { fb_used[id - 100] }) { return NONE; }
+    return id - 100;
+}
+fn dumb_of(handle: usize) usize {
+    if (handle == 0 || handle > MAX_DUMBS || !unsafe { d_live[handle - 1] }) { return NONE; }
+    return handle - 1;
+}
+
+fn vram_page_count() usize { return min_u(bochs.memory_size() / mm.PAGE, 16384); }
+
+// size bytes of video memory, page-aligned: its offset, or NONE. Not in
+// the first 256 KiB: VGA's four planes, where the text screen is written
+// while it shows.
+fn vram_alloc(size: usize) usize {
+    let n = (size + mm.PAGE - 1) / mm.PAGE;
+    let total = vram_page_count();
+    var run: usize = 0;
+    for (p in (0x40000 / mm.PAGE)..total) {
+        run = if (unsafe { vram_pages[p] }) 0 else run + 1;
+        if (run == n) {
+            let first = p + 1 - n;
+            for (k in first..(p + 1)) { unsafe { vram_pages[k] = true; } }
+            return first * mm.PAGE;
+        }
+    }
+    return NONE;
+}
+
+fn vram_free(off: usize, size: usize) {
+    let first = off / mm.PAGE;
+    for (k in first..(first + (size + mm.PAGE - 1) / mm.PAGE)) { unsafe { vram_pages[k] = false; } }
+}
+
+// Buffer d's memory goes once neither its handle nor a framebuffer has it.
+fn dumb_drop(d: usize) {
+    unsafe {
+        if (d_live[d] || d_fbs[d] > 0 || d_size[d] == 0) { return; }
+        vram_free(d_off[d], d_size[d]);
+        d_size[d] = 0;
+    }
+}
+
+fn mode_info(at: usize, m: usize) {
+    let (w, h) = (mode_w(m), mode_h(m));
+    let (ht, vt) = (w + 320, h + 30);                       // blanking, roughly as CVT has it
+    unsafe {
+        for (k in 0..(17 as usize)) { *int_to_ptr[u32](at + 4 * k) = 0; }
+        *int_to_ptr[u32](at) = ((ht * vt * 60 + 999) / 1000) as u32;   // the clock, kHz
+        *int_to_ptr[u16](at + 4) = w as u16;
+        *int_to_ptr[u16](at + 6) = (w + 48) as u16;
+        *int_to_ptr[u16](at + 8) = (w + 160) as u16;
+        *int_to_ptr[u16](at + 10) = ht as u16;
+        *int_to_ptr[u16](at + 14) = h as u16;
+        *int_to_ptr[u16](at + 16) = (h + 3) as u16;
+        *int_to_ptr[u16](at + 18) = (h + 9) as u16;
+        *int_to_ptr[u16](at + 20) = vt as u16;
+        *int_to_ptr[u32](at + 24) = 60;
+        *int_to_ptr[u32](at + 28) = 0x5;                    // +hsync, +vsync... as near as it matters
+        *int_to_ptr[u32](at + 32) = if (m == 0) 0x48 else 0x40;   // DRIVER, and PREFERRED for the first
+        var name = [16]u8{};
+        var len = put_dec(mut name[..], 0, w);
+        name[len] = 120;                                    // x
+        len = put_dec(mut name[..], len + 1, h);
+        for (k in 0..len) { *int_to_ptr[u8](at + 36 + k) = name[k]; }
+    }
+}
+
+// v in decimal into buf at from: the end.
+fn put_dec(buf: []mut u8, from: usize, v: usize) usize {
+    var digits = [20]u8{};
+    var n: usize = 0;
+    var x = v;
+    while (n == 0 || x > 0) {
+        digits[n] = 48 + (x % 10) as u8;
+        x /= 10;
+        n += 1;
+    }
+    var at = from;
+    while (n > 0) {
+        n -= 1;
+        buf[at] = digits[n];
+        at += 1;
+    }
+    return at;
+}
+
+// The mode at user address at: its index in the modes, or NONE.
+fn mode_from(at: usize) usize {
+    let (w, h) = unsafe { (*int_to_ptr[u16](at + 4) as usize, *int_to_ptr[u16](at + 14) as usize) };
+    for (m in 0..MODES) { if (mode_w(m) == w && mode_h(m) == h) { return m; } }
+    return NONE;
+}
+
+// Writes ids into the user array at ptr if *count (u32) has room: the
+// count set either way.
+fn put_ids(ptr: usize, count_at: usize, ids: []usize) {
+    unsafe {
+        let room = *int_to_ptr[u32](count_at) as usize;
+        if (ptr != 0 && room >= ids.len() && user_ok(ptr, 4 * ids.len(), true)) {
+            for (k in 0..ids.len()) { *int_to_ptr[u32](ptr + 4 * k) = ids[k] as u32; }
+        }
+        *int_to_ptr[u32](count_at) = ids.len() as u32;
+    }
+}
+
+fn put_str(ptr: usize, len_at: usize, s: str) {
+    unsafe {
+        let room = *int_to_ptr[usize](len_at);
+        let n = min_u(room, s.len());
+        if (ptr != 0 && user_ok(ptr, n, true)) {
+            for (k in 0..n) { *int_to_ptr[u8](ptr + k) = s.bytes()[k]; }
+        }
+        *int_to_ptr[usize](len_at) = s.len();
+    }
+}
+
+fn show_fb(k: usize) {
+    let m = unsafe { crtc_mode };
+    unsafe {
+        let off = d_off[fb_dumb[k]] + fb_offset[k];
+        let (w, h) = bochs.mode();
+        if (!crtc_on || w != mode_w(m) || h != mode_h(m)) {
+            bochs.set_mode(mode_w(m), mode_h(m), off, fb_pitch[k]);
+        } else {
+            bochs.set_base(off, fb_pitch[k]);
+        }
+        crtc_on = true;
+        crtc_fb = fb_id(k);
+        if (!graphics) {
+            graphics = true;
+            fb_owner = cur.tgid;
+        }
+    }
+}
+
+fn crtc_off() {
+    unsafe {
+        if (!crtc_on) { return; }
+        crtc_on = false;
+        crtc_fb = 0;
+        if (graphics && fb_owner != 0) { text_mode(); }
+    }
+}
+
+fn add_fb(width: usize, height: usize, format: usize, handle: usize, pitch: usize, offset: usize) i64 {
+    let d = dumb_of(handle);
+    if (d == NONE) { return -ENOENT; }
+    if (format != XRGB8888 && format != ARGB8888) { return -EINVAL; }
+    if (width == 0 || height == 0 || pitch < width * 4 || (pitch & 3) != 0 || (offset & 3) != 0) { return -EINVAL; }
+    if (offset + pitch * (height - 1) + width * 4 > unsafe { d_size[d] }) { return -EINVAL; }
+    for (k in 0..MAX_FBS) {
+        unsafe {
+            if (fb_used[k]) { continue; }
+            fb_used[k] = true;
+            fb_dumb[k] = d;
+            fb_width[k] = width;
+            fb_height[k] = height;
+            fb_pitch[k] = pitch;
+            fb_offset[k] = offset;
+            fb_format[k] = format;
+            d_fbs[d] += 1;
+        }
+        return fb_id(k) as i64;
+    }
+    return -ENOSPC;
+}
+
+fn rm_fb(k: usize) {
+    unsafe {
+        if (crtc_fb == fb_id(k)) { crtc_fb = 0; }         // still shown, as Linux leaves it until another
+        fb_used[k] = false;
+        d_fbs[fb_dumb[k]] -= 1;
+        dumb_drop(fb_dumb[k]);
+    }
+}
+
+fn drm_release() {
+    unsafe {
+        drm_files -= 1;
+        if (drm_files > 0) { return; }
+        crtc_off();
+        bochs.off();
+        flip_due = 0;
+        for (k in 0..MAX_FBS) { if (fb_used[k]) { rm_fb(k); } }
+        for (d in 0..MAX_DUMBS) {
+            if (d_live[d]) {
+                d_live[d] = false;
+                dumb_drop(d);
+            }
+        }
+    }
+}
+
+// An enum property's description: (name, its values' names, flags).
+fn prop_info(p: usize) (str, usize) {
+    return match (p) {
+        1 => ("type", 3),
+        _ => ("DPMS", 4),
+    };
+}
+
+fn enum_name(p: usize, v: usize) str {
+    if (p == PROP_TYPE) { return match (v) { 0 => "Overlay", 1 => "Primary", _ => "Cursor" }; }
+    return match (v) { 0 => "On", 1 => "Standby", 2 => "Suspend", _ => "Off" };
+}
+
+fn drm_ioctl(f: usize, request: usize, arg: usize) i64 {
+    if (((request >> 8) & 0xFF) != 0x64) { return -ENOTTY; }
+    let size = (request >> 16) & 0x3FFF;
+    if (size > 0 && !user_ok(arg, size, true)) { return -EFAULT; }
+    let a = arg;
+    _ = f;
+    unsafe {
+        return match (request & 0xFF) {
+            0x00 => {                                       // VERSION
+                *int_to_ptr[i32](a) = 1;
+                *int_to_ptr[i32](a + 4) = 0;
+                *int_to_ptr[i32](a + 8) = 0;
+                put_str(*int_to_ptr[usize](a + 24), a + 16, "bochs-drm");
+                put_str(*int_to_ptr[usize](a + 40), a + 32, "20130925");
+                put_str(*int_to_ptr[usize](a + 56), a + 48, "bochs dispi vga interface (qemu stdvga)");
+                0
+            },
+            0x01 => {                                       // GET_UNIQUE
+                *int_to_ptr[usize](a) = 0;
+                0
+            },
+            0x02 => {                                       // GET_MAGIC
+                *int_to_ptr[u32](a) = 1;
+                0
+            },
+            0x07, 0x11, 0x1E, 0x1F => 0,                    // SET_VERSION, AUTH_MAGIC, SET_MASTER, DROP_MASTER
+            0x09 => drm_destroy_dumb(*int_to_ptr[u32](a) as usize),   // GEM_CLOSE
+            0x0C => {                                       // GET_CAP
+                let v: u64 = match (*int_to_ptr[u64](a)) {
+                    1 => 1,                                 // DUMB_BUFFER
+                    3 => 24,                                // DUMB_PREFERRED_DEPTH
+                    6 => 1,                                 // TIMESTAMP_MONOTONIC
+                    0x12 => 1,                              // CRTC_IN_VBLANK_EVENT
+                    _ => 0,
+                };
+                *int_to_ptr[u64](a + 8) = v;
+                0
+            },
+            0x0D => match (*int_to_ptr[u64](a)) {           // SET_CLIENT_CAP
+                1, 2 => 0,                                  // STEREO_3D, UNIVERSAL_PLANES
+                _ => -EOPNOTSUPP,                           // ATOMIC and the rest
+            },
+            0xA0 => {                                       // MODE_GETRESOURCES
+                var fbs = [32]usize{};
+                var n: usize = 0;
+                for (k in 0..MAX_FBS) {
+                    if (fb_used[k]) {
+                        fbs[n] = fb_id(k);
+                        n += 1;
+                    }
+                }
+                put_ids(*int_to_ptr[usize](a), a + 32, fbs[..n]);
+                put_ids(*int_to_ptr[usize](a + 8), a + 36, [1]usize{ CRTC_ID }[..]);
+                put_ids(*int_to_ptr[usize](a + 16), a + 40, [1]usize{ CONNECTOR_ID }[..]);
+                put_ids(*int_to_ptr[usize](a + 24), a + 44, [1]usize{ ENCODER_ID }[..]);
+                *int_to_ptr[u32](a + 48) = 1;
+                *int_to_ptr[u32](a + 52) = 8192;
+                *int_to_ptr[u32](a + 56) = 1;
+                *int_to_ptr[u32](a + 60) = 8192;
+                0
+            },
+            0xA1 => {                                       // MODE_GETCRTC
+                if (*int_to_ptr[u32](a + 12) as usize != CRTC_ID) { return -ENOENT; }
+                *int_to_ptr[u32](a + 16) = crtc_fb as u32;
+                *int_to_ptr[u32](a + 20) = 0;
+                *int_to_ptr[u32](a + 24) = 0;
+                *int_to_ptr[u32](a + 28) = 0;               // no gamma
+                *int_to_ptr[u32](a + 32) = if (crtc_on) 1 else 0;
+                if (crtc_on) { mode_info(a + 36, crtc_mode); } else { for (k in 0..(17 as usize)) { *int_to_ptr[u32](a + 36 + 4 * k) = 0; } }
+                0
+            },
+            0xA2 => drm_setcrtc(a),                         // MODE_SETCRTC
+            0xA3, 0xBB => -ENXIO,                           // MODE_CURSOR(2): no cursor
+            0xA4, 0xA5 => -EINVAL,                          // MODE_GETGAMMA, SETGAMMA: no gamma
+            0xA6 => {                                       // MODE_GETENCODER
+                if (*int_to_ptr[u32](a) as usize != ENCODER_ID) { return -ENOENT; }
+                *int_to_ptr[u32](a + 4) = 5;                // VIRTUAL
+                *int_to_ptr[u32](a + 8) = if (crtc_on) CRTC_ID as u32 else 0;
+                *int_to_ptr[u32](a + 12) = 1;
+                *int_to_ptr[u32](a + 16) = 0;
+                0
+            },
+            0xA7 => {                                       // MODE_GETCONNECTOR
+                if (*int_to_ptr[u32](a + 48) as usize != CONNECTOR_ID) { return -ENOENT; }
+                let room = *int_to_ptr[u32](a + 32) as usize;
+                let modes = *int_to_ptr[usize](a + 8);
+                if (modes != 0 && room >= MODES && user_ok(modes, 68 * MODES, true)) {
+                    for (m in 0..MODES) { mode_info(modes + 68 * m, m); }
+                }
+                *int_to_ptr[u32](a + 32) = MODES as u32;
+                put_ids(*int_to_ptr[usize](a), a + 40, [1]usize{ ENCODER_ID }[..]);
+                let props_room = *int_to_ptr[u32](a + 36) as usize;
+                let (props, values) = (*int_to_ptr[usize](a + 16), *int_to_ptr[usize](a + 24));
+                if (props != 0 && values != 0 && props_room >= 1 && user_ok(props, 4, true) && user_ok(values, 8, true)) {
+                    *int_to_ptr[u32](props) = PROP_DPMS as u32;
+                    *int_to_ptr[u64](values) = dpms as u64;
+                }
+                *int_to_ptr[u32](a + 36) = 1;
+                *int_to_ptr[u32](a + 44) = ENCODER_ID as u32;
+                *int_to_ptr[u32](a + 52) = 15;              // VIRTUAL
+                *int_to_ptr[u32](a + 56) = 1;
+                *int_to_ptr[u32](a + 60) = 1;               // connected
+                *int_to_ptr[u32](a + 64) = 0;
+                *int_to_ptr[u32](a + 68) = 0;
+                *int_to_ptr[u32](a + 72) = 1;               // subpixel order unknown
+                0
+            },
+            0xAA => {                                       // MODE_GETPROPERTY
+                let p = *int_to_ptr[u32](a + 16) as usize;
+                if (p != PROP_TYPE && p != PROP_DPMS) { return -ENOENT; }
+                let (name, count) = prop_info(p);
+                *int_to_ptr[u32](a + 20) = if (p == PROP_TYPE) 0xC else 0x8;   // ENUM, and IMMUTABLE for type
+                for (k in 0..(32 as usize)) { *int_to_ptr[u8](a + 24 + k) = if (k < name.len()) name.bytes()[k] else 0; }
+                let (values, enums) = (*int_to_ptr[usize](a), *int_to_ptr[usize](a + 8));
+                let (vroom, eroom) = (*int_to_ptr[u32](a + 56) as usize, *int_to_ptr[u32](a + 60) as usize);
+                if (values != 0 && vroom >= count && user_ok(values, 8 * count, true)) {
+                    for (v in 0..count) { *int_to_ptr[u64](values + 8 * v) = v as u64; }
+                }
+                if (enums != 0 && eroom >= count && user_ok(enums, 40 * count, true)) {
+                    for (v in 0..count) {
+                        *int_to_ptr[u64](enums + 40 * v) = v as u64;
+                        let e = enum_name(p, v);
+                        for (k in 0..(32 as usize)) { *int_to_ptr[u8](enums + 40 * v + 8 + k) = if (k < e.len()) e.bytes()[k] else 0; }
+                    }
+                }
+                *int_to_ptr[u32](a + 56) = count as u32;
+                *int_to_ptr[u32](a + 60) = count as u32;
+                0
+            },
+            0xAB => {                                       // MODE_SETPROPERTY: the connector's DPMS
+                if (*int_to_ptr[u32](a + 8) as usize == PROP_DPMS) { dpms = (*int_to_ptr[u64](a) & 3) as usize; }
+                0
+            },
+            0xAC => -ENOENT,                                // MODE_GETPROPBLOB: no blobs
+            0xAD => {                                       // MODE_GETFB
+                let k = fb_of(*int_to_ptr[u32](a) as usize);
+                if (k == NONE) { return -ENOENT; }
+                *int_to_ptr[u32](a + 4) = fb_width[k] as u32;
+                *int_to_ptr[u32](a + 8) = fb_height[k] as u32;
+                *int_to_ptr[u32](a + 12) = fb_pitch[k] as u32;
+                *int_to_ptr[u32](a + 16) = 32;
+                *int_to_ptr[u32](a + 20) = 24;
+                *int_to_ptr[u32](a + 24) = 0;
+                0
+            },
+            0xAE => {                                       // MODE_ADDFB
+                let bpp = *int_to_ptr[u32](a + 16);
+                if (bpp != 32) { return -EINVAL; }
+                let r = add_fb(*int_to_ptr[u32](a + 4) as usize, *int_to_ptr[u32](a + 8) as usize, XRGB8888,
+                               *int_to_ptr[u32](a + 24) as usize, *int_to_ptr[u32](a + 12) as usize, 0);
+                if (r < 0) { return r; }
+                *int_to_ptr[u32](a) = r as u32;
+                0
+            },
+            0xAF => {                                       // MODE_RMFB
+                let k = fb_of(*int_to_ptr[u32](a) as usize);
+                if (k == NONE) { return -ENOENT; }
+                rm_fb(k);
+                0
+            },
+            0xB0 => drm_page_flip(a),                       // MODE_PAGE_FLIP
+            0xB1 => 0,                                      // MODE_DIRTYFB: what is in memory shows
+            0xB2 => {                                       // MODE_CREATE_DUMB
+                let (h, w, bpp) = (*int_to_ptr[u32](a) as usize, *int_to_ptr[u32](a + 4) as usize, *int_to_ptr[u32](a + 8) as usize);
+                if (w == 0 || h == 0 || w > 8192 || h > 8192 || (bpp != 32 && bpp != 24 && bpp != 16 && bpp != 8)) { return -EINVAL; }
+                let pitch = (w * ((bpp + 7) / 8) + 63) & ~(63 as usize);
+                let size = (pitch * h + mm.PAGE - 1) & ~(mm.PAGE - 1);
+                var d = NONE;
+                for (k in 0..MAX_DUMBS) { if (d == NONE && !d_live[k] && d_size[k] == 0) { d = k; } }
+                if (d == NONE) { return -ENOSPC; }
+                let off = vram_alloc(size);
+                if (off == NONE) { return -ENOMEM; }
+                d_live[d] = true;
+                d_fbs[d] = 0;
+                d_off[d] = off;
+                d_size[d] = size;
+                d_pitch[d] = pitch;
+                d_height[d] = h;
+                clear_vram(off, size);
+                *int_to_ptr[u32](a + 16) = (d + 1) as u32;
+                *int_to_ptr[u32](a + 20) = pitch as u32;
+                *int_to_ptr[u64](a + 24) = size as u64;
+                0
+            },
+            0xB3 => {                                       // MODE_MAP_DUMB: its offset for mmap
+                let d = dumb_of(*int_to_ptr[u32](a) as usize);
+                if (d == NONE) { return -ENOENT; }
+                *int_to_ptr[u64](a + 8) = d_off[d] as u64;
+                0
+            },
+            0xB4 => drm_destroy_dumb(*int_to_ptr[u32](a) as usize),   // MODE_DESTROY_DUMB
+            0xB5 => {                                       // MODE_GETPLANERESOURCES
+                put_ids(*int_to_ptr[usize](a), a + 8, [1]usize{ PLANE_ID }[..]);
+                0
+            },
+            0xB6 => {                                       // MODE_GETPLANE
+                if (*int_to_ptr[u32](a) as usize != PLANE_ID) { return -ENOENT; }
+                *int_to_ptr[u32](a + 4) = if (crtc_on) CRTC_ID as u32 else 0;
+                *int_to_ptr[u32](a + 8) = crtc_fb as u32;
+                *int_to_ptr[u32](a + 12) = 1;
+                *int_to_ptr[u32](a + 16) = 0;
+                put_ids(*int_to_ptr[usize](a + 24), a + 20, [2]usize{ XRGB8888, ARGB8888 }[..]);
+                0
+            },
+            0xB7 => {                                       // MODE_SETPLANE: the primary plane, whole
+                if (*int_to_ptr[u32](a) as usize != PLANE_ID) { return -ENOENT; }
+                let id = *int_to_ptr[u32](a + 8) as usize;
+                if (id == 0) {
+                    crtc_off();
+                    return 0;
+                }
+                let k = fb_of(id);
+                if (k == NONE) { return -ENOENT; }
+                if (!crtc_on || fb_width[k] != mode_w(crtc_mode) || fb_height[k] != mode_h(crtc_mode)) { return -EINVAL; }
+                show_fb(k);
+                0
+            },
+            0xB8 => {                                       // MODE_ADDFB2
+                if (*int_to_ptr[u32](a + 16) != 0) { return -EINVAL; }   // no modifiers
+                let r = add_fb(*int_to_ptr[u32](a + 4) as usize, *int_to_ptr[u32](a + 8) as usize, *int_to_ptr[u32](a + 12) as usize,
+                               *int_to_ptr[u32](a + 20) as usize, *int_to_ptr[u32](a + 36) as usize, *int_to_ptr[u32](a + 52) as usize);
+                if (r < 0) { return r; }
+                *int_to_ptr[u32](a) = r as u32;
+                0
+            },
+            0xB9 => {                                       // MODE_OBJ_GETPROPERTIES
+                let (id, kind) = (*int_to_ptr[u32](a + 20) as usize, *int_to_ptr[u32](a + 24) as usize);
+                var prop: usize = 0;
+                var value: usize = 0;
+                if (id == PLANE_ID && (kind == OBJ_PLANE || kind == 0)) {
+                    prop = PROP_TYPE;
+                    value = 1;                              // Primary
+                } else if (id == CONNECTOR_ID && (kind == OBJ_CONNECTOR || kind == 0)) {
+                    prop = PROP_DPMS;
+                    value = dpms;
+                } else if (id != CRTC_ID || (kind != OBJ_CRTC && kind != 0)) {
+                    return -ENOENT;
+                }
+                let n: usize = if (prop == 0) 0 else 1;
+                let (props, values) = (*int_to_ptr[usize](a), *int_to_ptr[usize](a + 8));
+                if (n == 1 && props != 0 && values != 0 && *int_to_ptr[u32](a + 16) >= 1 && user_ok(props, 4, true) && user_ok(values, 8, true)) {
+                    *int_to_ptr[u32](props) = prop as u32;
+                    *int_to_ptr[u64](values) = value as u64;
+                }
+                *int_to_ptr[u32](a + 16) = n as u32;
+                0
+            },
+            0xBA => {                                       // MODE_OBJ_SETPROPERTY
+                if (*int_to_ptr[u32](a + 8) as usize == PROP_DPMS) { dpms = (*int_to_ptr[u64](a) & 3) as usize; }
+                0
+            },
+            0x3A => -EINVAL,                                // WAIT_VBLANK: a flip's event says when
+            _ => -EINVAL,
+        };
+    }
+}
+
+fn clear_vram(off: usize, size: usize) {
+    let base = bochs.mapped();
+    var at = base + off;
+    while (at < base + off + size) {
+        unsafe { *int_to_ptr[u64](at) = 0; }
+        at += 8;
+    }
+}
+
+fn drm_destroy_dumb(handle: usize) i64 {
+    let d = dumb_of(handle);
+    if (d == NONE) { return -ENOENT; }
+    unsafe { d_live[d] = false; }
+    dumb_drop(d);
+    return 0;
+}
+
+// struct drm_mode_crtc at a: the mode and framebuffer shown.
+fn drm_setcrtc(a: usize) i64 {
+    unsafe {
+        if (*int_to_ptr[u32](a + 12) as usize != CRTC_ID) { return -ENOENT; }
+        let id = *int_to_ptr[u32](a + 16) as usize;
+        if (*int_to_ptr[u32](a + 32) == 0 || id == 0) {
+            crtc_off();
+            return 0;
+        }
+        let m = mode_from(a + 36);
+        if (m == NONE) { return -EINVAL; }
+        let k = if (id == 0xFFFFFFFF) fb_of(crtc_fb) else fb_of(id);
+        if (k == NONE) { return -ENOENT; }
+        let (x, y) = (*int_to_ptr[u32](a + 20) as usize, *int_to_ptr[u32](a + 24) as usize);
+        if (x != 0 || y != 0 || fb_width[k] < mode_w(m) || fb_height[k] < mode_h(m)) { return -ENOSPC; }
+        let (w, h) = bochs.mode();
+        if (w != mode_w(m) || h != mode_h(m)) { crtc_on = false; }   // set_mode, not a flip
+        crtc_mode = m;
+        show_fb(k);
+    }
+    return 0;
+}
+
+// struct drm_mode_crtc_page_flip at a: framebuffer fb_id shown, and the
+// event (DRM_MODE_PAGE_FLIP_EVENT) at the next vertical blank.
+fn drm_page_flip(a: usize) i64 {
+    unsafe {
+        if (*int_to_ptr[u32](a) as usize != CRTC_ID) { return -ENOENT; }
+        if (!crtc_on) { return -EINVAL; }
+        if (flip_due != 0) { return -EBUSY; }
+        let k = fb_of(*int_to_ptr[u32](a + 4) as usize);
+        if (k == NONE) { return -ENOENT; }
+        if (fb_width[k] != mode_w(crtc_mode) || fb_height[k] != mode_h(crtc_mode)) { return -EINVAL; }
+        show_fb(k);
+        if ((*int_to_ptr[u32](a + 8) & 1) != 0) {
+            let now = nanos();
+            flip_seq = now / VBLANK_NS + 1;
+            flip_due = flip_seq * VBLANK_NS;
+            flip_data = *int_to_ptr[u64](a + 16);
+        }
+    }
+    return 0;
+}
+
+// read: the flip's event (struct drm_event_vblank, 32 bytes) once its
+// vertical blank has come.
+fn drm_read(f: usize, buf: usize, len: usize) i64 {
+    if (len < 32) { return -EINVAL; }
+    while (true) {
+        let due = unsafe { flip_due };
+        if (due != 0 && nanos() >= due) {
+            unsafe {
+                flip_due = 0;
+                *int_to_ptr[u32](buf) = 2;                  // DRM_EVENT_FLIP_COMPLETE
+                *int_to_ptr[u32](buf + 4) = 32;
+                *int_to_ptr[u64](buf + 8) = flip_data;
+                *int_to_ptr[u32](buf + 16) = (due / 1000000000) as u32;
+                *int_to_ptr[u32](buf + 20) = (due % 1000000000 / 1000) as u32;
+                *int_to_ptr[u32](buf + 24) = flip_seq as u32;
+                *int_to_ptr[u32](buf + 28) = CRTC_ID as u32;
+            }
+            return 32;
+        }
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0 || due == 0) { return -EAGAIN; }
+        _ = block_until(CH_IO, due);
+        if (interrupted()) { return -ERESTART; }
+    }
+    return 0;
+}
+
+fn drm_ready() u32 {
+    let due = unsafe { flip_due };
+    return if (due != 0 && nanos() >= due) POLLIN | POLLOUT else POLLOUT;
+}
+
+var flip_woken: bool;
+
+// From the timer: a flip's event come, its waiters woken.
+fn drm_tick(now: u64) {
+    unsafe {
+        if (flip_due != 0 && now >= flip_due) {
+            if (!flip_woken) {
+                flip_woken = true;
+                wake(CH_IO);
+            }
+        } else {
+            flip_woken = false;
+        }
+    }
+}
+
+// mmap of the device: a dumb buffer's video memory, at the offset
+// MAP_DUMB gave.
+fn drm_mmap(at: usize, size: usize, off: usize, pte: u64) i64 {
+    var d = NONE;
+    for (k in 0..MAX_DUMBS) {
+        unsafe { if (d_size[k] != 0 && off >= d_off[k] && off + size <= d_off[k] + d_size[k]) { d = k; } }
+    }
+    if (d == NONE) { return -EINVAL; }
+    var p: usize = 0;
+    while (p < size) {
+        if (!mm.map(root(), at + p, bochs.memory() + off + p, pte | mm.DEVICE)) {
+            mm.unmap(root(), at, at + p);
+            return -ENOMEM;
+        }
+        p += mm.PAGE;
+    }
+    return at as i64;
+}
+
+// ---- sysfs and udev's database, for libudev ----------------------------------------------
+
+// What libudev (systemd's sd-device) reads to find devices: /sys, with the
+// devices under /sys/devices, each a directory with its uevent, and the
+// class, bus and dev links to them; and /run/udev/data, where udev would
+// have written each device's properties. Made at boot, in memory, for the
+// devices there are (the display, so far).
+
+fn put_s(buf: []mut u8, at: usize, s: str) usize {
+    var k = at;
+    for (c in s.bytes()) {
+        buf[k] = c;
+        k += 1;
+    }
+    return k;
+}
+
+fn put_b(buf: []mut u8, at: usize, s: []u8) usize {
+    for (i in 0..s.len()) { buf[at + i] = s[i]; }
+    return at + s.len();
+}
+
+fn put_hex(buf: []mut u8, at: usize, v: usize, digits: usize, upper: bool) usize {
+    for (k in 0..digits) {
+        let nib = (v >> (4 * (digits - 1 - k))) & 15;
+        buf[at + k] = (nib as u8) + (if (nib < 10) 48 as u8 else if (upper) 55 as u8 else 87 as u8);
+    }
+    return at + digits;
+}
+
+fn sys_file(path: []u8, text: []u8) {
+    let n = add_node(path, REG, 0, 0);
+    if (n == MAX_NODES) { return; }
+    unsafe { node_mode[n] = 0x124; }                        // r--r--r--
+    _ = file_truncate(n, 0);
+    _ = file_write(n, 0, text);
+}
+
+// The display's device, its DRM card, and their links.
+fn sysfs_display() {
+    let i = bochs.pci_device();
+    let (bus, d, fun) = pci.location(i);
+    let sub = pci.read32(i, 0x2C) as usize;
+    let rev = (pci.read32(i, 8) & 0xFF) as usize;
+    var slot = [16]u8{};
+    var sl = put_s(mut slot[..], 0, "0000:");
+    sl = put_hex(mut slot[..], sl, bus, 2, false);
+    sl = put_s(mut slot[..], sl, ":");
+    sl = put_hex(mut slot[..], sl, d, 2, false);
+    sl = put_s(mut slot[..], sl, ".");
+    sl = put_hex(mut slot[..], sl, fun, 1, false);
+    var dev = [64]u8{};
+    var dl = put_s(mut dev[..], 0, "/sys/devices/pci0000:00/");
+    dl = put_b(mut dev[..], dl, slot[..sl]);
+    var p = [128]u8{};
+    var t = [512]u8{};
+
+    sys_file("/sys/devices/pci0000:00/uevent".bytes(), "".bytes());
+    var pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/uevent");
+    var tl = put_s(mut t[..], 0, "DRIVER=bochs-drm\nPCI_CLASS=30000\nPCI_ID=1234:1111\nPCI_SUBSYS_ID=");
+    tl = put_hex(mut t[..], tl, sub & 0xFFFF, 4, true);
+    tl = put_s(mut t[..], tl, ":");
+    tl = put_hex(mut t[..], tl, sub >> 16, 4, true);
+    tl = put_s(mut t[..], tl, "\nPCI_SLOT_NAME=");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    tl = put_s(mut t[..], tl, "\nMODALIAS=pci:v00001234d00001111sv0000");
+    tl = put_hex(mut t[..], tl, sub & 0xFFFF, 4, true);
+    tl = put_s(mut t[..], tl, "sd0000");
+    tl = put_hex(mut t[..], tl, sub >> 16, 4, true);
+    tl = put_s(mut t[..], tl, "bc03sc00i00\n");
+    sys_file(p[..pl], t[..tl]);
+    for (attr in 0..(7 as usize)) {
+        let (name, v, digits): (str, usize, usize) = match (attr) {
+            0 => ("/vendor", 0x1234, 4),
+            1 => ("/device", 0x1111, 4),
+            2 => ("/subsystem_vendor", sub & 0xFFFF, 4),
+            3 => ("/subsystem_device", sub >> 16, 4),
+            4 => ("/class", 0x030000, 6),
+            5 => ("/revision", rev, 2),
+            _ => ("/boot_vga", 1, 0),
+        };
+        pl = put_b(mut p[..], 0, dev[..dl]);
+        pl = put_s(mut p[..], pl, name);
+        if (digits == 0) {
+            tl = put_s(mut t[..], 0, "1");
+        } else {
+            tl = put_s(mut t[..], 0, "0x");
+            tl = put_hex(mut t[..], tl, v, digits, false);
+        }
+        tl = put_s(mut t[..], tl, "\n");
+        sys_file(p[..pl], t[..tl]);
+    }
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/subsystem");
+    _ = mem_link(p[..pl], "../../../bus/pci".bytes());
+
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/uevent");
+    sys_file(p[..pl], "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n".bytes());
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/dev");
+    sys_file(p[..pl], "226:0\n".bytes());
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/subsystem");
+    _ = mem_link(p[..pl], "../../../../../class/drm".bytes());
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/device");
+    tl = put_s(mut t[..], 0, "../../../");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    _ = mem_link(p[..pl], t[..tl]);
+
+    tl = put_s(mut t[..], 0, "../../devices/pci0000:00/");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    tl = put_s(mut t[..], tl, "/drm/card0");
+    _ = mem_link("/sys/class/drm/card0".bytes(), t[..tl]);
+    _ = mem_link("/sys/dev/char/226:0".bytes(), t[..tl]);
+    pl = put_s(mut p[..], 0, "/sys/bus/pci/devices/");
+    pl = put_b(mut p[..], pl, slot[..sl]);
+    tl = put_s(mut t[..], 0, "../../../devices/pci0000:00/");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    _ = mem_link(p[..pl], t[..tl]);
+
+    // udev's: the seat it belongs to, and that it is set up.
+    tl = put_s(mut t[..], 0, "I:1\nE:ID_PATH=pci-");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    tl = put_s(mut t[..], tl, "\nE:ID_SEAT=seat0\nG:seat\nG:master-of-seat\nQ:seat\nQ:master-of-seat\nV:1\n");
+    sys_file("/run/udev/data/c226:0".bytes(), t[..tl]);
+}
+
+fn sysfs_init() {
+    if (bochs.present()) { sysfs_display(); }
+    sysfs_input(EV_KBD);
+    if (unsafe { mouse_present }) { sysfs_input(EV_MOUSE); }
+}
+
+// ---- input devices: evdev ---------------------------------------------------------------------
+
+// Linux's input event interface, for libinput: /dev/input/event0 has every
+// keyboard (the PS/2 one and USB ones, as their scancodes come through
+// scancode()), /dev/input/event1 the PS/2 mouse. read gives struct
+// input_event, 24 bytes each (the time, by CLOCK_MONOTONIC: type, code,
+// value), the ioctls say what each device has. While a program has the
+// keyboard open, its keys go to it and not to the console.
+let EVDEV: u8 = 21;
+let EV_KBD: usize = 0;
+let EV_MOUSE: usize = 1;
+let EV_QUEUE: usize = 256;              // events kept for each device
+
+var evq_type: [512]u16;
+var evq_code: [512]u16;
+var evq_value: [512]i32;
+var evq_time: [512]u64;
+var evq_head: [2]usize;
+var evq_len: [2]usize;
+var ev_open: [2]usize;                  // open files of each device
+var keys_down: [12]u64;                 // the keyboard's keys held, by key code (768)
+var mouse_buttons: usize;
+var mouse_bytes: [3]u8;
+var mouse_count: usize;
+var mouse_present: bool;
+
+fn ev_push(d: usize, t: usize, code: usize, value: i32) {
+    unsafe {
+        if (evq_len[d] == EV_QUEUE) {                       // full: the oldest goes
+            evq_head[d] = (evq_head[d] + 1) % EV_QUEUE;
+            evq_len[d] -= 1;
+        }
+        let at = d * EV_QUEUE + (evq_head[d] + evq_len[d]) % EV_QUEUE;
+        evq_type[at] = t as u16;
+        evq_code[at] = code as u16;
+        evq_value[at] = value;
+        evq_time[at] = nanos();
+        evq_len[d] += 1;
+    }
+}
+
+fn ev_sync(d: usize) {
+    ev_push(d, 0, 0, 0);                                    // EV_SYN, SYN_REPORT
+    wake(CH_IO);
+}
+
+// The Linux key code of a set 1 scancode (e0: after 0xE0), or 0.
+fn key_code(key: usize, e0: bool) usize {
+    if (!e0) { return if (key >= 1 && key <= 0x58) key else 0; }   // the same numbers
+    return match (key) {
+        0x1C => 96, 0x1D => 97, 0x35 => 98, 0x37 => 99, 0x38 => 100, 0x47 => 102, 0x48 => 103,
+        0x49 => 104, 0x4B => 105, 0x4D => 106, 0x4F => 107, 0x50 => 108, 0x51 => 109, 0x52 => 110,
+        0x53 => 111, 0x5B => 125, 0x5C => 126, 0x5D => 127,
+        _ => 0,
+    };
+}
+
+// A key from scancode(): whether a program has it (and not the console).
+fn ev_key(key: usize, e0: bool, up: bool) bool {
+    if (unsafe { ev_open[EV_KBD] } == 0) { return false; }
+    let code = key_code(key, e0);
+    if (code == 0) { return true; }
+    let bit = (1 as u64) << (code % 64) as u64;
+    let held = unsafe { (keys_down[code / 64] & bit) != 0 };
+    unsafe { if (up) { keys_down[code / 64] &= ~bit; } else { keys_down[code / 64] |= bit; } }
+    ev_push(EV_KBD, 4, 4, ((key | (if (e0) 0x80 else 0)) & 0xFF) as i32);   // EV_MSC, MSC_SCAN
+    ev_push(EV_KBD, 1, code, if (up) 0 else if (held) 2 else 1);           // EV_KEY: up, down, repeat
+    ev_sync(EV_KBD);
+    return true;
+}
+
+// ---- the PS/2 mouse (x86: the i8042's second port) ----
+
+fn i8042_wait_write() bool {
+    for (_ in 0..(100000 as usize)) { if ((unsafe { inb(0x64) } & 2) == 0) { return true; } }
+    return false;
+}
+
+fn i8042_read() i64 {
+    for (_ in 0..(100000 as usize)) {
+        if ((unsafe { inb(0x64) } & 1) != 0) { return unsafe { inb(0x60) } as i64; }
+    }
+    return -1;
+}
+
+fn i8042_command(c: u8) bool {
+    if (!i8042_wait_write()) { return false; }
+    unsafe { outb(0x64, c); }
+    return true;
+}
+
+fn mouse_command(b: u8) bool {
+    if (!i8042_command(0xD4) || !i8042_wait_write()) { return false; }
+    unsafe { outb(0x60, b); }
+    return i8042_read() == 0xFA;                            // ACK
+}
+
+// Finds the mouse and has it send its movements: whether there is one.
+fn mouse_init() bool {
+    if (!i8042_command(0xA8)) { return false; }             // the second port on
+    if (!i8042_command(0x20)) { return false; }
+    let config = i8042_read();
+    if (config < 0) { return false; }
+    let c = ((config as usize) | 2) & ~(0x20 as usize);     // its interrupt on, its clock on
+    if (!i8042_command(0x60) || !i8042_wait_write()) { return false; }
+    unsafe { outb(0x60, c as u8); }
+    if (!mouse_command(0xF6) || !mouse_command(0xF4)) { return false; }   // defaults; report
+    unsafe { mouse_present = true; }
+    return true;
+}
+
+// A byte from the mouse: three make a packet.
+fn mouse_byte(b: u8) {
+    unsafe {
+        if (mouse_count == 0 && (b & 8) == 0) { return; }   // not a packet's first: out of step
+        mouse_bytes[mouse_count] = b;
+        mouse_count += 1;
+        if (mouse_count < 3) { return; }
+        mouse_count = 0;
+        let flags = mouse_bytes[0] as usize;
+        if ((flags & 0xC0) != 0) { return; }                // overflow
+        if (ev_open[EV_MOUSE] == 0) {
+            mouse_buttons = flags & 7;
+            return;
+        }
+        var dx = mouse_bytes[1] as i32;
+        var dy = mouse_bytes[2] as i32;
+        if ((flags & 0x10) != 0) { dx -= 256; }
+        if ((flags & 0x20) != 0) { dy -= 256; }
+        if (dx != 0) { ev_push(EV_MOUSE, 2, 0, dx); }       // EV_REL, REL_X
+        if (dy != 0) { ev_push(EV_MOUSE, 2, 1, -dy); }      // REL_Y: down is up on PS/2
+        for (k in 0..(3 as usize)) {
+            let bit = (1 as usize) << k;
+            if (((flags ^ mouse_buttons) & bit) != 0) {
+                let code: usize = match (k) { 0 => 0x110, 1 => 0x111, _ => 0x112 };   // BTN_LEFT, RIGHT, MIDDLE
+                ev_push(EV_MOUSE, 1, code, if ((flags & bit) != 0) 1 else 0);
+            }
+        }
+        mouse_buttons = flags & 7;
+        ev_sync(EV_MOUSE);
+    }
+}
+
+fn mouse_interrupt() {
+    let status = unsafe { inb(0x64) };
+    if ((status & 1) == 0) { return; }
+    let b = unsafe { inb(0x60) };
+    if ((status & 0x20) != 0) { mouse_byte(b); } else { scancode(b); }
+}
+
+// ---- the device files ----
+
+fn evdev_read(f: usize, buf: usize, len: usize) i64 {
+    if (len < 24) { return -EINVAL; }
+    let d = unsafe { node_start[f_node[f]] };
+    while (unsafe { evq_len[d] } == 0) {
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    var done: usize = 0;
+    unsafe {
+        while (done + 24 <= len && evq_len[d] > 0) {
+            let at = d * EV_QUEUE + evq_head[d];
+            let t = evq_time[at];
+            *int_to_ptr[u64](buf + done) = t / 1000000000;
+            *int_to_ptr[u64](buf + done + 8) = t % 1000000000 / 1000;
+            *int_to_ptr[u16](buf + done + 16) = evq_type[at];
+            *int_to_ptr[u16](buf + done + 18) = evq_code[at];
+            *int_to_ptr[i32](buf + done + 20) = evq_value[at];
+            evq_head[d] = (evq_head[d] + 1) % EV_QUEUE;
+            evq_len[d] -= 1;
+            done += 24;
+        }
+    }
+    return done as i64;
+}
+
+fn evdev_ready(f: usize) u32 {
+    return if (unsafe { evq_len[node_start[f_node[f]]] } > 0) POLLIN else 0;
+}
+
+fn evdev_opened(n: usize) {
+    unsafe {
+        let d = node_start[n];
+        ev_open[d] += 1;
+        if (ev_open[d] == 1) {
+            evq_len[d] = 0;
+            evq_head[d] = 0;
+        }
+    }
+}
+
+fn evdev_closed(f: usize) {
+    unsafe {
+        let d = node_start[f_node[f]];
+        ev_open[d] -= 1;
+        if (d == EV_KBD && ev_open[d] == 0) { for (k in 0..(12 as usize)) { keys_down[k] = 0; } }
+    }
+}
+
+// Sets bit k of the user's bitmap at buf (len bytes).
+fn set_bit(buf: usize, len: usize, k: usize) {
+    if (k / 8 < len) { unsafe { *int_to_ptr[u8](buf + k / 8) |= ((1 as u8) << (k % 8) as u8); } }
+}
+
+fn evdev_ioctl(f: usize, request: usize, arg: usize) i64 {
+    if (((request >> 8) & 0xFF) != 0x45) { return -ENOTTY; }   // 'E'
+    let d = unsafe { node_start[f_node[f]] };
+    let nr = request & 0xFF;
+    let size = (request >> 16) & 0x3FFF;
+    if (size > 0 && !user_ok(arg, size, true)) { return -EFAULT; }
+    unsafe {
+        if (nr == 0x01) {                                   // EVIOCGVERSION
+            *int_to_ptr[i32](arg) = 0x010001;
+            return 0;
+        }
+        if (nr == 0x02) {                                   // EVIOCGID: i8042's bus, vendor, product, version
+            *int_to_ptr[u16](arg) = 0x11;
+            *int_to_ptr[u16](arg + 2) = if (d == EV_KBD) 1 else 2;
+            *int_to_ptr[u16](arg + 4) = if (d == EV_KBD) 1 else 6;
+            *int_to_ptr[u16](arg + 6) = if (d == EV_KBD) 0xAB41 else 0;
+            return 0;
+        }
+        if (nr == 0x06 || nr == 0x07) {                     // EVIOCGNAME, EVIOCGPHYS
+            let s = if (nr == 0x06) (if (d == EV_KBD) "AT Translated Set 2 keyboard" else "ImPS/2 Generic Wheel Mouse")
+                    else (if (d == EV_KBD) "isa0060/serio0/input0" else "isa0060/serio1/input0");
+            let n = min_u(size, s.len() + 1);
+            for (k in 0..n) { *int_to_ptr[u8](arg + k) = if (k < s.len()) s.bytes()[k] else 0; }
+            return n as i64;
+        }
+        if (nr == 0x08) { return -ENOENT; }                 // EVIOCGUNIQ: none
+        if (nr == 0x09 || nr == 0x18 || nr == 0x19 || nr == 0x1A || nr == 0x1B || (nr >= 0x20 && nr < 0x40)) {
+            for (k in 0..size) { *int_to_ptr[u8](arg + k) = 0; }
+            if (nr == 0x18 && d == EV_KBD) {                // EVIOCGKEY: the keys held
+                for (k in 0..min_u(size, 96)) { *int_to_ptr[u8](arg + k) = ((keys_down[k / 8] >> (8 * (k % 8)) as u64) & 0xFF) as u8; }
+            }
+            if (nr == 0x20) {                               // EVIOCGBIT(0): the event types
+                set_bit(arg, size, 0);
+                set_bit(arg, size, 1);
+                if (d == EV_KBD) { set_bit(arg, size, 4); } else { set_bit(arg, size, 2); }
+            }
+            if (nr == 0x21) {                               // EV_KEY: the keys
+                if (d == EV_KBD) {
+                    for (k in 1..(0x59 as usize)) { set_bit(arg, size, k); }
+                    for (k in 96..(112 as usize)) { set_bit(arg, size, k); }
+                    for (k in 125..(128 as usize)) { set_bit(arg, size, k); }
+                } else {
+                    for (k in 0x110..(0x113 as usize)) { set_bit(arg, size, k); }
+                }
+            }
+            if (nr == 0x22 && d == EV_MOUSE) {              // EV_REL: x and y
+                set_bit(arg, size, 0);
+                set_bit(arg, size, 1);
+            }
+            if (nr == 0x24 && d == EV_KBD) { set_bit(arg, size, 4); }   // EV_MSC: MSC_SCAN
+            return size as i64;
+        }
+        if (nr >= 0x40 && nr < 0x80) { return -EINVAL; }    // EVIOCGABS: no absolute axes
+        if (nr == 0x90 || nr == 0xA0 || nr == 0x91 || nr == 0x03 || nr == 0x92 || nr == 0x93) { return 0; }   // GRAB, SCLOCKID, REVOKE, GREP, masks
+    }
+    return -EINVAL;
+}
+
+// Their sysfs and udev entries: an input device, its event device, and
+// what udev's input_id would have said of them.
+fn sysfs_input(d: usize) {
+    let (serio, name, props) = if (d == EV_KBD)
+        ("serio0", "AT Translated Set 2 keyboard", "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1\n")
+        else ("serio1", "ImPS/2 Generic Wheel Mouse", "E:ID_INPUT_MOUSE=1\n");
+    var base = [96]u8{};
+    var bl = put_s(mut base[..], 0, "/sys/devices/platform/i8042/");
+    bl = put_s(mut base[..], bl, serio);
+    var p = [160]u8{};
+    var t = [256]u8{};
+    sys_file("/sys/devices/platform/i8042/uevent".bytes(), "DRIVER=i8042\n".bytes());
+    var pl = put_b(mut p[..], 0, base[..bl]);
+    pl = put_s(mut p[..], pl, "/uevent");
+    sys_file(p[..pl], "DRIVER=atkbd\nSERIO_TYPE=06\n".bytes());
+    // inputN
+    pl = put_b(mut p[..], 0, base[..bl]);
+    pl = put_s(mut p[..], pl, "/input/input");
+    pl = put_dec(mut p[..], pl, d);
+    var il = pl;
+    var input = [128]u8{};
+    for (k in 0..il) { input[k] = p[k]; }
+    pl = put_s(mut p[..], pl, "/uevent");
+    var tl = put_s(mut t[..], 0, if (d == EV_KBD) "PRODUCT=11/1/1/ab41\nNAME=\"" else "PRODUCT=11/2/6/0\nNAME=\"");
+    tl = put_s(mut t[..], tl, name);
+    tl = put_s(mut t[..], tl, "\"\nPHYS=\"isa0060/");
+    tl = put_s(mut t[..], tl, serio);
+    tl = put_s(mut t[..], tl, "/input0\"\n");
+    sys_file(p[..pl], t[..tl]);
+    pl = put_b(mut p[..], 0, input[..il]);
+    pl = put_s(mut p[..], pl, "/name");
+    tl = put_s(mut t[..], 0, name);
+    tl = put_s(mut t[..], tl, "\n");
+    sys_file(p[..pl], t[..tl]);
+    pl = put_b(mut p[..], 0, input[..il]);
+    pl = put_s(mut p[..], pl, "/subsystem");
+    _ = mem_link(p[..pl], "../../../../../../class/input".bytes());
+    // eventN
+    pl = put_b(mut p[..], 0, input[..il]);
+    pl = put_s(mut p[..], pl, "/event");
+    pl = put_dec(mut p[..], pl, d);
+    var el = pl;
+    var event = [144]u8{};
+    for (k in 0..el) { event[k] = p[k]; }
+    pl = put_s(mut p[..], pl, "/uevent");
+    tl = put_s(mut t[..], 0, "MAJOR=13\nMINOR=");
+    tl = put_dec(mut t[..], tl, 64 + d);
+    tl = put_s(mut t[..], tl, "\nDEVNAME=input/event");
+    tl = put_dec(mut t[..], tl, d);
+    tl = put_s(mut t[..], tl, "\n");
+    sys_file(p[..pl], t[..tl]);
+    pl = put_b(mut p[..], 0, event[..el]);
+    pl = put_s(mut p[..], pl, "/dev");
+    tl = put_s(mut t[..], 0, "13:");
+    tl = put_dec(mut t[..], tl, 64 + d);
+    tl = put_s(mut t[..], tl, "\n");
+    sys_file(p[..pl], t[..tl]);
+    pl = put_b(mut p[..], 0, event[..el]);
+    pl = put_s(mut p[..], pl, "/subsystem");
+    _ = mem_link(p[..pl], "../../../../../../../class/input".bytes());
+    pl = put_b(mut p[..], 0, event[..el]);
+    pl = put_s(mut p[..], pl, "/device");
+    _ = mem_link(p[..pl], "../../input".bytes());
+    // the links to them
+    pl = put_s(mut p[..], 0, "/sys/class/input/event");
+    pl = put_dec(mut p[..], pl, d);
+    tl = put_s(mut t[..], 0, "../../");
+    for (k in 5..el) {                                      // event's path after /sys/
+        t[tl] = event[k];
+        tl += 1;
+    }
+    _ = mem_link(p[..pl], t[..tl]);
+    pl = put_s(mut p[..], 0, "/sys/dev/char/13:");
+    pl = put_dec(mut p[..], pl, 64 + d);
+    _ = mem_link(p[..pl], t[..tl]);
+    pl = put_s(mut p[..], 0, "/sys/class/input/input");
+    pl = put_dec(mut p[..], pl, d);
+    tl = put_s(mut t[..], 0, "../../");
+    for (k in 5..il) {
+        t[tl] = input[k];
+        tl += 1;
+    }
+    _ = mem_link(p[..pl], t[..tl]);
+    // udev's
+    pl = put_s(mut p[..], 0, "/run/udev/data/c13:");
+    pl = put_dec(mut p[..], pl, 64 + d);
+    tl = put_s(mut t[..], 0, "I:1\nE:ID_INPUT=1\n");
+    tl = put_s(mut t[..], tl, props);
+    tl = put_s(mut t[..], tl, "E:ID_SEAT=seat0\nG:seat\nQ:seat\nV:1\n");
+    sys_file(p[..pl], t[..tl]);
+    // the device file
+    pl = put_s(mut p[..], 0, "/dev/input/event");
+    pl = put_dec(mut p[..], pl, d);
+    _ = add_node(p[..pl], EVDEV, d, 0);
+}
+
+// ---- pseudo-terminals -------------------------------------------------------------------------
+
+// /dev/ptmx makes a pseudo-terminal at each open: that file is its master
+// side, /dev/pts/N its slave (TIOCGPTN says N, TIOCSPTLCK unlocks it,
+// TIOCGPTPEER opens it), for a terminal emulator and the shell in it.
+// What the master writes goes through a line discipline, as the console's
+// (canonical lines with erase and kill, echo, ICRNL, Ctrl-C and its kin to
+// the foreground process group, Ctrl-D), to the slave; what the slave
+// writes, with ONLCR, to the master. Each has its termios, window size
+// (TIOCSWINSZ sends SIGWINCH) and session. The master's last close hangs
+// up the slave (SIGHUP; end of file); the slave's last close gives the
+// master EIO.
+let PTM: u8 = 22;
+let PTS: u8 = 23;
+let MAX_PTYS: usize = 8;
+let PTY_BUF: usize = 4096;
+let PTY_LINE: usize = 512;
+
+var pty_used: [8]bool;
+var pty_locked: [8]bool;
+var pty_masters: [8]usize;              // open files of each side
+var pty_slaves: [8]usize;
+var pty_opened: [8]bool;                // the slave was opened: its last close is a hang-up
+var pty_node: [8]usize;                 // /dev/pts/N
+var pty_termios: [288]u8;               // 36 each
+var pty_rows: [8]usize;
+var pty_cols: [8]usize;
+var pty_pgrp: [8]usize;                 // the foreground process group
+var pty_sid: [8]usize;                  // the session it controls, 0: none
+var pin: [32768]u8;                     // to the slave: what it can read
+var pin_head: [8]usize;
+var pin_len: [8]usize;
+var pin_eof: [8]bool;                   // a Ctrl-D: a read gives 0, once
+var pline: [4096]u8;                    // the line being typed, canonical
+var pline_len: [8]usize;
+var pout: [32768]u8;                    // to the master
+var pout_head: [8]usize;
+var pout_len: [8]usize;
+
+fn pty_flag(p: usize, at: usize) u32 {
+    let b = 36 * p + at;
+    return unsafe { (pty_termios[b] as u32) | ((pty_termios[b + 1] as u32) << 8) | ((pty_termios[b + 2] as u32) << 16) | ((pty_termios[b + 3] as u32) << 24) };
+}
+
+fn pty_cc(p: usize, i: usize) u8 { return unsafe { pty_termios[36 * p + 17 + i] }; }
+
+fn ring_push(ring: usize, p: usize, c: u8) bool {   // ring 0: pin, 1: pout
+    unsafe {
+        if (ring == 0) {
+            if (pin_len[p] == PTY_BUF) { return false; }
+            pin[p * PTY_BUF + (pin_head[p] + pin_len[p]) % PTY_BUF] = c;
+            pin_len[p] += 1;
+        } else {
+            if (pout_len[p] == PTY_BUF) { return false; }
+            pout[p * PTY_BUF + (pout_head[p] + pout_len[p]) % PTY_BUF] = c;
+            pout_len[p] += 1;
+        }
+    }
+    return true;
+}
+
+// What the slave writes, or echo: to the master, \n as \r\n with ONLCR.
+fn pty_out(p: usize, c: u8) bool {
+    if (c == 10 && (pty_flag(p, 4) & 5) == 5) {             // OPOST | ONLCR
+        if (unsafe { pout_len[p] } + 2 > PTY_BUF) { return false; }
+        _ = ring_push(1, p, 13);
+    }
+    return ring_push(1, p, c);
+}
+
+fn pty_echo(p: usize, s: str) {
+    if ((pty_flag(p, 12) & ECHO) == 0) { return; }
+    for (b in s.bytes()) { _ = pty_out(p, b); }
+}
+
+fn pty_signal(p: usize, sig: usize, echo: str) {
+    unsafe {
+        if ((pty_flag(p, 12) & NOFLSH) == 0) {
+            pline_len[p] = 0;
+            pin_len[p] = 0;
+        }
+    }
+    pty_echo(p, echo);
+    _ = signal_pgrp(unsafe { pty_pgrp[p] }, sig);
+}
+
+// A byte the master writes: false if there is no room for it yet.
+fn pty_input(p: usize, byte: u8) bool {
+    var c = byte;
+    let (i, l) = (pty_flag(p, 0), pty_flag(p, 12));
+    if (c == 13) {
+        if ((i & IGNCR) != 0) { return true; }
+        if ((i & ICRNL) != 0) { c = 10; }
+    } else if (c == 10 && (i & INLCR) != 0) {
+        c = 13;
+    }
+    if ((l & ISIG) != 0) {
+        if (c == pty_cc(p, 0)) { pty_signal(p, 2, "^C\n"); return true; }
+        if (c == pty_cc(p, 1)) { pty_signal(p, 3, "^\\\n"); return true; }
+        if (c == pty_cc(p, 10)) { pty_signal(p, 20, "^Z\n"); return true; }
+    }
+    unsafe {
+        if ((l & ICANON) == 0) {
+            if (!ring_push(0, p, c)) { return false; }
+            if ((l & ECHO) != 0) { _ = pty_out(p, c); }
+            return true;
+        }
+        let at = p * PTY_LINE;
+        if (c == pty_cc(p, 2) || c == 8 || c == 127) {     // erase: a whole UTF-8 character
+            if (pline_len[p] > 0) {
+                pline_len[p] -= 1;
+                while (pline_len[p] > 0 && (pline[at + pline_len[p]] & 0xC0) == 0x80) { pline_len[p] -= 1; }
+                pty_echo(p, "\x08 \x08");
+            }
+            return true;
+        }
+        if (c == pty_cc(p, 3)) {                            // kill
+            while (pline_len[p] > 0) {
+                pline_len[p] -= 1;
+                if ((pline[at + pline_len[p]] & 0xC0) != 0x80) { pty_echo(p, "\x08 \x08"); }
+            }
+            return true;
+        }
+        let eof = c == pty_cc(p, 4);
+        if (!eof) {
+            if (pline_len[p] == PTY_LINE - 1 && c != 10) { return true; }   // full: only its end goes in
+            pline[at + pline_len[p]] = c;
+            pline_len[p] += 1;
+            if ((l & ECHO) != 0 || (c == 10 && (l & ECHONL) != 0)) { _ = pty_out(p, c); }
+            if (c != 10) { return true; }
+        }
+        if (pin_len[p] + pline_len[p] > PTY_BUF) {         // the line is done but has no room yet
+            if (!eof) { pline_len[p] -= 1; }
+            return false;
+        }
+        if (eof && pline_len[p] == 0) { pin_eof[p] = true; }
+        for (k in 0..pline_len[p]) { _ = ring_push(0, p, pline[at + k]); }
+        pline_len[p] = 0;
+    }
+    return true;
+}
+
+fn pty_reset(p: usize) {
+    unsafe {
+        for (k in 0..(36 as usize)) { pty_termios[36 * p + k] = termios_default(k); }
+        pty_rows[p] = 24;
+        pty_cols[p] = 80;
+        pty_pgrp[p] = 0;
+        pty_sid[p] = 0;
+        pin_head[p] = 0;
+        pin_len[p] = 0;
+        pin_eof[p] = false;
+        pline_len[p] = 0;
+        pout_head[p] = 0;
+        pout_len[p] = 0;
+    }
+}
+
+// Byte k of a sane terminal's termios, as tty_reset makes the console's.
+fn termios_default(k: usize) u8 {
+    let t = [36]u8{ 0x00, 0x05, 0, 0,  0x05, 0, 0, 0,  0xBF, 0, 0, 0,  0x3B, 0x8A, 0, 0,  0,
+                    3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0,  0, 0 };
+    return t[k];
+}
+
+// /dev/ptmx opened: a new pseudo-terminal, its master the file f.
+fn ptmx_open(f: usize) i64 {
+    var p = NONE;
+    for (k in 0..MAX_PTYS) { if (!unsafe { pty_used[k] }) { p = k; break; } }
+    if (p == NONE) { return -ENOSPC; }
+    var path = [16]u8{};
+    var l = put_s(mut path[..], 0, "/dev/pts/");
+    l = put_dec(mut path[..], l, p);
+    let n = add_node(path[..l], PTS, p, 0);
+    if (n == MAX_NODES) { return -ENOSPC; }
+    unsafe {
+        node_mode[n] = 0x2190;                              // crw--w----
+        pty_used[p] = true;
+        pty_locked[p] = true;
+        pty_masters[p] = 1;
+        pty_slaves[p] = 0;
+        pty_opened[p] = false;
+        pty_node[p] = n;
+        f_obj[f] = p;
+    }
+    pty_reset(p);
+    return 0;
+}
+
+// /dev/pts/N opened (file f): EIO while locked or once its master has gone.
+fn pts_open(f: usize, flags: usize) i64 {
+    let p = unsafe { node_start[f_node[f]] };
+    unsafe {
+        if (p >= MAX_PTYS || !pty_used[p] || pty_locked[p] || pty_masters[p] == 0) { return -EIO; }
+        f_obj[f] = p;
+        pty_slaves[p] += 1;
+        pty_opened[p] = true;
+        // A session leader with no terminal gets this one (unless O_NOCTTY).
+        if ((flags & 0x100) == 0 && pty_sid[p] == 0 && cur.sid == cur.tgid && !has_ctty(cur.sid)) {
+            pty_sid[p] = cur.sid;
+            pty_pgrp[p] = cur.pgid;
+        }
+    }
+    return 0;
+}
+
+// The pseudo-terminal a session has, or NONE.
+fn ctty_of(sid: usize) usize {
+    for (p in 0..MAX_PTYS) { if (unsafe { pty_used[p] && pty_sid[p] == sid }) { return p; } }
+    return NONE;
+}
+
+fn has_ctty(sid: usize) bool { return ctty_of(sid) != NONE; }
+
+fn pty_free_if_done(p: usize) {
+    unsafe {
+        if (pty_masters[p] > 0 || pty_slaves[p] > 0) { return; }
+        pty_used[p] = false;
+        let n = pty_node[p];
+        if (n != NONE && node_kind[n] == PTS) { free_node(n); }
+        pty_node[p] = NONE;
+    }
+}
+
+fn pty_closed(f: usize, master: bool) {
+    let p = unsafe { f_obj[f] };
+    unsafe {
+        if (master) {
+            pty_masters[p] -= 1;
+            if (pty_masters[p] == 0) {                      // a hang-up
+                let (pg, sid) = (pty_pgrp[p], pty_sid[p]);
+                if (pg != 0) { _ = signal_pgrp(pg, 1); _ = signal_pgrp(pg, 18); }
+                if (sid != 0 && sid != pg) { _ = send_signal(sid, 1); _ = send_signal(sid, 18); }
+                pty_sid[p] = 0;
+            }
+        } else {
+            pty_slaves[p] -= 1;
+        }
+    }
+    wake(CH_IO);
+    pty_free_if_done(p);
+}
+
+fn ptm_read(f: usize, buf: usize, len: usize) i64 {
+    let p = unsafe { f_obj[f] };
+    while (unsafe { pout_len[p] } == 0) {
+        if (unsafe { pty_opened[p] && pty_slaves[p] == 0 }) { return -EIO; }
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    var n: usize = 0;
+    unsafe {
+        while (n < len && pout_len[p] > 0) {
+            *int_to_ptr[u8](buf + n) = pout[p * PTY_BUF + pout_head[p]];
+            pout_head[p] = (pout_head[p] + 1) % PTY_BUF;
+            pout_len[p] -= 1;
+            n += 1;
+        }
+    }
+    wake(CH_IO);
+    return n as i64;
+}
+
+fn ptm_write(f: usize, buf: usize, len: usize) i64 {
+    let p = unsafe { f_obj[f] };
+    var n: usize = 0;
+    while (n < len) {
+        if (pty_input(p, unsafe { *int_to_ptr[u8](buf + n) })) {
+            n += 1;
+            continue;
+        }
+        wake(CH_IO);
+        if (n > 0 || unsafe { f_flags[f] & O_NONBLOCK } != 0) { break; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    wake(CH_IO);
+    return if (n == 0 && len > 0) -EAGAIN else n as i64;
+}
+
+fn pts_read(f: usize, buf: usize, len: usize) i64 {
+    let p = unsafe { f_obj[f] };
+    while (unsafe { pin_len[p] } == 0) {
+        if (unsafe { pin_eof[p] }) {
+            unsafe { pin_eof[p] = false; }
+            return 0;
+        }
+        if (unsafe { pty_masters[p] } == 0) { return 0; }   // hung up
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    let canonical = (pty_flag(p, 12) & ICANON) != 0;
+    var n: usize = 0;
+    unsafe {
+        while (n < len && pin_len[p] > 0) {
+            let c = pin[p * PTY_BUF + pin_head[p]];
+            *int_to_ptr[u8](buf + n) = c;
+            pin_head[p] = (pin_head[p] + 1) % PTY_BUF;
+            pin_len[p] -= 1;
+            n += 1;
+            if (canonical && c == 10) { break; }            // a line at a time
+        }
+    }
+    wake(CH_IO);
+    return n as i64;
+}
+
+fn pts_write(f: usize, buf: usize, len: usize) i64 {
+    let p = unsafe { f_obj[f] };
+    var n: usize = 0;
+    while (n < len) {
+        if (unsafe { pty_masters[p] } == 0) { return if (n > 0) n as i64 else -EIO; }
+        if (pty_out(p, unsafe { *int_to_ptr[u8](buf + n) })) {
+            n += 1;
+            continue;
+        }
+        wake(CH_IO);
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { break; }
+        block(CH_IO);
+        if (interrupted()) { return if (n > 0) n as i64 else -ERESTART; }
+    }
+    wake(CH_IO);
+    return if (n == 0 && len > 0) -EAGAIN else n as i64;
+}
+
+fn pty_ready(f: usize, master: bool) u32 {
+    let p = unsafe { f_obj[f] };
+    unsafe {
+        if (master) {
+            var m: u32 = if (pin_len[p] < PTY_BUF) POLLOUT else 0;
+            if (pout_len[p] > 0) { m |= POLLIN; }
+            if (pty_opened[p] && pty_slaves[p] == 0) { m |= POLLIN | POLLHUP; }
+            return m;
+        }
+        var m: u32 = if (pout_len[p] + 2 <= PTY_BUF) POLLOUT else 0;
+        if (pin_len[p] > 0 || pin_eof[p]) { m |= POLLIN; }
+        if (pty_masters[p] == 0) { m |= POLLIN | POLLHUP; }
+        return m;
+    }
+}
+
+fn pty_ioctl(f: usize, master: bool, request: usize, arg: usize) i64 {
+    let p = unsafe { f_obj[f] };
+    if (request == 0x80045430) {                            // TIOCGPTN
+        if (!master) { return -ENOTTY; }
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u32](arg) = p as u32; }
+        return 0;
+    }
+    if (request == 0x40045431) {                            // TIOCSPTLCK
+        if (!master) { return -ENOTTY; }
+        if (!user_ok(arg, 4, false)) { return -EFAULT; }
+        unsafe { pty_locked[p] = *int_to_ptr[u32](arg) != 0; }
+        return 0;
+    }
+    if (request == 0x80045439) {                            // TIOCGPTLCK
+        if (!master) { return -ENOTTY; }
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u32](arg) = if (pty_locked[p]) 1 else 0; }
+        return 0;
+    }
+    if (request == 0x5441) {                                // TIOCGPTPEER: the slave, opened
+        if (!master) { return -ENOTTY; }
+        if (unsafe { pty_locked[p] }) { return -EIO; }
+        let n = unsafe { pty_node[p] };
+        let s = new_file(PTS, n, p, arg);
+        if (s == NONE) { return -ENFILE; }
+        let r = pts_open(s, arg);
+        if (r < 0) {
+            put_file(s);
+            return r;
+        }
+        return install(s, 0, (arg & O_CLOEXEC) != 0);
+    }
+    if (request == 0x5413) {                                // TIOCGWINSZ
+        if (!user_ok(arg, 8, true)) { return -EFAULT; }
+        unsafe {
+            *int_to_ptr[u16](arg) = pty_rows[p] as u16;
+            *int_to_ptr[u16](arg + 2) = pty_cols[p] as u16;
+            *int_to_ptr[u32](arg + 4) = 0;
+        }
+        return 0;
+    }
+    if (request == 0x5414) {                                // TIOCSWINSZ
+        if (!user_ok(arg, 8, false)) { return -EFAULT; }
+        unsafe {
+            let (rows, cols) = (*int_to_ptr[u16](arg) as usize, *int_to_ptr[u16](arg + 2) as usize);
+            if (rows != pty_rows[p] || cols != pty_cols[p]) {
+                pty_rows[p] = rows;
+                pty_cols[p] = cols;
+                if (pty_pgrp[p] != 0) { _ = signal_pgrp(pty_pgrp[p], 28); }   // SIGWINCH
+            }
+        }
+        return 0;
+    }
+    if (request == 0x5401) {                                // TCGETS
+        if (!user_ok(arg, 36, true)) { return -EFAULT; }
+        for (k in (0 as usize)..36) { unsafe { *int_to_ptr[u8](arg + k) = pty_termios[36 * p + k]; } }
+        return 0;
+    }
+    if (request >= 0x5402 && request <= 0x5404) {          // TCSETS, TCSETSW, TCSETSF
+        if (!user_ok(arg, 36, false)) { return -EFAULT; }
+        let was_canonical = (pty_flag(p, 12) & ICANON) != 0;
+        for (k in (0 as usize)..36) { unsafe { pty_termios[36 * p + k] = *int_to_ptr[u8](arg + k); } }
+        unsafe {
+            if (request == 0x5404) {
+                pin_len[p] = 0;
+                pline_len[p] = 0;
+            } else if (was_canonical && (pty_flag(p, 12) & ICANON) == 0) {   // what was typed can be read now
+                for (k in 0..pline_len[p]) { _ = ring_push(0, p, pline[p * PTY_LINE + k]); }
+                pline_len[p] = 0;
+            }
+        }
+        wake(CH_IO);
+        return 0;
+    }
+    if (request == 0x540F || request == 0x5429) {          // TIOCGPGRP, TIOCGSID
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        unsafe {
+            let v = if (request == 0x540F) pty_pgrp[p] else pty_sid[p];
+            if (v == 0 && request == 0x5429) { return -ENOTTY; }
+            *int_to_ptr[u32](arg) = v as u32;
+        }
+        return 0;
+    }
+    if (request == 0x5410) {                                // TIOCSPGRP
+        if (!user_ok(arg, 4, false)) { return -EFAULT; }
+        unsafe { pty_pgrp[p] = *int_to_ptr[u32](arg) as usize; }
+        return 0;
+    }
+    if (request == 0x540E) {                                // TIOCSCTTY: the caller's session's terminal
+        unsafe {
+            let old = ctty_of(cur.sid);
+            if (old != NONE && old != p) { pty_sid[old] = 0; }
+            pty_sid[p] = cur.sid;
+            pty_pgrp[p] = cur.pgid;
+        }
+        return 0;
+    }
+    if (request == 0x5422) {                                // TIOCNOTTY
+        unsafe { if (pty_sid[p] == cur.sid) { pty_sid[p] = 0; } }
+        return 0;
+    }
+    if (request == 0x541B) {                                // FIONREAD
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u32](arg) = (if (master) pout_len[p] else pin_len[p]) as u32; }
+        return 0;
+    }
+    if (request == 0x540B) {                                // TCFLSH
+        unsafe {
+            if (arg != 1) { pin_len[p] = 0; pline_len[p] = 0; }
+            if (arg != 0) { pout_len[p] = 0; }
+        }
+        wake(CH_IO);
+        return 0;
+    }
+    if (request == 0x5409 || request == 0x540A || request == 0x5421 || request == 0x5425 || request == 0x5427 || request == 0x5428) {
+        return 0;                                           // TCSBRK, TCXONC, FIONBIO, TCSBRKP, TIOCSBRK, TIOCCBRK
+    }
+    return -ENOTTY;
+}
+
 // ---- pipes ----------------------------------------------------------------------
 
 let MAX_PIPES: usize = 16;
@@ -4918,8 +6572,11 @@ fn ready_mask(f: usize) u32 {
             return m;
         }
         if (kind == PIDFD) { return if (group_alive(f_obj[f])) 0 else POLLIN; }
-        if (kind == EPOLL) { return 0; }
+        if (kind == EPOLL) { return epoll_ready(f_obj[f]); }
         if (kind == SOCK) { return sock_ready(f_obj[f]); }
+        if (kind == DRM) { return drm_ready(); }
+        if (kind == EVDEV) { return evdev_ready(f); }
+        if (kind == PTM || kind == PTS) { return pty_ready(f, kind == PTM); }
         if (kind == EVENTFD) {
             let e = f_obj[f];
             return (if (ev_count[e] > 0) POLLIN else 0) | (if (ev_count[e] < 0xFFFFFFFFFFFFFFFE) POLLOUT else 0);
@@ -5072,6 +6729,27 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd_in: usize, event: usize) i64 {
     return 0;
 }
 
+// An epoll instance in another (libinput's, in Weston's): readable while
+// one of its files is ready. Nested a few deep at most.
+var ep_depth: usize;
+
+fn epoll_ready(e: usize) u32 {
+    unsafe {
+        if (ep_depth >= 4) { return 0; }
+        ep_depth += 1;
+        var m: u32 = 0;
+        for (i in (e * EP_SIZE)..((e + 1) * EP_SIZE)) {
+            if (ep_file[i] == 0 || !ep_armed[i]) { continue; }
+            if ((ready_mask(ep_file[i] - 1) & (ep_events[i] | POLLERR | POLLHUP)) != 0) {
+                m = POLLIN;
+                break;
+            }
+        }
+        ep_depth -= 1;
+        return m;
+    }
+}
+
 fn sys_epoll_wait(epfd: usize, events: usize, max_in: usize, deadline: u64) i64 {
     let ef = file_of(epfd);
     if (ef == NONE) { return -EBADF; }
@@ -5122,10 +6800,59 @@ fn user_path(dirfd: usize, path: usize) i64 { return user_path_as(dirfd, path, t
 // The same, but a symbolic link at the end is the node itself.
 fn user_path_nofollow(dirfd: usize, path: usize) i64 { return user_path_as(dirfd, path, false); }
 
+// Whether node n is dir (an absolute path) or in it.
+fn under(n: usize, dir: str) bool {
+    let len = unsafe { node_len[n] };
+    if (len < dir.len()) { return false; }
+    for (k in 0..dir.len()) { if (unsafe { node_path[PATH_MAX * n + k] } != dir.bytes()[k]) { return false; } }
+    return len == dir.len() || unsafe { node_path[PATH_MAX * n + dir.len()] } == 47;
+}
+
+// /proc/self/fd/N at user address path (len bytes): a link, made now, to
+// what descriptor N has open: its path, or socket:[k] and the like.
+fn proc_fd_link(path: usize, len: usize) {
+    let prefix = "/proc/self/fd/";
+    if (len <= prefix.len() || len > prefix.len() + 6) { return; }
+    var fd: usize = 0;
+    for (k in 0..len) {
+        let c = unsafe { *int_to_ptr[u8](path + k) };
+        if (k < prefix.len()) {
+            if (c != prefix.bytes()[k]) { return; }
+        } else {
+            if (c < 48 || c > 57) { return; }
+            fd = fd * 10 + (c - 48) as usize;
+        }
+    }
+    let f = file_of(fd);
+    if (f == NONE) { return; }
+    var t = [256]u8{};
+    var tl: usize = 0;
+    let kind = unsafe { f_kind[f] };
+    let named = !(kind == PIPE_R || kind == PIPE_W || kind == SOCK || kind == EPOLL || kind == EVENTFD
+                  || kind == TIMERFD || kind == SIGNALFD || kind == PIDFD);
+    if (named) {
+        let n = unsafe { f_node[f] };
+        tl = unsafe { node_len[n] };
+        if (tl == 0) { tl = put_s(mut t[..], 0, "/"); }
+        for (k in 0..unsafe { node_len[n] }) { t[k] = unsafe { node_path[PATH_MAX * n + k] }; }
+    } else {
+        tl = put_s(mut t[..], 0, if (kind == SOCK) "socket:[" else if (kind == PIPE_R || kind == PIPE_W) "pipe:[" else "anon_inode:[");
+        tl = put_dec(mut t[..], tl, f);
+        tl = put_s(mut t[..], tl, "]");
+    }
+    var p = [32]u8{};
+    for (k in 0..len) { p[k] = unsafe { *int_to_ptr[u8](path + k) }; }
+    let n = add_node(p[..len], LNK, 0, 0);
+    if (n == MAX_NODES) { return; }
+    _ = file_truncate(n, 0);
+    _ = file_write(n, 0, t[..tl]);
+}
+
 fn user_path_as(dirfd: usize, path: usize, follow: bool) i64 {
     let n = user_strlen(path);
     if (n < 0) { return -EFAULT; }
     if (n == 0) { return -ENOENT; }
+    proc_fd_link(path, n as usize);
     var base = unsafe { cur.cwd };
     if (unsafe { *int_to_ptr[u8](path) } != 47 && (dirfd & 0xFFFFFFFF) != AT_FDCWD) {
         let kind = kind_of(dirfd);
@@ -5138,11 +6865,26 @@ fn user_path_as(dirfd: usize, path: usize, follow: bool) i64 {
 }
 
 fn sys_openat(dirfd: usize, path: usize, flags: usize, mode: usize) i64 {
-    var r = user_path(dirfd, path);
+    let nofollow = (flags & 0x20000) != 0;                  // O_NOFOLLOW
+    if ((flags & 0x200000) != 0) {                          // O_PATH: a place, any node, not opened for I/O
+        let r = if (nofollow) user_path_nofollow(dirfd, path) else user_path(dirfd, path);
+        if (r < 0) { return r; }
+        if ((flags & 0x10000) != 0 && unsafe { node_kind[r as usize] } != DIR) { return -ENOTDIR; }
+        let nk = unsafe { node_kind[r as usize] };
+        let f = new_file(if (nk == REG || nk == DIR || nk == LNK) nk else SPECIAL, r as usize, 0, 0x200000);
+        if (f == NONE) { return -ENFILE; }
+        return install(f, 0, (flags & O_CLOEXEC) != 0);
+    }
+    var r = if (nofollow) user_path_nofollow(dirfd, path) else user_path(dirfd, path);
+    if (r >= 0 && nofollow && unsafe { node_kind[r as usize] } == LNK) { return -ELOOP; }
     if (r >= 0 && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) { return -EEXIST; }
     if (r == -ENOENT && (flags & O_CREAT) != 0) { r = create_node(dirfd, path, REG, mode); }
     if (r < 0) { return r; }
-    let node = r as usize;
+    var node = r as usize;
+    if (node == unsafe { tty_node }) {                      // the session's terminal
+        let p = ctty_of(unsafe { cur.sid });
+        if (p != NONE) { node = unsafe { pty_node[p] }; }
+    }
     let kind = unsafe { node_kind[node] };
     let writing = (flags & 3) != 0;
     if ((flags & 0x10000) != 0 && kind != DIR) { return -ENOTDIR; }   // O_DIRECTORY
@@ -5159,8 +6901,20 @@ fn sys_openat(dirfd: usize, path: usize, flags: usize, mode: usize) i64 {
         let t = truncate_node(node, 0);
         if (t < 0) { return t; }
     }
+    if (kind == DRM && !bochs.present()) { return -ENODEV; }
     let fd = open_node(node, flags);
     if (fd >= 0 && kind == FB) { graphics_mode(); }
+    if (fd >= 0 && kind == DRM) { unsafe { drm_files += 1; } }
+    if (fd >= 0 && kind == EVDEV) { evdev_opened(node); }
+    if (fd >= 0 && (kind == PTM || kind == PTS)) {
+        let f = file_of(fd as usize);
+        let e = if (kind == PTM) ptmx_open(f) else pts_open(f, flags);
+        if (e < 0) {
+            unsafe { f_kind[f] = NULL; }                    // nothing of a terminal to let go
+            _ = sys_close(fd as usize);
+            return e;
+        }
+    }
     return fd;
 }
 
@@ -5579,7 +7333,7 @@ fn removable(n: usize, dir: bool) i64 {
         return 0;
     }
     if (kind == DIR) { return -EISDIR; }
-    if (kind != REG && kind != SOCKNODE && unsafe { node_fs[n] } == 0) { return -EPERM; }
+    if (kind != REG && kind != SOCKNODE && kind != LNK && unsafe { node_fs[n] } == 0) { return -EPERM; }
     return 0;
 }
 
@@ -5821,6 +7575,11 @@ fn fill_stat(st: usize, n: usize) i64 {
             11 => (0x21B6, 0x0109),                         // urandom
             12 => (0x61B0, disk_rdev(node_start[n])),        // a disk, rw-rw----
             16 => (0xC1ED, 0),                              // a socket's name
+            20 => (0x21B6, 0xE200),                         // /dev/dri/card0: 226, 0
+            21 => (0x21B0, (0x0D40 + node_start[n]) as u64),   // /dev/input/eventN: 13, 64 + N
+            22 => (0x21B6, 0x0502),                         // /dev/ptmx: 5, 2
+            23 => (0x2190, (0x8800 + node_start[n]) as u64),   // /dev/pts/N: 136, N
+            13 => (0xA1FF, 0),                              // a link
             _ => (0x21B0, 0x1D00),                          // fb0, rw-rw----
         };
         *int_to_ptr[u32](st + 24) = if (node_mode[n] != 0) (mode & 0xF000) | (node_mode[n] & 0xFFF) else mode;
@@ -5849,6 +7608,38 @@ fn sys_fstat(fd: usize, st: usize) i64 {
     return fill_stat(st, if (none) MAX_NODES else node_of(fd));
 }
 
+// statx: what stat says, in struct statx (STATX_BASIC_STATS).
+fn sys_statx(dirfd: usize, path: usize, flags: usize, buf: usize) i64 {
+    if (!user_ok(buf, 256, true)) { return -EFAULT; }
+    let r = sys_newfstatat(dirfd, path, buf, flags & 0x1100);   // AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW
+    if (r < 0) { return r; }
+    unsafe {
+        let q = int_to_ptr[u64](buf);
+        let (dev, ino, nlink) = (*q, *int_to_ptr[u64](buf + 8), *int_to_ptr[u64](buf + 16));
+        let (mode, uid, gid) = (*int_to_ptr[u32](buf + 24), *int_to_ptr[u32](buf + 28), *int_to_ptr[u32](buf + 32));
+        let (rdev, size, blksize, blocks) = (*int_to_ptr[u64](buf + 40), *int_to_ptr[u64](buf + 48), *int_to_ptr[u64](buf + 56), *int_to_ptr[u64](buf + 64));
+        let (at, mt, ct) = (*int_to_ptr[u64](buf + 72), *int_to_ptr[u64](buf + 88), *int_to_ptr[u64](buf + 104));
+        for (k in 0..(32 as usize)) { *int_to_ptr[u64](buf + 8 * k) = 0; }
+        *int_to_ptr[u32](buf) = 0x7FF;                      // STATX_BASIC_STATS
+        *int_to_ptr[u32](buf + 4) = blksize as u32;
+        *int_to_ptr[u32](buf + 16) = nlink as u32;
+        *int_to_ptr[u32](buf + 20) = uid;
+        *int_to_ptr[u32](buf + 24) = gid;
+        *int_to_ptr[u16](buf + 28) = (mode & 0xFFFF) as u16;
+        *int_to_ptr[u64](buf + 32) = ino;
+        *int_to_ptr[u64](buf + 40) = size;
+        *int_to_ptr[u64](buf + 48) = blocks;
+        *int_to_ptr[u64](buf + 64) = at;
+        *int_to_ptr[u64](buf + 96) = ct;
+        *int_to_ptr[u64](buf + 112) = mt;
+        *int_to_ptr[u32](buf + 128) = ((rdev >> 8) & 0xFFF) as u32;
+        *int_to_ptr[u32](buf + 132) = ((rdev & 0xFF) | ((rdev >> 12) & 0xFFF00)) as u32;
+        *int_to_ptr[u32](buf + 136) = ((dev >> 8) & 0xFFF) as u32;
+        *int_to_ptr[u32](buf + 140) = ((dev & 0xFF) | ((dev >> 12) & 0xFFF00)) as u32;
+    }
+    return 0;
+}
+
 fn sys_stat(dirfd: usize, path: usize, st: usize, follow: bool) i64 {
     let r = user_path_as(dirfd, path, follow);
     if (r < 0) { return r; }
@@ -5865,21 +7656,36 @@ fn sys_access(dirfd: usize, path: usize) i64 {
     return if (r < 0) r else 0;
 }
 
+// The target of link n into buf: its length, or -errno.
+fn link_target(n: usize, buf: []mut u8) i64 {
+    if (unsafe { node_fs[n] } != 0) { return ext2.readlink(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }, mut buf); }
+    return file_read(n, 0, mut buf);
+}
+
+// A link in memory at path (made, or found): its node, or MAX_NODES.
+fn mem_link(path: []u8, target: []u8) usize {
+    let n = add_node(path, LNK, 0, 0);
+    if (n != MAX_NODES && unsafe { node_bytes[n] } == 0) { _ = file_write(n, 0, target); }
+    return n;
+}
+
 fn sys_readlink(dirfd: usize, path: usize, buf: usize, size: usize) i64 {
-    let r = user_path_nofollow(dirfd, path);
+    // An empty path: the link dirfd is, opened with O_PATH | O_NOFOLLOW.
+    let empty = user_strlen(path) == 0;
+    let r = if (empty) (if (kind_of(dirfd) == 0) -EBADF else node_of(dirfd) as i64) else user_path_nofollow(dirfd, path);
     if (r < 0) { return r; }
     let n = r as usize;
-    if (unsafe { node_kind[n] } != LNK) { return -EINVAL; }
+    if (unsafe { node_kind[n] } != LNK) { return if (empty) -ENOENT else -EINVAL; }
     if (!user_ok(buf, size, true)) { return -EFAULT; }
     var t = [256]u8{};
-    let len = ext2.readlink(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }, mut t[..]);
+    let len = link_target(n, mut t[..]);
     if (len < 0) { return len; }
     let c = min_u(len as usize, size);
     for (k in 0..c) { unsafe { *int_to_ptr[u8](buf + k) = t[k]; } }
     return c as i64;
 }
 
-// symlink: on disks only.
+// symlink: on a disk, or in memory.
 fn sys_symlinkat(target: usize, dirfd: usize, path: usize) i64 {
     let tl = user_strlen(target);
     if (tl < 0) { return -EFAULT; }
@@ -5893,9 +7699,11 @@ fn sys_symlinkat(target: usize, dirfd: usize, path: usize) i64 {
     if (find_node_nofollow(buf[..l]) != MAX_NODES) { return -EEXIST; }
     let p = parent_of(buf[..l]);
     if (p < 0) { return p; }
-    if (unsafe { node_fs[p as usize] } == 0) { return -EPERM; }
     var t = [256]u8{};
     for (k in 0..(tl as usize)) { t[k] = unsafe { *int_to_ptr[u8](target + k) }; }
+    if (unsafe { node_fs[p as usize] } == 0) {
+        return if (mem_link(buf[..l], t[..tl as usize]) == MAX_NODES) -ENOSPC else 0;
+    }
     let cut = last_slash(buf[..l]);
     let r = ext2.symlink(unsafe { node_fs[p as usize] } as usize - 1, unsafe { node_ino[p as usize] }, buf[cut + 1..l], t[..tl as usize]);
     return if (r < 0) r else 0;
@@ -5957,6 +7765,9 @@ fn fill_statfs(n: usize, buf: usize) i64 {
             }
             *int_to_ptr[u64](buf + 48) = free_nodes as u64;
             *int_to_ptr[u64](buf + 72) = 4096;
+            // /proc and /sys as procfs and sysfs: what libudev checks for.
+            if (under(n, "/proc")) { *int_to_ptr[u64](buf) = 0x9FA0; }
+            if (under(n, "/sys")) { *int_to_ptr[u64](buf) = 0x62656572; }
         }
         *int_to_ptr[u64](buf + 64) = 255;
     }
@@ -6167,7 +7978,7 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
             *int_to_ptr[u64](at) = (n + 1) as u64;
             *int_to_ptr[u64](at + 8) = next as u64;
             *int_to_ptr[u16](at + 16) = reclen as u16;
-            *int_to_ptr[u8](at + 18) = match (node_kind[n]) { 1 => 8, 2 => 4, 12 => 6, _ => 2 };   // DT_REG, DT_DIR, DT_BLK, DT_CHR
+            *int_to_ptr[u8](at + 18) = match (node_kind[n]) { 1 => 8, 2 => 4, 12 => 6, 13 => 10, 16 => 12, _ => 2 };   // DT_REG, DT_DIR, DT_BLK, DT_LNK, DT_SOCK, DT_CHR
             for (k in 0..name_len) {
                 *int_to_ptr[u8](at + 19 + k) = if (pos < 2) 46 else node_path[PATH_MAX * n + name_start(n) + k];
             }
@@ -6266,6 +8077,7 @@ fn disks_init() {
     blk.init();
     pci.init();
     ide_dma();
+    if (bochs.init()) { _ = add_node("/dev/dri/card0".bytes(), DRM, 0, 0); }
     for (d in 0..blk.count()) { blk_node(d); }                // the IDE disks
     if (ahci.init()) {
         let i = pci.find(0x010601, 0);
@@ -6658,6 +8470,9 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) i64 {
     if (kind == 0) { return -EBADF; }
     if (kind == CONSOLE) { return tty_ioctl(request & 0xFFFFFFFF, arg); }
     if (kind == FB) { return fb_ioctl(request & 0xFFFFFFFF, arg); }
+    if (kind == DRM) { return drm_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
+    if (kind == EVDEV) { return evdev_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
+    if (kind == PTM || kind == PTS) { return pty_ioctl(file_of(fd), kind == PTM, request & 0xFFFFFFFF, arg); }
     return -ENOTTY;
 }
 
@@ -6812,7 +8627,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
     if (len == 0 || len > (1 << 40)) { return -EINVAL; }
     let anonymous = (flags & 0x20) != 0;
     let kind = if (anonymous) 0 else kind_of(fd);
-    if (!anonymous && kind != REG && kind != FB) { return if (kind == 0) -EBADF else -ENODEV; }
+    if (!anonymous && kind != REG && kind != FB && kind != DRM) { return if (kind == 0) -EBADF else -ENODEV; }
     if (!anonymous && (off & (mm.PAGE - 1)) != 0) { return -EINVAL; }
     let size = (len + mm.PAGE - 1) & ~(mm.PAGE - 1);
     if (kind == FB && (off != 0 || size > 0x10000)) { return -EINVAL; }
@@ -6822,6 +8637,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
             if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || size > mm.USER_END - addr) { return -EINVAL; }
             at = addr;
             mm.unmap(root(), at, at + size);
+            shmap_forget(cur.space, at, at + size);
         } else {
             at = s_mmap_next[cur.space];
             s_mmap_next[cur.space] += size + mm.PAGE;       // a gap between mappings
@@ -6830,6 +8646,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
         var pte = mm.USER;
         if ((prot & 2) != 0) { pte |= mm.WRITABLE; }
         if ((prot & 4) == 0) { pte |= mm.NO_EXEC; }
+        if (kind == DRM) { return drm_mmap(at, size, off, pte); }
         if (kind == FB) {
             var p: usize = 0;
             while (p < size) {
@@ -6853,6 +8670,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
                 mm.get_page(pa);
                 p += mm.PAGE;
             }
+            shmap_add(file_of(fd), at, size, off);
             return at as i64;
         }
         if (!mm.map_fresh(root(), at, at + size, pte | (if (map_shared) mm.SHARED else 0))) {   // shared: by a fork too
@@ -6873,7 +8691,151 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
 fn sys_munmap(addr: usize, len: usize) i64 {
     if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || len > mm.USER_END - addr) { return -EINVAL; }
     mm.unmap(root(), addr, addr + len);
+    unsafe { shmap_forget(cur.space, addr, addr + len); }
     return 0;
+}
+
+// Shared mappings of files: their pages are the file's, so what a mapping
+// grows by (mremap) comes from the file too. Each holds its open file, as
+// a descriptor would (a memfd lives on while mapped). The page tables have
+// the rest: no other mapping needs a record.
+let MAX_SHMAPS: usize = 256;
+var sm_space: [256]usize;               // 0: free
+var sm_start: [256]usize;
+var sm_size: [256]usize;
+var sm_off: [256]usize;                 // in the file
+var sm_file: [256]usize;
+
+fn shmap_add(f: usize, at: usize, size: usize, off: usize) {
+    unsafe {
+        for (k in 0..MAX_SHMAPS) {
+            if (sm_space[k] != 0) { continue; }
+            sm_space[k] = cur.space;
+            sm_start[k] = at;
+            sm_size[k] = size;
+            sm_off[k] = off;
+            sm_file[k] = f;
+            f_refs[f] += 1;
+            return;
+        }
+    }
+}
+
+// What of space's shared file mappings is in [from, to) goes.
+fn shmap_forget(space: usize, from: usize, to: usize) {
+    unsafe {
+        for (k in 0..MAX_SHMAPS) {
+            if (sm_space[k] != space) { continue; }
+            let (start, end) = (sm_start[k], sm_start[k] + sm_size[k]);
+            if (to <= start || from >= end) { continue; }
+            if (from <= start && to >= end) {               // all of it
+                sm_space[k] = 0;
+                put_file(sm_file[k]);
+            } else if (from <= start) {                     // its start
+                sm_off[k] += to - start;
+                sm_size[k] = end - to;
+                sm_start[k] = to;
+            } else if (to >= end) {                         // its end
+                sm_size[k] = from - start;
+            }                                               // a hole in it: it stays as it was
+        }
+    }
+}
+
+// The shared file mapping at va of the running process, or NONE.
+fn shmap_at(va: usize) usize {
+    unsafe {
+        for (k in 0..MAX_SHMAPS) {
+            if (sm_space[k] == cur.space && sm_start[k] == va) { return k; }
+        }
+    }
+    return NONE;
+}
+
+// mremap: a mapping shrinks, grows where it is if what follows is free,
+// or (MREMAP_MAYMOVE) moves, its pages with it, to grow elsewhere. What it
+// grows by: the file's pages for a shared file mapping, fresh ones else.
+fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr: usize) i64 {
+    let P = mm.PAGE;
+    if ((old & (P - 1)) != 0 || old >= mm.USER_END || new_len == 0 || (flags & ~(3 as usize)) != 0) { return -EINVAL; }
+    if ((flags & 2) != 0 && (flags & 1) == 0) { return -EINVAL; }   // MREMAP_FIXED needs MREMAP_MAYMOVE
+    let old_size = (old_len + P - 1) & ~(P - 1);
+    let size = (new_len + P - 1) & ~(P - 1);
+    if (old_size > mm.USER_END - old || size > (1 << 40)) { return -EINVAL; }
+    let r = root();
+    let first = mm.lookup(r, old);
+    if ((first & mm.PRESENT) == 0) { return -EFAULT; }
+    let pte = (first & (mm.USER | mm.WRITABLE | mm.NO_EXEC | mm.SHARED | mm.DEVICE)) | mm.PRESENT;
+    let k = shmap_at(old);
+    unsafe {
+        if ((flags & 2) == 0 && size <= old_size) {        // smaller, or the same
+            mm.unmap(r, old + size, old + old_size);
+            shmap_forget(cur.space, old + size, old + old_size);
+            write_cr3(r);
+            return old as i64;
+        }
+        var at = old;
+        var free_after = (flags & 2) == 0 && size <= mm.USER_END - old;
+        var va = old + old_size;
+        while (free_after && va < old + size) {
+            if ((mm.lookup(r, va) & mm.PRESENT) != 0) { free_after = false; }
+            va += P;
+        }
+        if (!free_after) {
+            if ((flags & 1) == 0) { return -ENOMEM; }
+            if ((flags & 2) != 0) {                         // there, what was there gone
+                if ((new_addr & (P - 1)) != 0 || new_addr >= mm.USER_END || size > mm.USER_END - new_addr
+                    || (new_addr < old + old_size && old < new_addr + size)) { return -EINVAL; }
+                at = new_addr;
+                mm.unmap(r, at, at + size);
+                shmap_forget(cur.space, at, at + size);
+            } else {
+                at = s_mmap_next[cur.space];
+                s_mmap_next[cur.space] += size + P;
+            }
+            let keep = min_u(old_size, size);
+            var p: usize = 0;
+            while (p < keep) {                              // the pages move: a reference each, taken and dropped
+                let e = mm.lookup(r, old + p);
+                if ((e & mm.PRESENT) != 0) {
+                    let pa = mm.frame_of(e);
+                    if (!mm.map(r, at + p, pa, (e & ~mm.ADDR) | mm.PRESENT)) {
+                        mm.unmap(r, at, at + p);
+                        return -ENOMEM;
+                    }
+                    if ((e & mm.DEVICE) == 0) { mm.get_page(pa); }
+                }
+                p += P;
+            }
+            mm.unmap(r, old, old + old_size);
+            if (k != NONE) { sm_start[k] = at; }
+        } else if (at + size + P > s_mmap_next[cur.space]) {   // mmap hands out what follows no more
+            s_mmap_next[cur.space] = at + size + P;
+        }
+        if (size > old_size) {
+            if (k != NONE) {
+                let n = f_node[sm_file[k]];
+                var p = old_size;
+                while (p < size) {
+                    let pa = own_page(n, (sm_off[k] + p) / P);
+                    if (pa == 0 || !mm.map(r, at + p, pa, pte)) {
+                        mm.unmap(r, at + old_size, at + p);
+                        write_cr3(r);
+                        return -ENOMEM;
+                    }
+                    mm.get_page(pa);
+                    p += P;
+                }
+            } else if ((pte & mm.DEVICE) != 0 || !mm.map_fresh(r, at + old_size, at + size, pte)) {
+                mm.unmap(r, at + old_size, at + size);
+                write_cr3(r);
+                return -ENOMEM;
+            }
+        }
+        if (k != NONE) { sm_size[k] = size; }
+        write_cr3(r);
+        return at as i64;
+    }
 }
 
 // Pages get the protection asked for; pages not there yet come, fresh,
@@ -7551,7 +9513,9 @@ fn kmain(info_phys: usize) {
     read_modules(info_phys);
     unsafe {
         console = add_node("/dev/console".bytes(), CONSOLE, 0, 0);
-        _ = add_node("/dev/tty".bytes(), CONSOLE, 0, 0);
+        tty_node = add_node("/dev/tty".bytes(), CONSOLE, 0, 0);
+        _ = add_node("/dev/ptmx".bytes(), PTM, 0, 0);
+        _ = add_node("/dev/pts".bytes(), DIR, 0, 0);
         _ = add_node("/dev/null".bytes(), NULL, 0, 0);
         _ = add_node("/dev/fb0".bytes(), FB, 0xA0000, 0xA0000 + 64000);
         _ = add_node("/dev/zero".bytes(), ZERO, 0, 0);
@@ -7574,10 +9538,21 @@ fn kmain(info_phys: usize) {
     }
     timer_init();
     apic_init();
+    if (mouse_init()) {
+        if (unsafe { ioapic }) {
+            _ = apic.route_isa(12, 44);
+        } else {
+            unsafe {
+                outb(0x21, inb(0x21) & 0xFB);               // the cascade
+                outb(0xA1, inb(0xA1) & 0xEF);               // IRQ 12
+            }
+        }
+    }
     if (!check_clock()) { say("clock: the tick conversion is wrong\n"); }
     rtc_init();
     ext2.set_now(wall_seconds() as u32);
     disks_init();
+    sysfs_init();
     say_memory();                                           // what is free once the drivers have theirs
     if (unsafe { init_len } == 0) {
         for (b in "/bin/sh".bytes()) {

@@ -70,6 +70,28 @@ for f in compat/accessx compat/basic compat/caps compat/complete compat/iso9995 
     cp -L "/usr/share/X11/xkb/$f" "$root/usr/share/X11/xkb/$f"
 done
 
+# libinput's device quirks, from this machine.
+mkdir -p "$root/usr/share/libinput"
+cp -L /usr/share/libinput/*.quirks "$root/usr/share/libinput/"
+
+# Fonts for weston-terminal and the desktop shell's panel: DejaVu, from
+# this machine (fonts-dejavu), and fontconfig told where they are.
+mkdir -p "$root/usr/share/fonts/dejavu" "$root/etc/fonts" "$root/var/cache/fontconfig"
+for f in DejaVuSans DejaVuSans-Bold DejaVuSansMono DejaVuSansMono-Bold; do
+    cp -L "/usr/share/fonts/truetype/dejavu/$f.ttf" "$root/usr/share/fonts/dejavu/"
+done
+cat > "$root/etc/fonts/fonts.conf" <<'XML'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/fonts</dir>
+  <cachedir>/var/cache/fontconfig</cachedir>
+  <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>
+  <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
+  <alias><family>serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
+</fontconfig>
+XML
+
 # Launchers in /bin, the only directory on the kernel's PATH (busybox's
 # ash runs them).
 cat > "$root/bin/weston-headless" <<'SH'
@@ -80,13 +102,31 @@ chmod 700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0 PATH=/bin:/usr/bin
 exec /usr/bin/weston --backend=headless --renderer=pixman --shell=kiosk --socket=wayland-0 "$@"
 SH
+cat > "$root/bin/weston-drm" <<'SH'
+#!/bin/ash
+# Weston on the screen: the Bochs display as /dev/dri/card0, libseat
+# opening devices itself (no seatd or logind).
+mkdir -p /run/user/0
+chmod 700 /run/user/0
+export XDG_RUNTIME_DIR=/run/user/0 LIBSEAT_BACKEND=noop PATH=/bin:/usr/bin SHELL=/bin/ash HOME=/root
+exec /usr/bin/weston --backend=drm --renderer=pixman --shell=kiosk --socket=wayland-0 --continue-without-input "$@"
+SH
+cat > "$root/bin/weston-desktop" <<'SH'
+#!/bin/ash
+# Weston on the screen with its desktop shell: a panel (a terminal to
+# start, a clock), windows to move and resize.
+mkdir -p /run/user/0
+chmod 700 /run/user/0
+export XDG_RUNTIME_DIR=/run/user/0 LIBSEAT_BACKEND=noop PATH=/bin:/usr/bin SHELL=/bin/ash HOME=/root
+exec /usr/bin/weston --backend=drm --renderer=pixman --shell=desktop --socket=wayland-0 --continue-without-input "$@"
+SH
 cat > "$root/bin/wl" <<'SH'
 #!/bin/ash
 # A Wayland client of /usr/bin, for the compositor on wayland-0: wl weston-simple-shm
-export XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-0 PATH=/bin:/usr/bin
+export XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-0 PATH=/bin:/usr/bin SHELL=/bin/ash HOME=/root
 p=$1
 shift
 exec "/usr/bin/$p" "$@"
 SH
-chmod +x "$root/bin/weston-headless" "$root/bin/wl"
+chmod +x "$root/bin/weston-headless" "$root/bin/weston-drm" "$root/bin/weston-desktop" "$root/bin/wl"
 echo "weston: $(find "$root/usr" -type f | wc -l) files, $(du -sh "$root" | cut -f1) in the tree"

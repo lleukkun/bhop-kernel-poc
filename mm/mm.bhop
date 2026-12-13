@@ -36,7 +36,7 @@ pub let NO_EXEC: u64 = 0x8000000000000000;
 pub let DEVICE: u64 = 0x200;            // available to software: device memory, not ours to free
 pub let SHARED: u64 = 0x400;            // available to software: a page with other owners (get_page)
 let UNCACHED: u64 = 0x18;               // PCD and PWT: every access goes to the device
-let ADDR: u64 = 0x000FFFFFFFFFF000;
+pub let ADDR: u64 = 0x000FFFFFFFFFF000;
 
 // A physical page.
 struct Frame: Plain {

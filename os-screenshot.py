@@ -8,7 +8,9 @@ waiting for the prompt, and saves the screen as build/NAME.png; one
 `raw:TEXT` types TEXT and Enter without waiting for bsh's prompt (for
 zsh, say), then waits a second and a half; \\xNN in TEXT is that byte
 (\\x1a is Ctrl-Z), and a TEXT that ends in a control character gets no
-Enter."""
+Enter. `mon:COMMAND` gives QEMU's monitor COMMAND (sendkey a,
+mouse_move 10 5, mouse_button 1: input as a keyboard and a mouse would
+give it). What came over the serial port is saved as build/os-serial.txt."""
 import os
 import re
 import socket
@@ -114,6 +116,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 serial.sendall(text if text[-1:] < b' ' else text + b'\r')   # \x1a, say: as it is
                 time.sleep(1.5)
                 continue
+            if c.startswith('mon:'):                # a QEMU monitor command: sendkey a, mouse_move 5 5
+                monitor.sendall(c[4:].encode() + b'\n')
+                read_until(monitor, b'(qemu) ')
+                time.sleep(0.3)
+                continue
             if c.startswith('shot:'):
                 _, seconds, name = c.split(':', 2)
                 time.sleep(float(seconds))
@@ -127,6 +134,8 @@ with tempfile.TemporaryDirectory() as tmp:
             drain.prompt()
         time.sleep(0.2)
         shot('os-screen')
+        with drain.cond:
+            open(os.path.join(here, 'build', 'os-serial.txt'), 'wb').write(drain.buf)
         monitor.sendall(b'quit\n')
         qemu.wait(timeout=10)
     finally:
