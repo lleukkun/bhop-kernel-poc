@@ -2641,23 +2641,27 @@ fn signal_pgrp(pgid: usize, sig: usize) bool {
 // doesn't block ends it; drops the pending signals that do nothing.
 fn check_signals() {
     let me = unsafe { current };
-    if (unsafe { t_killed[me] }) { exit_thread(); }
-    wait_while_stopped();
-    if (unsafe { t_killed[me] }) { exit_thread(); }
-    let pending = unsafe { t_pending[me] & ~(t_blocked[me] & ~unblockable()) };
-    if (pending == 0) { return; }
-    for (sig in (1 as usize)..65) {
-        if ((pending & bit(sig)) == 0) { continue; }
-        let h = handler_of(me, sig);
-        if (sig != 9 && (h == 1 || (h == 0 && default_ignores(sig)))) {
-            unsafe { t_pending[me] &= ~bit(sig); }
-        } else if (sig != 9 && h == 0 && is_stop(sig)) {
-            unsafe { t_pending[me] &= ~bit(sig); }
-            stop_process(sig);
-            wait_while_stopped();
-            if (unsafe { t_killed[me] }) { exit_thread(); }
-        } else if (h == 0 || sig == 9) {
-            do_exit(SIGNALLED + sig as i64);
+    var again = true;
+    while (again) {                                         // after a stop, what came meanwhile
+        again = false;
+        if (unsafe { t_killed[me] }) { exit_thread(); }
+        wait_while_stopped();
+        if (unsafe { t_killed[me] }) { exit_thread(); }
+        let pending = unsafe { t_pending[me] & ~(t_blocked[me] & ~unblockable()) };
+        if (pending == 0) { return; }
+        for (sig in (1 as usize)..65) {
+            if ((pending & bit(sig)) == 0) { continue; }
+            let h = handler_of(me, sig);
+            if (sig != 9 && (h == 1 || (h == 0 && default_ignores(sig)))) {
+                unsafe { t_pending[me] &= ~bit(sig); }
+            } else if (sig != 9 && h == 0 && is_stop(sig)) {
+                unsafe { t_pending[me] &= ~bit(sig); }
+                stop_process(sig);
+                again = true;
+                break;
+            } else if (h == 0 || sig == 9) {
+                do_exit(SIGNALLED + sig as i64);
+            }
         }
     }
 }
@@ -2759,6 +2763,7 @@ fn deliver(c: mut UCtx, fx: usize, nr: u64, restarting: bool) bool {
     let slot = unsafe { cur.sighand } * 64 + sig - 1;
     let (handler, flags, restorer, mask) = unsafe { (sh_handler[slot], sh_flags[slot], sh_restorer[slot], sh_mask[slot]) };
     unsafe { t_pending[me] &= ~bit(sig); }
+    if (handler <= 1) { return false; }                     // check_signals deals with those; never a jump to 0
     if (restarting) {
         if ((flags & SA_RESTART) != 0) {
             c.rip -= 2;

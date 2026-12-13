@@ -167,6 +167,8 @@ option). `os-zsh-test.sh` boots into zsh and checks a session of it.
 
 ![zsh on BunnyHopper OS, on the VGA screen](docs/os-zsh.png)
 
+![zsh: colours, a script with #!, files in /tmp, a background job](docs/os-zsh-session.png)
+
 ![bsh, the shell in BunnyHopper, on BunnyHopper OS](docs/os-screen.png)
 
 ![fbbunny: the bunny from a user-mode program, through /dev/fb0](docs/os-fb.png)

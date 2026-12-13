@@ -6,8 +6,11 @@ ends with fbbunny, the bunny on /dev/fb0, caught mid-hop as
 build/os-fb.png. A command `shot:SECONDS:NAME` waits that long, without
 waiting for the prompt, and saves the screen as build/NAME.png; one
 `raw:TEXT` types TEXT and Enter without waiting for bsh's prompt (for
-zsh, say), then waits a second and a half."""
+zsh, say), then waits a second and a half; \\xNN in TEXT is that byte
+(\\x1a is Ctrl-Z), and a TEXT that ends in a control character gets no
+Enter."""
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -107,7 +110,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 if waiting:
                     drain.prompt()
                     waiting = False
-                serial.sendall(c[4:].encode() + b'\r')
+                text = re.sub(rb'\\x([0-9a-fA-F]{2})', lambda m: bytes([int(m[1], 16)]), c[4:].encode())
+                serial.sendall(text if text[-1:] < b' ' else text + b'\r')   # \x1a, say: as it is
                 time.sleep(1.5)
                 continue
             if c.startswith('shot:'):
