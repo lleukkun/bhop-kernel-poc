@@ -228,12 +228,15 @@ each is read from the disk when it is first used, up to 32 pages after
 it in the same disk command (read-ahead), so `read`, `write`, `mmap` and
 `execve` work on it as on the others, and programs start without being
 read whole. The pages stay when the file is closed, for the next to open
-it or start it; when free memory falls below a sixteenth of it, whole
-files go, least recently used first, files nothing has open or mapped
-and whose changes are on the disk, until twice that is free (a page a
-process has mapped stays mapped all the same). `Cached` in
-`/proc/meminfo` counts them, and `mem` in the kernel monitor lets them go
-before it counts. The changed pages go back to
+it or start it; when free memory falls below a sixteenth of it, pages go
+until twice that is free, least recently used first as a clock tells it
+(each page has a used bit, set when it is read and cleared as the clock
+goes past; a page read ahead and never read goes at the first pass).
+Only pages that haven't changed and that no process has mapped go, of
+open files as well as closed ones, so one file bigger than memory can be
+read through (both `libxul.so`, 189 MB, and `omni.ja` held open and read
+twice in 106 MB). `Cached` in `/proc/meminfo` counts them, and `mem` in
+the kernel monitor lets them go before it counts. The changed pages go back to
 the disk at its last close, at `fsync`, `sync` and `umount`, then its
 size (a file cut short and grown again reads as zeros where it grew, on
 the disk too). Directories change on the disk at once. Metadata goes

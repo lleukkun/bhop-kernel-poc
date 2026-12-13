@@ -7592,7 +7592,7 @@ fn max_bytes() usize { return pages.max() * mm.PAGE; }
 // Gives file n a page of its own at idx, with its bytes from the source
 // (zeros past node_valid): its physical address, or 0.
 fn fill_page(n: usize, idx: usize) usize {
-    reclaim_if_low(n);
+    reclaim_if_low(MAX_NODES);              // its own pages too: one big file may fill memory
     unsafe {
         if (node_map[n] == 0) {
             node_map[n] = pages.new();
@@ -7654,7 +7654,8 @@ fn read_ahead(n: usize, idx: usize) usize {
         mm.zero(base + len, w * mm.PAGE - len);             // past the end of what the disk has
         for (j in 0..got) {
             let pa = base + j * mm.PAGE;
-            if (j >= w || !pages.set(node_map[n], idx + j, pa)) {
+            let used = if (j == 0) pages.USED else 0;          // the rest go first unless read
+            if (j >= w || !pages.set(node_map[n], idx + j, pa | used)) {
                 mm.put_page(pa);
                 if (j == 0) { return 0; }
             }
@@ -7668,12 +7669,19 @@ fn read_ahead(n: usize, idx: usize) usize {
 // Disk files' pages stay in the page cache when nothing has them open any
 // more, for the next to open them (each process starting Firefox maps the
 // same 126 MiB of libxul.so). When free memory runs below a sixteenth of
-// it (or 4 MiB), whole files go, least recently read or closed first,
-// until twice that is free: files nothing has open, a mapping included,
-// with no changes the disk lacks. A page a process has mapped stays
-// mapped all the same; only the cache forgets it.
+// it (or 4 MiB), pages go until twice that is free, the least recently
+// used first, as near as a clock tells: it goes round the disk files'
+// pages, and takes one that hasn't been read since it last went past
+// (USED), clearing USED of those that have. Pages read ahead and never
+// read go at its first pass. It takes only pages that haven't changed, of
+// files with no changes the disk lacks, and that no mapping has (they
+// would free nothing): a page of an open file as well as a closed one's.
+// A closed file left with no pages loses its tree too.
 var node_used: [4096]u64;               // when its pages were last read in, or it was last closed
 var rc_open: [4096]bool;                // reclaim's: whether something has the node open
+var rc_node: usize = 1;                 // the clock's hand: the node and page it goes on from
+var rc_idx: usize;
+var rc_hold: usize;                     // above 0: no reclaim, while the kernel has a cache page in hand
 
 fn cache_low() usize {
     let t = mm.total_page_count() / 16;
@@ -7684,29 +7692,38 @@ fn reclaim_if_low(skip: usize) {
     if (mm.free_page_count() < cache_low()) { _ = reclaim(2 * cache_low(), skip); }
 }
 
-// Lets cached files go, as above, until want pages are free or none is
-// left to go; never skip's: how many pages came free.
+// Lets cached pages go, as above, until want pages are free or the clock
+// has gone round twice (once to clear USED, once to take); never skip's
+// (MAX_NODES: any file's): how many pages came free.
 fn reclaim(want: usize, skip: usize) usize {
     let before = mm.free_page_count();
-    if (before >= want) { return 0; }
+    if (before >= want || unsafe { rc_hold } > 0) { return 0; }
     unsafe {
         for (n in 0..node_count) { rc_open[n] = false; }
         for (f in 0..MAX_FILES) {
             if (f_refs[f] > 0 && (f_kind[f] == REG || f_kind[f] == DIR) && f_node[f] < MAX_NODES) { rc_open[f_node[f]] = true; }
         }
-        while (mm.free_page_count() < want) {
-            var best = MAX_NODES;
-            var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
-            for (n in (1 as usize)..node_count) {
-                if (n == skip || rc_open[n] || node_fs[n] == 0 || node_map[n] == 0 || node_dirty[n] || node_kind[n] != REG) { continue; }
-                if (node_used[n] < oldest) {
-                    oldest = node_used[n];
-                    best = n;
+        var steps: usize = 0;
+        while (mm.free_page_count() < want && steps <= 2 * node_count) {
+            if (rc_node == 0 || rc_node >= node_count) {
+                rc_node = 1;
+                rc_idx = 0;
+            }
+            let n = rc_node;
+            if (n != skip && node_fs[n] != 0 && node_map[n] != 0 && !node_dirty[n] && node_kind[n] == REG) {
+                let (_, next) = pages.sweep(node_map[n], rc_idx, want - mm.free_page_count());
+                if (next < pages.max()) {
+                    rc_idx = next;                          // enough: on from here next time
+                    break;
+                }
+                if (!rc_open[n] && pages.empty(node_map[n])) {
+                    pages.free_all(node_map[n]);
+                    node_map[n] = 0;
                 }
             }
-            if (best == MAX_NODES) { break; }
-            pages.free_all(node_map[best]);
-            node_map[best] = 0;
+            rc_node += 1;
+            rc_idx = 0;
+            steps += 1;
         }
     }
     return mm.free_page_count() - before;
@@ -7727,7 +7744,10 @@ fn cached_pages() usize {
 fn file_page(n: usize, idx: usize) usize {
     unsafe {
         let e = pages.get(node_map[n], idx);
-        if (e != 0) { return pages.frame(e); }
+        if (e != 0) {
+            if ((e & pages.USED) == 0) { _ = pages.set(node_map[n], idx, e | pages.USED); }
+            return pages.frame(e);
+        }
         let pos = idx * mm.PAGE;
         if (pos >= node_valid[n]) { return 0; }
         if (node_fs[n] == 0 && (pos + mm.PAGE <= node_valid[n] || node_bytes[n] <= node_valid[n])) {
@@ -10251,10 +10271,12 @@ fn kexception(frame: usize) {
         if (from_user) {
             lock_take();
             reclaim_if_low(MAX_NODES);
+        } else {
+            unsafe { rc_hold += 1; }
         }
         let done = if ((error & 1) == 0) mm.fault_in(unsafe { root() }, va) || file_fault(va)
                    else (error & 2) != 0 && mm.break_cow(unsafe { root() }, va);
-        if (from_user) { lock_drop(); }
+        if (from_user) { lock_drop(); } else { unsafe { rc_hold -= 1; } }
         if (done) { return; }
     }
     if (vector == 14 && from_user && unsafe { root() } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
@@ -10316,6 +10338,7 @@ fn same_bytes(a: []u8, bb: []u8) bool {
 // What memory is free, the page cache let go first (what it can), so that
 // what isn't free is what programs and open files hold.
 fn say_memory() {
+    unsafe { rc_idx = 0; }                                  // two whole rounds: everything it can
     _ = reclaim(mm.total_page_count(), MAX_NODES);
     let free = mm.free_page_count();
     say("memory: ");

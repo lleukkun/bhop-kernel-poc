@@ -1,7 +1,8 @@
 // The pages of a file in memory: a tree of two levels, a root page of
 // entries, each the physical address of a page of more entries, each the
 // physical address of a page of the file, with DIRTY in its low bit when
-// it has changed since it was last written to the disk. 0 is a page that
+// it has changed since it was last written to the disk, and USED when it
+// has been read since the page cache's clock last went past it. 0 is a page that
 // isn't there: a hole, or one not read yet. An entry is 8 bytes, so a page
 // holds mm.PAGE / 8 of them: with 4 KiB pages 512, and 512 * 512 pages, a
 // file of up to 1 GiB; with 16 KiB pages 2048, a file of up to 64 GiB.
@@ -10,6 +11,7 @@
 import "mm";
 
 pub let DIRTY: usize = 1;
+pub let USED: usize = 2;
 
 fn fan() usize { return mm.PAGE / 8; }
 
@@ -76,6 +78,54 @@ pub fn free_from(root: usize, idx: usize) {
             set_entry(root, j, 0);
         }
     }
+}
+
+// The page cache's clock, from page idx on, until want pages are freed:
+// a page that hasn't changed loses USED if it has it (a second chance),
+// or else, if the tree is its only owner (no mapping has it), is freed;
+// a page of entries left empty goes too. (How many pages were freed,
+// the index to go on from: max() when it got to the end.)
+pub fn sweep(root: usize, idx: usize, want: usize) (usize, usize) {
+    if (root == 0) { return (0, max()); }
+    var freed: usize = 0;
+    var first = idx % fan();
+    for (j in (idx / fan())..fan()) {
+        let leaf = entry(root, j);
+        if (leaf != 0) {
+            var left = false;
+            for (k in 0..fan()) {
+                let e = entry(leaf, k);
+                if (e == 0) { continue; }
+                if (k < first || (e & DIRTY) != 0 || mm.page_refs(frame(e)) != 1) {
+                    left = true;
+                } else if ((e & USED) != 0) {
+                    set_entry(leaf, k, e & ~USED);
+                    left = true;
+                } else {
+                    mm.put_page(frame(e));
+                    set_entry(leaf, k, 0);
+                    freed += 1;
+                    if (freed >= want) { return (freed, j * fan() + k + 1); }
+                }
+            }
+            if (!left) {
+                mm.free_pages(leaf, 0);
+                set_entry(root, j, 0);
+                freed += 1;
+            }
+        }
+        first = 0;
+    }
+    return (freed, max());
+}
+
+// Whether the tree has no pages.
+pub fn empty(root: usize) bool {
+    if (root == 0) { return true; }
+    for (j in 0..fan()) {
+        if (entry(root, j) != 0) { return false; }
+    }
+    return true;
 }
 
 // Frees every page and the tree.
