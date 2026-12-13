@@ -8,6 +8,8 @@
 // (arm64) through ECAM, memory where every function's 4 KiB of
 // configuration space is mapped, which those two would use instead.
 
+import "mm";
+
 extern fn outl(port: u16, value: u32);
 extern fn inl(port: u16) u32;
 
@@ -102,6 +104,59 @@ pub fn bar(i: usize, k: usize) (usize, usize, bool) {
 // Lets device i answer at its memory regions and reach memory itself (DMA).
 pub fn enable(i: usize) {
     write32(i, 4, (read32(i, 4) & 0xFFFF) | 0x6);         // memory space, bus master
+}
+
+// The capability id of device i, if it has one: its offset, or 0.
+fn capability(i: usize, id: usize) usize {
+    if ((read32(i, 4) & 0x100000) == 0) { return 0; }      // no capability list
+    var at = (read32(i, 0x34) & 0xFC) as usize;
+    var n: usize = 0;
+    while (at != 0 && n < 48) {
+        let h = read32(i, at);
+        if ((h & 0xFF) as usize == id) { return at; }
+        at = ((h >> 8) & 0xFC) as usize;
+        n += 1;
+    }
+    return 0;
+}
+
+// Makes device i interrupt by writing data to address (MSI, or the first
+// entry of MSI-X), its pin's interrupt off: whether it can. The address
+// and data are the machine's: what its interrupt controller takes.
+pub fn enable_msi(i: usize, address: usize, data: u32) bool {
+    let m = capability(i, 0x05);
+    if (m != 0) {
+        let control = read32(i, m) >> 16;
+        write32(i, m + 4, (address & 0xFFFFFFFF) as u32);
+        if ((control & 0x80) != 0) {                        // 64-bit addresses
+            write32(i, m + 8, (address >> 32) as u32);
+            write32(i, m + 12, data);
+        } else {
+            write32(i, m + 8, data);
+        }
+        let on = (control & ~(0x70 as u32)) | 1;            // one message, enabled
+        write32(i, m, (read32(i, m) & 0xFFFF) | (on << 16));
+        write32(i, 4, read32(i, 4) | 0x400);                // INTx off
+        return true;
+    }
+    let x = capability(i, 0x11);
+    if (x == 0) { return false; }
+    let t = read32(i, x + 4) as usize;
+    let (addr, size, io) = bar(i, t & 7);
+    if (io || size == 0) { return false; }
+    let table = mm.map_device(addr, size);
+    if (table == 0) { return false; }
+    let e = table + (t & ~(7 as usize));
+    unsafe {
+        volatile_store(int_to_ptr[u32](e), (address & 0xFFFFFFFF) as u32);
+        volatile_store(int_to_ptr[u32](e + 4), (address >> 32) as u32);
+        volatile_store(int_to_ptr[u32](e + 8), data);
+        volatile_store(int_to_ptr[u32](e + 12), 0);         // not masked
+    }
+    let control = (read32(i, x) >> 16) & ~(0x4000 as u32);  // the function not masked
+    write32(i, x, (read32(i, x) & 0xFFFF) | ((control | 0x8000) << 16));
+    write32(i, 4, read32(i, 4) | 0x400);
+    return true;
 }
 
 // ---- finding them -------------------------------------------------------------------

@@ -11,6 +11,8 @@ import "mm";
 import "pci";
 import "clock";
 
+extern fn io_sleep(until: u64);         // the kernel's: until an interrupt, or then
+
 fn r32(a: usize) u32 { unsafe { return volatile_load(int_to_ptr[u32](a)); } }
 fn w32(a: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u32](a), (v & 0xFFFFFFFF) as u32); } }
 fn set32(pa: usize, v: usize) { w32(mm.DIRECT + pa, v); }
@@ -24,15 +26,19 @@ fn m16(pa: usize) usize { unsafe { return volatile_load(int_to_ptr[u16](mm.DIREC
 fn min_u(a: usize, b: usize) usize { return if (a < b) a else b; }
 
 pub let MAX: usize = 8;                 // disks
-let CHUNK: usize = 128;                 // sectors in a command: 64 KiB
+let CHUNK: usize = 0x10000;             // bytes in a command
 
 var abar: usize;
 var slots: usize;                       // command slots the controller has
 var ncq_hba: bool;
 var d_port: [8]usize;                   // the port's registers, mapped
+var d_index: [8]usize;                  // the port's number
+var d_events: [8]usize;                 // its interrupt status, as the interrupt took it
+var irq: bool;
 var d_list: [8]usize;                   // physical: the command list (1 KiB), then the received FISes
 var d_tables: [8]usize;                 // physical: two pages of 32 command tables, 256 bytes each
-var d_sectors: [8]u64;
+var d_sectors: [8]u64;                  // in 512-byte sectors
+var d_bsize: [8]usize;                  // its logical sector size
 var d_depth: [8]usize;                  // commands at once: 1 without NCQ
 var d_most: [8]usize;                   // the most commands it has been given at once
 var d_model: [320]u8;                   // 40 bytes each
@@ -40,6 +46,7 @@ var d_count: usize;
 
 pub fn count() usize { return unsafe { d_count }; }
 pub fn sectors(u: usize) u64 { return unsafe { d_sectors[u] }; }
+pub fn block_size(u: usize) usize { return unsafe { d_bsize[u] }; }
 pub fn queue_depth(u: usize) usize { return unsafe { d_depth[u] }; }
 pub fn most_queued(u: usize) usize { return unsafe { d_most[u] }; }
 
@@ -96,20 +103,53 @@ fn wait(u: usize, mask: usize, queued: bool) bool {
     let p = unsafe { d_port[u] };
     let until = clock.ns() + 5000000000;
     while (clock.ns() < until) {
-        let status = r32(p + 0x10) as usize;
+        let status = r32(p + 0x10) as usize | unsafe { d_events[u] };
         if ((status & 0x40000000) != 0 || (r32(p + 0x20) & 1) != 0) {   // a task file error
             w32(p + 0x10, status);
+            unsafe { d_events[u] = 0; }
             recover(u);
             return false;
         }
         let busy = (r32(p + 0x38) as usize | (if (queued) r32(p + 0x34) as usize else 0)) & mask;
         if (busy == 0) {
             w32(p + 0x10, status);
+            unsafe { d_events[u] = 0; }
             return true;
         }
+        if (unsafe { irq }) { unsafe { io_sleep(until); } }
     }
     recover(u);
     return false;
+}
+
+// From then on the disks interrupt (the controller's MSI set up by the
+// kernel), and requests sleep while they wait.
+pub fn enable_interrupts() {
+    let a = unsafe { abar };
+    for (u in 0..count_disks()) {
+        let p = unsafe { d_port[u] };
+        w32(p + 0x10, 0xFFFFFFFF);
+        w32(p + 0x14, 0x7800000F);                          // errors, D2H, PIO setup, DMA setup, set device bits
+    }
+    w32(a + 8, 0xFFFFFFFF);
+    w32(a + 4, r32(a + 4) as usize | 2);                    // GHC: IE
+    unsafe { irq = true; }
+}
+
+// The controller's interrupt: each port's status kept for what waits on
+// it, and cleared, so that the next comes.
+pub fn interrupt() {
+    let a = unsafe { abar };
+    if (a == 0) { return; }
+    let ports = r32(a + 8) as usize;
+    for (u in 0..count_disks()) {
+        if ((ports & ((1 as usize) << unsafe { d_index[u] })) == 0) { continue; }
+        let p = unsafe { d_port[u] };
+        let status = r32(p + 0x10) as usize;
+        unsafe { d_events[u] |= status; }
+        w32(p + 0x10, status);
+    }
+    w32(a + 8, ports);
 }
 
 // After an error: the port stopped and started again, which clears what
@@ -148,16 +188,18 @@ fn command(u: usize, cmd: usize, lba: u64, cnt: usize, pa: usize, len: usize, wr
     return wait(u, 1, false);
 }
 
-// count sectors from sector lba of disk u to or from physical memory at
-// pa: whether it worked.
+// count of disk u's logical sectors from lba to or from physical memory
+// at pa: whether it worked.
 pub fn io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
     if (u >= count_disks()) { return false; }
     let p = unsafe { d_port[u] };
+    let bs = unsafe { d_bsize[u] };
+    let per = CHUNK / bs;                                   // sectors in a command
     var done: usize = 0;
     while (done < count) {
         if (unsafe { d_depth[u] } == 1) {
-            let n = min_u(count - done, CHUNK);
-            if (!command(u, if (write) 0x35 else 0x25, lba + done as u64, n, pa + 512 * done, 512 * n, write)) { return false; }
+            let n = min_u(count - done, per);
+            if (!command(u, if (write) 0x35 else 0x25, lba + done as u64, n, pa + bs * done, bs * n, write)) { return false; }
             done += n;
             continue;
         }
@@ -165,8 +207,8 @@ pub fn io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
         var mask: usize = 0;
         var tag: usize = 0;
         while (done < count && tag < unsafe { d_depth[u] }) {
-            let n = min_u(count - done, CHUNK);
-            prepare(u, tag, if (write) 0x61 else 0x60, n, lba + done as u64, tag << 3, pa + 512 * done, 512 * n, write);
+            let n = min_u(count - done, per);
+            prepare(u, tag, if (write) 0x61 else 0x60, n, lba + done as u64, tag << 3, pa + bs * done, bs * n, write);
             mask |= (1 as usize) << tag;
             done += n;
             tag += 1;
@@ -189,7 +231,7 @@ pub fn flush(u: usize) bool {
 
 // ---- finding them -------------------------------------------------------------------
 
-fn add_port(p: usize) {
+fn add_port(p: usize, k: usize) {
     unsafe {
         if (d_count == MAX) { return; }
     }
@@ -204,6 +246,7 @@ fn add_port(p: usize) {
     let u = unsafe { d_count };
     unsafe {
         d_port[u] = p;
+        d_index[u] = k;
         d_list[u] = list;
         d_tables[u] = tables;
     }
@@ -228,6 +271,16 @@ fn add_port(p: usize) {
             d_model[40 * u + 2 * k + 1] = (w & 0xFF) as u8;
         }
     }
+    // Words 106, 117 and 118: the logical sector size, if not 512 bytes.
+    var bs: usize = 512;
+    let w106 = m16(id + 212);
+    if ((w106 & 0xC000) == 0x4000 && (w106 & 0x1000) != 0) {
+        bs = 2 * (m16(id + 234) | (m16(id + 236) << 16));
+    }
+    if (bs < 512 || bs > mm.PAGE || (bs & (bs - 1)) != 0) {
+        mm.free_pages(id, 0);
+        return;
+    }
     var depth: usize = 1;
     if (unsafe { ncq_hba } && (m16(id + 152) & 0x100) != 0) {   // word 76 bit 8: NCQ
         depth = min_u((m16(id + 150) & 31) + 1, min_u(unsafe { slots }, 32));   // word 75: depth - 1
@@ -235,7 +288,8 @@ fn add_port(p: usize) {
     mm.free_pages(id, 0);
     if (n == 0) { return; }
     unsafe {
-        d_sectors[u] = n;
+        d_sectors[u] = n * (bs / 512) as u64;
+        d_bsize[u] = bs;
         d_depth[u] = depth;
         d_most[u] = 0;
         d_count = u + 1;
@@ -260,7 +314,7 @@ pub fn init() bool {
     }
     let pi = r32(a + 0x0C) as usize;
     for (k in 0..(32 as usize)) {
-        if ((pi & ((1 as usize) << k)) != 0) { add_port(a + 0x100 + 0x80 * k); }
+        if ((pi & ((1 as usize) << k)) != 0) { add_port(a + 0x100 + 0x80 * k, k); }
     }
     return true;
 }

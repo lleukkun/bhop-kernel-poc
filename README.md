@@ -205,6 +205,25 @@ an MBR and one with a GPT, uses them from zsh (with a write that fails on
 purpose, through QEMU's `blkdebug`), and then checks them with `e2fsck`
 and `debugfs`.
 
+### Interrupts and waiting for disks
+
+The xHCI and AHCI controllers interrupt by MSI (or MSI-X), which
+`pci.enable_msi` sets up with an address and data the kernel gives it:
+here the local APIC's, which is enabled with the 8259's timer and
+keyboard still coming through it (virtual wire). A request to a disk
+sleeps, `io_sleep`, until its interrupt wakes it, and other tasks run
+meanwhile; without MSI the drivers poll. The USB keyboard's reports come
+by interrupt too. The kernel monitor's `disks` counts the interrupts.
+
+Kernel code runs with interrupts off and tasks switch only where they
+block, so a task waiting for its disk in the middle of, say, writing a
+file must keep others out of the file system: a task in the kernel holds
+one lock, from its system call or exception until it goes back to its
+program, and gives it up when it blocks for anything but its disk (a
+pipe, a child, a signal, its time slice), taking it again when it runs.
+Interrupts do what they are for before the lock: a disk's interrupt may
+be what the lock's holder waits for.
+
 ### SATA
 
 `ahci/` drives the disks on an AHCI controller by DMA: each port with a
@@ -236,10 +255,16 @@ waits for them). Two kinds of device are driven:
 - mass storage (USB sticks), bulk-only transport with SCSI commands
   (INQUIRY, READ CAPACITY, READ and WRITE (10), SYNCHRONIZE CACHE): each
   is a block device, `/dev/sda`, with its MBR or GPT partitions, which
-  ext2 mounts like any other.
+  ext2 mounts like any other. Sticks with 4 KiB sectors work too: `blk/`
+  counts in 512-byte sectors for everything above it and in the disk's
+  own blocks for its driver, reads partition tables in those, and goes
+  through a buffer, reading the blocks around and writing them back, for
+  what isn't on whole blocks (ext2's superblock, file systems of 1 KiB
+  blocks). The AHCI driver takes a disk's sector size from IDENTIFY as
+  well, but QEMU's SATA disks have only 512-byte sectors to try it on.
 
 `USB=1 ./os-run.sh` adds QEMU's xHCI controller and USB keyboard,
-`USBDISK=FILE` a USB stick. `os-usb-test.sh` copies megabytes to a stick
+`USBDISK=FILE` a USB stick, `USBBS=4096` with 4 KiB sectors. `os-usb-test.sh` copies megabytes to a stick
 and back and checks it with `e2fsck`; `os-keys-test.py` types on the USB
 keyboard too.
 

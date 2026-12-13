@@ -3,7 +3,8 @@
 // interrupting. Two kinds of device are driven: keyboards, in the HID boot
 // protocol, whose keys come out of next_key as HID usages; and mass
 // storage (USB sticks), bulk-only transport with SCSI commands, read and
-// written in 512-byte sectors through storage_io.
+// written in its own logical blocks (512 bytes, 4 KiB, ...) through
+// storage_io.
 //
 // The controller reads and writes memory itself: its rings, contexts and
 // buffers are pages from mm, given to it by physical address. Every access
@@ -14,6 +15,8 @@
 import "mm";
 import "pci";
 import "clock";
+
+extern fn io_sleep(until: u64);         // the kernel's: until an interrupt, or then
 
 // ---- registers and DMA memory -------------------------------------------------------
 
@@ -148,14 +151,30 @@ fn poll() {
 }
 
 // Waits for ring r's event: its completion code, or 0xFF after about a
-// second without.
+// second without. With interrupts, the task sleeps until one comes.
 fn wait(r: usize) usize {
     let until = clock.ns() + 1000000000;
     while (clock.ns() < until) {
         poll();
         if (unsafe { ring_done[r] }) { return unsafe { ring_code[r] }; }
+        if (unsafe { irq }) { unsafe { io_sleep(until); } }
     }
     return 0xFF;
+}
+
+var irq: bool;                          // the controller interrupts: wait sleeps
+
+// From then on the controller interrupts (its MSI set up by the kernel),
+// and init and every request sleep while they wait.
+pub fn enable_interrupts() { unsafe { irq = true; } }
+
+// The controller's interrupt: its events taken.
+pub fn interrupt() {
+    if (!unsafe { present }) { return; }
+    w32(opr() + 4, 8);                                      // USBSTS: EINT cleared
+    let ir = unsafe { rt } + 0x20;
+    w32(ir, r32(ir) | 1);                                   // IMAN: IP cleared, IE kept
+    poll();
 }
 
 fn ok(code: usize) bool { return code == 1 || code == 13; }   // success, short packet
@@ -456,7 +475,11 @@ fn start() bool {
     w32(ir + 8, 1);                                         // ERSTSZ
     w64(ir + 0x18, er);                                     // ERDP
     w64(ir + 0x10, erst);                                   // ERSTBA, last
-    w32(opr(), 1);                                             // run
+    if (unsafe { irq }) {
+        w32(ir + 4, 0);                                     // IMOD: at once
+        w32(ir, 3);                                         // IMAN: enabled
+    }
+    w32(opr(), if (unsafe { irq }) 5 else 1);              // run, and interrupt (INTE)
     n = 0;
     while ((r32(opr() + 4) & 1) != 0 && n < 100) {
         clock.delay_us(1000);
@@ -590,7 +613,8 @@ pub let MAX_STORAGE: usize = 4;
 var st_slot: [4]usize;
 var st_in: [4]usize;
 var st_out: [4]usize;
-var st_sectors: [4]u64;
+var st_sectors: [4]u64;                 // in 512-byte sectors
+var st_bsize: [4]usize;                 // its logical block size
 var st_page: [4]usize;                  // physical: the CBW at 0, the CSW at 64, replies at 128
 var st_name: [128]u8;                   // vendor and product, 32 bytes each
 var st_count: usize;
@@ -598,6 +622,7 @@ var st_tag: u32;
 
 pub fn storage_count() usize { return unsafe { st_count }; }
 pub fn storage_sectors(u: usize) u64 { return unsafe { st_sectors[u] }; }
+pub fn storage_block_size(u: usize) usize { return unsafe { st_bsize[u] }; }
 
 // Its vendor and product from INQUIRY, without padding, into out: the length.
 pub fn storage_name(u: usize, out: []mut u8) usize {
@@ -663,27 +688,29 @@ fn storage_start(i: usize, slot: usize, in_ep: usize, out_ep: usize) {
     if (!scsi(u, [10]u8{ 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 }[..], reply, 8, true)) { return; }
     let last = (m8(reply) << 24) | (m8(reply + 1) << 16) | (m8(reply + 2) << 8) | m8(reply + 3);
     let size = (m8(reply + 4) << 24) | (m8(reply + 5) << 16) | (m8(reply + 6) << 8) | m8(reply + 7);
-    if (size != 512) { return; }                            // sectors of 512 bytes only
+    if (size < 512 || size > mm.PAGE || (size & (size - 1)) != 0) { return; }   // 512 bytes to a page
     unsafe {
-        st_sectors[u] = last as u64 + 1;
+        st_bsize[u] = size;
+        st_sectors[u] = (last as u64 + 1) * (size / 512) as u64;
         st_count = u + 1;
     }
 }
 
-// count sectors from sector lba of unit u to or from physical memory at
-// pa, 128 at a time: whether it worked.
+// count of unit u's blocks from block lba to or from physical memory at
+// pa, 64 KiB at a time: whether it worked.
 pub fn storage_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
     if (u >= storage_count()) { return false; }
     unsafe { busy = true; }
+    let bs = unsafe { st_bsize[u] };
     var done: usize = 0;
     var good = true;
     while (done < count && good) {
-        let n = min_u(count - done, 128);
+        let n = min_u(count - done, 0x10000 / bs);
         let l = lba + done as u64;
         let cdb = [10]u8{ if (write) 0x2A else 0x28, 0,
                           ((l >> 24) & 0xFF) as u8, ((l >> 16) & 0xFF) as u8, ((l >> 8) & 0xFF) as u8, (l & 0xFF) as u8,
                           0, ((n >> 8) & 0xFF) as u8, (n & 0xFF) as u8, 0 };
-        good = scsi(u, cdb[..], pa + 512 * done, 512 * n, !write);
+        good = scsi(u, cdb[..], pa + bs * done, bs * n, !write);
         done += n;
     }
     unsafe { busy = false; }

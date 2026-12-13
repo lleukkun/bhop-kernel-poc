@@ -52,6 +52,7 @@ check '0+1 records out'
 check "$(md5sum < "$work/raw" | cut -c1-32)"
 check "$(md5sum < "$work/sata.img" | cut -c1-32)"
 if grep -aqE 'most queued ([2-9]|[1-9][0-9])' "$out"; then echo 'ok    sata: commands queued at once'; else echo 'FAIL  sata: commands queued at once'; status=1; fi
+if grep -aqE 'sata [1-9]' "$out"; then echo 'ok    sata: by interrupts'; else echo 'FAIL  sata: by interrupts'; status=1; fi
 check 'bye'
 dd if="$work/sata.img" of="$work/part.img" bs=1M skip=1 count=36 2>/dev/null
 if e2fsck -fn "$work/part.img" > "$work/fsck" 2>&1; then echo 'ok    host: e2fsck'; else echo 'FAIL  host: e2fsck'; cat "$work/fsck"; status=1; fi

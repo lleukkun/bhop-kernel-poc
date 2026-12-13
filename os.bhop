@@ -1535,16 +1535,17 @@ fn cpu_init() {
         *int_to_ptr[u64](gdt + 0x28) = 103 | ((tss & 0xFFFFFF) << 16) | ((0x89 as u64) << 40) | (((tss >> 24) & 0xFF) << 56);
         *int_to_ptr[u64](gdt + 0x30) = tss >> 32;
         ltr(0x28);
-        // CPU exceptions 0-31 and the interrupts 32-47 go to os.S's isr_N;
+        // CPU exceptions 0-31, the 8259's interrupts 32-47 and devices'
+        // MSIs 48-62 (63: the local APIC's spurious one) go to os.S's isr_N;
         // int3 may come from ring 3.
         let idt = idt_address();
-        for (i in 0..(48 as usize)) {
+        for (i in 0..(64 as usize)) {
             let at = isr_address(i) as u64;
             let kind: u64 = if (i == 3) 0xEE else 0x8E;
             *int_to_ptr[u64](idt + 16 * i) = (at & 0xFFFF) | ((0x08 as u64) << 16) | (kind << 40) | (((at >> 16) & 0xFFFF) << 48);
             *int_to_ptr[u64](idt + 16 * i + 8) = at >> 32;
         }
-        lidt(idt, 48 * 16 - 1);
+        lidt(idt, 64 * 16 - 1);
         // syscall: on in EFER, to syscall_entry in ring 0, back to ring 3's
         // selectors (0x18 + 8 = data, + 16 = code), with IF, DF, TF and AC cleared.
         wrmsr(0xC0000080, rdmsr(0xC0000080) | 1);
@@ -1853,6 +1854,8 @@ var t_rsp: [32]usize;           // the kernel stack pointer of a task switched o
 var t_kstack: [32]usize;        // its kernel stack, physical; 0 for the kernel monitor's (task 0)
 var t_fs: [32]u64;              // its thread pointer
 var t_chan: [32]usize;          // what it waits for, if blocked
+var t_iowait: [32]bool;         // blocked for its disk: keeps the kernel lock
+var t_relock: [32]bool;         // gave the kernel lock up to block: takes it back
 var t_deadline: [32]u64;        // and until when (nanos), or 0
 var t_status: [32]i64;          // a process's status, at its first thread, once ended
 var t_pending: [32]u64;         // the signals sent to it that will end it
@@ -1974,10 +1977,70 @@ fn switch_to(k: usize) {
     }
 }
 
+// ---- the kernel lock ----------------------------------------------------------------
+
+// The kernel runs one task's kernel code at a time, interrupts off: tasks
+// switch only where they block. A task waiting for its disk (io_sleep)
+// is in the middle of something, a file system's say, which another must
+// not enter: so a task in the kernel holds this lock, from its system call
+// or exception until it goes back to its program, and gives it up when it
+// blocks for anything but its disk, to take it again when it runs. Task 0,
+// the kernel monitor, holds it as it runs too.
+let CH_LOCK: usize = 5;
+let CH_DISK: usize = 6;
+var lock_owner: usize;                  // task + 1, or 0
+
+fn lock_take() {
+    unsafe {
+        while (lock_owner != 0 && lock_owner != current + 1) {
+            t_state[current] = BLOCKED;
+            t_chan[current] = CH_LOCK;
+            t_deadline[current] = 0;
+            run_next();
+        }
+        lock_owner = current + 1;
+    }
+}
+
+fn lock_drop() {
+    unsafe {
+        if (lock_owner == current + 1) {
+            lock_owner = 0;
+            wake(CH_LOCK);
+        }
+    }
+}
+
+// For drivers: waits for the device's interrupt (which wakes CH_DISK), or
+// until the clock reads until, keeping the kernel lock.
+@export("io_sleep")
+fn io_sleep(until: u64) {
+    unsafe { t_iowait[current] = true; }
+    _ = block_until(CH_DISK, until);
+    unsafe { t_iowait[current] = false; }
+}
+
 // Runs the next ready task after the current one, round-robin; the
 // current one again only if no other is ready; and if none is, waits for
-// an interrupt to make one ready. Returns when the current task runs again.
+// an interrupt to make one ready. Returns when the current task runs again,
+// with the kernel lock again if it had it.
 fn schedule() {
+    unsafe {
+        if (lock_owner == current + 1 && !t_iowait[current]) {
+            lock_drop();
+            t_relock[current] = true;
+        }
+    }
+    run_next();
+    unsafe {
+        if (t_relock[current]) {
+            t_relock[current] = false;
+            lock_take();
+        }
+    }
+}
+
+fn run_next() {
     unsafe {
         while (true) {
             for (i in (1 as usize)..(MAX_TASKS + 1)) {
@@ -3258,11 +3321,14 @@ fn timer_init() {
 // in a program, ends its time slice every SLICE_TICKS; the keyboard gives
 // a key.
 fn interrupt(vector: u64, from_user: bool) {
+    if (vector >= 48) {
+        device_interrupt(vector);
+        return;
+    }
     if (vector == 33) {
         keyboard_interrupt();
         unsafe { outb(0x20, 0x20); }
         poll_keys();
-        if (from_user) { check_signals(); }
         return;
     }
     if (vector != 32) {
@@ -3283,12 +3349,9 @@ fn interrupt(vector: u64, from_user: bool) {
             if (t_state[k] == BLOCKED && t_deadline[k] != 0 && now >= t_deadline[k]) { t_state[k] = READY; }
         }
     }
-    usb_keys();
+    if (!unsafe { usb_irq }) { usb_keys(); }
     poll_keys();
-    if (from_user) {
-        if (unsafe { ticks } % SLICE_TICKS == 0) { schedule(); }
-        check_signals();
-    }
+    _ = from_user;
 }
 
 // Sleeps until the clock reads until, in nanoseconds since boot.
@@ -3306,6 +3369,7 @@ let AT_FDCWD: usize = 0xFFFFFF9C;      // -100, as the low 32 bits of a register
 
 @export("ksyscall")
 fn ksyscall(frame: usize) {
+    lock_take();
     unsafe { full_pending = false; }
     poll_keys();
     check_signals();
@@ -3505,6 +3569,7 @@ fn ksyscall(frame: usize) {
         say("]\n");
     }
     syscall_signals(frame, nr, restarting);
+    lock_drop();
 }
 
 // ---- descriptors --------------------------------------------------------------
@@ -5138,17 +5203,85 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
 // ---- disks --------------------------------------------------------------------------
 
 // The disks blk finds, and their partitions, as /dev/hda, /dev/hda1, ...
+// ---- device interrupts --------------------------------------------------------------
+
+// The local APIC, which takes devices' MSIs: enabled, with the 8259's
+// interrupts still coming through LINT0 as external ones (virtual wire).
+// This, the MSI address and the end of an interrupt are all that is x86
+// here; an arm64 kernel would have its GIC's (ITS) instead.
+let IRQ_USB: u64 = 48;
+let IRQ_SATA: u64 = 49;
+let SPURIOUS: u64 = 63;
+var lapic: usize;
+var lapic_id: usize;
+var usb_irq: bool;
+var sata_irq: bool;
+var irq_count: [2]u64;                  // interrupts taken: USB, SATA
+
+fn lapic_r(off: usize) u32 { return unsafe { volatile_load(int_to_ptr[u32](lapic + off)) }; }
+fn lapic_w(off: usize, v: u32) { unsafe { volatile_store(int_to_ptr[u32](lapic + off), v); } }
+
+fn apic_init() {
+    let msr = unsafe { rdmsr(0x1B) };                       // IA32_APIC_BASE
+    let base = (msr & 0xFFFFF000) as usize;
+    let at = mm.map_device(base, mm.PAGE);
+    if (at == 0) { return; }
+    unsafe {
+        wrmsr(0x1B, msr | 0x800);                           // globally enabled
+        lapic = at;
+    }
+    lapic_w(0x350, 0x700);                                  // LINT0: ExtINT, the 8259
+    lapic_w(0x360, 0x400);                                  // LINT1: NMI
+    lapic_w(0x80, 0);                                       // TPR: everything
+    lapic_w(0xF0, 0x100 | SPURIOUS as u32);                 // software enabled
+    unsafe { lapic_id = (lapic_r(0x20) >> 24) as usize; }
+}
+
+// MSI for PCI device i, to vector on this CPU: whether it has one.
+fn msi(i: usize, vector: u64) bool {
+    if (unsafe { lapic } == 0) { return false; }
+    return pci.enable_msi(i, 0xFEE00000 | (unsafe { lapic_id } << 12), vector as u32);
+}
+
+fn device_interrupt(vector: u64) {
+    if (vector == SPURIOUS) { return; }                     // no end of interrupt for that one
+    if (vector == IRQ_USB) {
+        unsafe { irq_count[0] += 1; }
+        usb.interrupt();
+        usb_keys();
+    }
+    if (vector == IRQ_SATA) {
+        unsafe { irq_count[1] += 1; }
+        ahci.interrupt();
+    }
+    wake(CH_DISK);
+    lapic_w(0xB0, 0);                                       // end of interrupt
+}
+
 fn disks_init() {
     blk.init();
     pci.init();
     var sd: u8 = 0;                                         // sda, sdb, ...: SATA disks, then USB sticks
     if (ahci.init()) {
+        let i = pci.find(0x010601, 0);
+        if (msi(i, IRQ_SATA)) {
+            ahci.enable_interrupts();
+            unsafe { sata_irq = true; }
+        }
         for (u in 0..ahci.count()) {
             var label = [3]u8{ 115, 100, 97 + sd };
             sd += 1;
             let d = blk.add(blk.SATA, u, 0, ahci.sectors(u), blk.MAX_DEVS, label[..]);
-            if (d != blk.MAX_DEVS) { blk.find_partitions(d); }
+            if (d != blk.MAX_DEVS) {
+                blk.set_block_size(d, ahci.block_size(u));
+                blk.find_partitions(d);
+            }
         }
+    }
+    let x = pci.find(0x0C0330, 0);
+    if (x != pci.MAX && msi(x, IRQ_USB)) {                  // before init: the devices are found by interrupts too
+        usb.enable_interrupts();
+        unsafe { usb_irq = true; }
     }
     if (usb.init()) {
         for (i in 0..usb.count()) {
@@ -5168,14 +5301,23 @@ fn disks_init() {
             var label = [3]u8{ 115, 100, 97 + sd };
             sd += 1;
             let d = blk.add(blk.USB, u, 0, usb.storage_sectors(u), blk.MAX_DEVS, label[..]);
-            if (d != blk.MAX_DEVS) { blk.find_partitions(d); }
+            if (d != blk.MAX_DEVS) {
+                blk.set_block_size(d, usb.storage_block_size(u));
+                blk.find_partitions(d);
+            }
         }
     }
     for (d in 0..blk.count()) { blk_node(d); }
 }
 
-// The block devices, their sizes, and for SATA disks their command queue.
+// The block devices, their sizes, and for SATA disks their command queue;
+// the interrupts the controllers have sent.
 fn say_disks() {
+    say("interrupts: usb ");
+    if (unsafe { usb_irq }) { say_u64(unsafe { irq_count[0] }); } else { say("none, polled"); }
+    say(", sata ");
+    if (unsafe { sata_irq }) { say_u64(unsafe { irq_count[1] }); } else { say("none, polled"); }
+    say("\n");
     for (d in 0..blk.count()) {
         var name = [8]u8{};
         let n = blk.name(d, mut name[..]);
@@ -5234,7 +5376,13 @@ fn blk_node(d: usize) {
         say(", ");
     }
     say_u64(blk.size(d) / 2048);
-    say(" MiB\n");
+    say(" MiB");
+    if (blk.disk(d) == d && blk.block_size(d) != 512) {
+        say(", ");
+        say_u64(blk.block_size(d) as u64);
+        say("-byte sectors");
+    }
+    say("\n");
 }
 
 // Linux's numbers for IDE disks: major 3 (hda, hdb) or 22 (hdc, hdd),
@@ -5913,13 +6061,23 @@ fn kexception(frame: usize) {
     let f = unsafe { int_to_ptr[IntFrame](frame) };
     let (vector, from_user, rip) = unsafe { ((*f).vector, ((*f).cs & 3) == 3, (*f).rip) };
     if (vector >= 32) {
+        // What the interrupt is for first, without the kernel lock (a
+        // disk's may be what its holder waits for); then, in a program,
+        // its time slice and signals, with it.
         interrupt(vector, from_user);
-        if (from_user) { interrupt_signals(frame); }
+        if (from_user) {
+            lock_take();
+            if (vector == 32 && unsafe { ticks } % SLICE_TICKS == 0) { schedule(); }
+            check_signals();
+            interrupt_signals(frame);
+            lock_drop();
+        }
         return;
     }
     let addr = unsafe { read_cr2() };
     if (vector == 14 && from_user && unsafe { root() } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
     if (from_user) {
+        lock_take();
         say_name();
         say(": ");
         say(exception_name(vector));
@@ -5937,6 +6095,7 @@ fn kexception(frame: usize) {
                 t_fault_addr[current] = addr as u64;          // its handler runs
                 t_pending[current] |= bit(sig);
                 interrupt_signals(frame);
+                lock_drop();
                 return;
             }
         }
@@ -6209,8 +6368,10 @@ fn kmain(info_phys: usize) {
     unsafe {
         t_state[0] = RUNNING;                               // task 0: the kernel monitor, on the boot stack
         current = 0;
+        lock_owner = 1;
     }
     timer_init();
+    apic_init();
     if (!check_clock()) { say("clock: the tick conversion is wrong\n"); }
     rtc_init();
     ext2.set_now(wall_seconds() as u32);

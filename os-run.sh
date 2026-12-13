@@ -6,6 +6,8 @@
 # is the first IDE disk (hda), DISK2, DISK3 and DISK4 the others (hdb,
 # hdc, hdd); a FILE can be any QEMU drive, blkdebug:CONFIG:IMAGE say.
 # SATA=FILE (and SATA2) is a disk on an AHCI controller (sda, sdb).
+# USBBS=4096 gives the USB stick 4 KiB sectors (QEMU's IDE and AHCI
+# disks have only 512-byte ones).
 # USB=1 adds an xHCI controller with a USB keyboard (which then takes the
 # keys QEMU is given); USBDISK=FILE a USB stick (sda) on it, USB or not.
 # Extra arguments go to QEMU: -display gtk shows the screen, to type on.
@@ -20,12 +22,19 @@ set -- -append "keymap=${KEYMAP:-us}${INIT:+ init=$INIT}" \
     ${DISK:+-drive "file=$DISK,format=raw,if=ide,index=0"} ${DISK2:+-drive "file=$DISK2,format=raw,if=ide,index=1"} \
     ${DISK3:+-drive "file=$DISK3,format=raw,if=ide,index=2"} ${DISK4:+-drive "file=$DISK4,format=raw,if=ide,index=3"} "$@"
 if [ -n "${SATA:-}" ]; then
-    set -- -device ahci,id=ahci -drive "if=none,id=sata0,format=raw,file=$SATA" -device ide-hd,drive=sata0,bus=ahci.0 \
+    set -- -device ahci,id=ahci -drive "if=none,id=sata0,format=raw,file=$SATA" \
+        -device ide-hd,drive=sata0,bus=ahci.0 \
         ${SATA2:+-drive "if=none,id=sata1,format=raw,file=$SATA2" -device ide-hd,drive=sata1,bus=ahci.1} "$@"
 fi
+# Prepended, so last first: the stick, then the controller in front of it.
+if [ -n "${USBDISK:-}" ] && [ -n "${USBBS:-}" ]; then      # usb-storage keeps 512: a SCSI disk of its own on usb-bot
+    set -- -drive "if=none,id=stick,format=raw,file=$USBDISK" -device usb-bot,id=bot,bus=xhci.0 \
+        -device "scsi-hd,bus=bot.0,drive=stick,logical_block_size=$USBBS,physical_block_size=$USBBS" "$@"
+elif [ -n "${USBDISK:-}" ]; then
+    set -- -drive "if=none,id=stick,format=raw,file=$USBDISK" -device usb-storage,bus=xhci.0,drive=stick "$@"
+fi
 if [ -n "${USB:-}" ] || [ -n "${USBDISK:-}" ]; then
-    set -- -device qemu-xhci,id=xhci ${USB:+-device usb-kbd,bus=xhci.0} \
-        ${USBDISK:+-drive "if=none,id=stick,format=raw,file=$USBDISK" -device usb-storage,bus=xhci.0,drive=stick} "$@"
+    set -- -device qemu-xhci,id=xhci ${USB:+-device usb-kbd,bus=xhci.0} "$@"
 fi
 exec qemu-system-x86_64 -accel kvm -accel tcg -cpu max -m 512 -kernel build/os.bin -initrd "$mods" \
     -serial stdio -display none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 "$@"
