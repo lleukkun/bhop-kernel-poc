@@ -68,7 +68,7 @@ pub fn free_from(root: usize, idx: usize) {
                 left = true;
                 continue;
             }
-            mm.free_pages(frame(e), 0);
+            mm.put_page(frame(e));                          // a shared mapping may have it still
             set_entry(leaf, k, 0);
         }
         if (!left) {

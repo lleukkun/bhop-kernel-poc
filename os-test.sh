@@ -5,7 +5,8 @@
 # at once: two busy ones whose lines interleave, and a Ctrl-C, typed after
 # a pause so that the program is running, which ends the program in the
 # foreground but not the job in the background. Then the PS/2 keyboard,
-# with os-keys-test.py, zsh with os-zsh-test.sh, disks with os-ext2-test.sh, a USB stick with os-usb-test.sh, and SATA with os-sata-test.sh. Needs build/os.bin
+# with os-keys-test.py, zsh with os-zsh-test.sh, disks with os-ext2-test.sh, a USB stick with os-usb-test.sh, SATA with os-sata-test.sh, USB hotplug
+# with os-hotplug-test.py and Weston with os-weston-test.sh. Needs build/os.bin
 # (KERNEL=os ./build.sh) and build/root (user/build.sh, with BHOPC set).
 set -u
 cd "$(dirname "$0")"
@@ -34,7 +35,7 @@ printf '%s\n' 'jobs' 'kill %1' 'wait' \
     'fbbunny 1' \
     'nosuch' \
     'exit' \
-    'strace hello' 'nosuch' 'mem' 'halt'
+    'strace hello' 'nosuch' 'unix' 'mem' 'halt'
 } |
     timeout 90 ./os-run.sh 2>&1 | tr -d '\r' > "$out"
 status=0
@@ -101,6 +102,11 @@ check '12(0x0'
 check '231(3)]'
 check 'nosuch: not found'
 check 'bye'
+# Unix sockets, memfd and shared mappings, eventfd, timerfd, signalfd
+# (user/unix.c): its checks, then its pages back with the rest below.
+check 'unix: ok SO_PEERCRED'
+check 'unix: ok MAP_SHARED: a child'
+check 'unix: all ok'
 # Every program's memory came back: the `mem` at the end matches the boot.
 first=$(grep '^memory:' "$out" | head -1)
 last=$(grep '^memory:' "$out" | tail -1)
@@ -112,4 +118,5 @@ if [ -n "$first" ] && [ "$first" = "$last" ]; then echo "ok    no memory lost: $
 ./os-usb-test.sh || status=1
 ./os-sata-test.sh || status=1
 ./os-hotplug-test.py || status=1
+./os-weston-test.sh || status=1
 exit $status

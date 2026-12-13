@@ -1,0 +1,92 @@
+#!/bin/sh
+# Adds Weston 13, the Wayland compositor, to the file tree in ../build/root
+# (run after build.sh): Ubuntu 24.04's packages, pinned and checked, with
+# the libraries they need copied from this machine (which must be Ubuntu
+# 24.04 too, for them to match). The packages are fetched once into
+# ../build/debs.
+#
+# On the OS:  weston-headless &   then   wl weston-simple-shm
+set -eu
+cd "$(dirname "$0")"
+root=../build/root
+debs=../build/debs
+x=../build/weston
+mkdir -p "$debs"
+check() {
+    printf '%s  %s\n' "$1" "$debs/$2" | sha256sum -c --quiet -
+}
+fetch() {                       # package, version, file, sha256
+    if [ ! -f "$debs/$3" ]; then
+        (cd "$debs" && apt-get download "$1=$2")
+    fi
+    check "$4" "$3"
+}
+fetch weston 13.0.0-4build3 weston_13.0.0-4build3_amd64.deb \
+    bcf6f344c6d5bede9f3f601be1015b0550fa31dd8c7b3e51ac0fe34702dac73c
+fetch libweston-13-0 13.0.0-4build3 libweston-13-0_13.0.0-4build3_amd64.deb \
+    ad6a150d0a21674a797091107617ddc9884a9c8b5a4edd1465636b419b05b88f
+fetch libseat1 0.8.0-1 libseat1_0.8.0-1_amd64.deb \
+    d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f
+rm -rf "$x"
+mkdir -p "$x"
+for d in "$debs"/*.deb; do dpkg-deb -x "$d" "$x"; done
+
+lib=usr/lib/x86_64-linux-gnu
+mkdir -p "$root/usr/bin" "$root/usr/libexec" "$root/$lib/weston" "$root/$lib/libweston-13" "$root/usr/share/weston"
+for p in weston weston-simple-shm weston-terminal weston-flower weston-clickdot; do
+    cp -L "$x/usr/bin/$p" "$root/usr/bin/"
+done
+for p in weston-desktop-shell weston-keyboard; do
+    cp -L "$x/usr/libexec/$p" "$root/usr/libexec/"
+done
+# Where weston looks: its own library by RUNPATH, the shells and backends
+# by their full paths; libweston and libseat where the loader looks.
+for m in libexec_weston.so.0 kiosk-shell.so desktop-shell.so; do
+    cp -L "$x/$lib/weston/$m" "$root/$lib/weston/"
+done
+for m in headless-backend.so drm-backend.so; do
+    cp -L "$x/$lib/libweston-13/$m" "$root/$lib/libweston-13/"
+done
+cp -L "$x/$lib/libweston-13.so.0" "$x/$lib/libseat.so.1" "$root/lib/x86_64-linux-gnu/"
+cp -L "$x"/usr/share/weston/*.png "$root/usr/share/weston/"
+
+# Every library these need that the tree doesn't have yet, from this machine.
+xl=$(cd "$x/$lib" && pwd)
+for f in "$root"/usr/bin/weston* "$root"/usr/libexec/weston-* "$root/$lib"/weston/*.so* "$root/$lib"/libweston-13/*.so; do
+    LD_LIBRARY_PATH="$xl:$xl/weston" ldd "$f" | awk '/=> \// { print $1, $3 }'
+done | sort -u | while read -r name path; do
+    case "$path" in "$xl"/*) continue ;; esac
+    [ -e "$root/lib/x86_64-linux-gnu/$name" ] || cp -L "$path" "$root/lib/x86_64-linux-gnu/$name"
+done
+
+# The keyboard description for a US layout (what xkbcommon reads to
+# compile one), from this machine.
+for f in compat/accessx compat/basic compat/caps compat/complete compat/iso9995 compat/ledcaps \
+         compat/lednum compat/ledscroll compat/level5 compat/misc compat/mousekeys compat/xfree86 \
+         keycodes/aliases keycodes/evdev rules/evdev symbols/inet symbols/keypad symbols/pc \
+         symbols/srvr_ctrl symbols/us types/basic types/complete types/extra types/iso9995 \
+         types/level5 types/mousekeys types/numpad types/pc; do
+    mkdir -p "$root/usr/share/X11/xkb/$(dirname "$f")"
+    cp -L "/usr/share/X11/xkb/$f" "$root/usr/share/X11/xkb/$f"
+done
+
+# Launchers in /bin, the only directory on the kernel's PATH (busybox's
+# ash runs them).
+cat > "$root/bin/weston-headless" <<'SH'
+#!/bin/ash
+# Weston with no screen: clients draw into memory, nothing shows.
+mkdir -p /run/user/0
+chmod 700 /run/user/0
+export XDG_RUNTIME_DIR=/run/user/0 PATH=/bin:/usr/bin
+exec /usr/bin/weston --backend=headless --renderer=pixman --shell=kiosk --socket=wayland-0 "$@"
+SH
+cat > "$root/bin/wl" <<'SH'
+#!/bin/ash
+# A Wayland client of /usr/bin, for the compositor on wayland-0: wl weston-simple-shm
+export XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-0 PATH=/bin:/usr/bin
+p=$1
+shift
+exec "/usr/bin/$p" "$@"
+SH
+chmod +x "$root/bin/weston-headless" "$root/bin/wl"
+echo "weston: $(find "$root/usr" -type f | wc -l) files, $(du -sh "$root" | cut -f1) in the tree"

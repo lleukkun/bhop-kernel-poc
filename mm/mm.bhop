@@ -1,9 +1,19 @@
 // Physical memory and page tables.
 //
+// Every physical page from the lowest RAM address to the highest has a
+// Frame in one contiguous table (as zsos's PageFrameTable), placed in RAM
+// at boot: whether it is RAM we may hand out, whether it begins a free
+// block and of what order, and how many own it.
+//
 // Physical pages come from a buddy allocator: free blocks of 2^order pages,
 // order 0 to MAX_ORDER (4 KiB to 4 MiB), each kept on a doubly linked list
 // whose links live in the free pages themselves. A freed block merges with
 // its buddy, the block it was split from, whenever that one is free too.
+//
+// A page handed out has one owner. get_page adds one (a second mapping of
+// it, say, or the page cache and a mapping both); put_page takes one away,
+// freeing it with the last. Pages that are not RAM (a device's, the boot
+// modules) have no owners to count, and putting one does nothing.
 //
 // The kernel reaches physical memory through the direct map that boot.S
 // sets up at DIRECT, so this works whichever page tables are loaded.
@@ -16,7 +26,7 @@ pub let PAGE: usize = 4096;
 pub let USER_END: usize = 0x0000800000000000;
 
 let MAX_ORDER: usize = 10;
-let MAX_PAGES: usize = 262144;          // 1 GiB, all that boot.S maps
+pub let MAX_RAM: usize = 0x40000000;    // 1 GiB, all that boot.S maps
 
 // Page table entry bits.
 pub let PRESENT: u64 = 1;
@@ -24,17 +34,60 @@ pub let WRITABLE: u64 = 2;
 pub let USER: u64 = 4;
 pub let NO_EXEC: u64 = 0x8000000000000000;
 pub let DEVICE: u64 = 0x200;            // available to software: device memory, not ours to free
+pub let SHARED: u64 = 0x400;            // available to software: a page with other owners (get_page)
 let UNCACHED: u64 = 0x18;               // PCD and PWT: every access goes to the device
 let ADDR: u64 = 0x000FFFFFFFFFF000;
 
+// A physical page.
+struct Frame: Plain {
+    flags: u16;
+    order: u8;                          // the order of the free block it begins (FREE)
+    pad: u8;
+    refs: u32;                          // owners: 0 when free
+    priv: usize;                        // for whoever owns it
+}
+
+let RAM: u16 = 1;                       // memory we hand out
+let FREE: u16 = 2;                      // the first page of a free block
+pub let FRAME_SIZE: usize = 16;
+
+var frames: usize;                      // the table, through the direct map
+var frame_base: usize;                  // the physical address of its first page
+var frame_count: usize;
 var heads: [11]usize;                   // first free block of each order, 0 if none
-var order_of: [262144]u8;               // order + 1 of the free block starting at a page, else 0
 var free_count: usize;
 var total_count: usize;
 var kernel_root: usize;
 
 fn link_next(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa) }; }
 fn link_prev(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa + 8) }; }
+
+// The frame of physical page pa, or null outside the table.
+fn frame(pa: usize) ?*Frame {
+    let (base, count) = unsafe { (frame_base, frame_count) };
+    if (pa < base || (pa - base) / PAGE >= count) { return null; }
+    return unsafe { int_to_ptr[Frame](frames + FRAME_SIZE * ((pa - base) / PAGE)) };
+}
+
+// The table for RAM from low to high (at most MAX_RAM): how many bytes it
+// takes, for the caller to find room for.
+pub fn frames_size(low: usize, high: usize) usize {
+    let top = if (high > MAX_RAM) MAX_RAM else high;
+    if (top <= low) { return 0; }
+    return FRAME_SIZE * ((top - (low & ~(PAGE - 1)) + PAGE - 1) / PAGE);
+}
+
+// The table placed at physical table, for RAM from low to high, every page
+// not yet RAM: add_memory makes them so.
+pub fn init_frames(low: usize, high: usize, table: usize) {
+    let size = frames_size(low, high);
+    unsafe {
+        frames = DIRECT + table;
+        frame_base = low & ~(PAGE - 1);
+        frame_count = size / FRAME_SIZE;
+    }
+    zero(table, (size + 7) & ~(7 as usize));
+}
 
 fn push(order: usize, pa: usize) {
     unsafe {
@@ -43,7 +96,11 @@ fn push(order: usize, pa: usize) {
         *link_prev(pa) = 0;
         if (next != 0) { *link_prev(next) = pa; }
         heads[order] = pa;
-        order_of[pa / PAGE] = (order + 1) as u8;
+        if let (f = frame(pa)) {
+            (*f).flags |= FREE;
+            (*f).order = order as u8;
+            (*f).refs = 0;
+        }
     }
 }
 
@@ -53,8 +110,16 @@ fn unlink(order: usize, pa: usize) {
         let prev = *link_prev(pa);
         if (prev != 0) { *link_next(prev) = next; } else { heads[order] = next; }
         if (next != 0) { *link_prev(next) = prev; }
-        order_of[pa / PAGE] = 0;
+        if let (f = frame(pa)) { (*f).flags &= ~FREE; }
     }
+}
+
+// Whether the block of 2^order pages at pa is free, whole.
+fn free_block(pa: usize, order: usize) bool {
+    if let (f = frame(pa)) {
+        return unsafe { ((*f).flags & (RAM | FREE)) == (RAM | FREE) && (*f).order as usize == order };
+    }
+    return false;
 }
 
 // 2^order contiguous pages, aligned to their size; 0 when there are none.
@@ -70,34 +135,67 @@ pub fn alloc_pages(order: usize) usize {
             push(k, pa + (PAGE << k));
         }
         free_count -= (1 as usize) << order;
+        if let (f = frame(pa)) { (*f).refs = 1; }
         return pa;
     }
 }
 
+// Buddies are found by their address from 0, as blocks are aligned to
+// their size; the table only says whether one is free.
 pub fn free_pages(pa: usize, order: usize) {
     unsafe {
-        var page = pa / PAGE;
+        var at = pa;
         var o = order;
         while (o < MAX_ORDER) {
-            let buddy = page ^ ((1 as usize) << o);
-            if (buddy >= MAX_PAGES || order_of[buddy] != (o + 1) as u8) { break; }
-            unlink(o, buddy * PAGE);
-            page = page & ~((1 as usize) << o);
+            let buddy = at ^ (PAGE << o);
+            if (!free_block(buddy, o)) { break; }
+            unlink(o, buddy);
+            at = at & ~(PAGE << o);
             o += 1;
         }
-        push(o, page * PAGE);
+        push(o, at);
         free_count += (1 as usize) << order;
     }
 }
 
-// Hands the allocator the free physical memory in [start, end).
+// Hands the allocator the free physical memory in [start, end), RAM in
+// the table from now on.
 pub fn add_memory(start: usize, end: usize) {
     var pa = (start + PAGE - 1) & ~(PAGE - 1);
-    while (pa + PAGE <= end && pa / PAGE < MAX_PAGES) {
-        free_pages(pa, 0);
-        unsafe { total_count += 1; }
+    while (pa + PAGE <= end && pa + PAGE <= MAX_RAM) {
+        if let (f = frame(pa)) {
+            unsafe { (*f).flags |= RAM; }
+            free_pages(pa, 0);
+            unsafe { total_count += 1; }
+        }
         pa += PAGE;
     }
+}
+
+// One more owner of page pa (a shared mapping of it, say).
+pub fn get_page(pa: usize) {
+    if let (f = frame(pa)) {
+        unsafe { if (((*f).flags & RAM) != 0) { (*f).refs += 1; } }
+    }
+}
+
+// One owner fewer: the page freed with the last. Nothing for a page that
+// isn't RAM.
+pub fn put_page(pa: usize) {
+    if let (f = frame(pa)) {
+        unsafe {
+            if (((*f).flags & RAM) == 0 || (*f).refs == 0) { return; }
+            (*f).refs -= 1;
+            if ((*f).refs > 0) { return; }
+        }
+        free_pages(pa, 0);
+    }
+}
+
+// How many own page pa.
+pub fn page_refs(pa: usize) usize {
+    if let (f = frame(pa)) { return unsafe { (*f).refs } as usize; }
+    return 0;
 }
 
 pub fn free_page_count() usize { return unsafe { free_count }; }
@@ -208,14 +306,14 @@ pub fn map_fresh(root: usize, start: usize, end: usize, flags: u64) bool {
     return true;
 }
 
-// Unmaps [start, end) and frees its pages.
+// Unmaps [start, end), its pages with an owner fewer.
 pub fn unmap(root: usize, start: usize, end: usize) {
     var va = start & ~(PAGE - 1);
     while (va < end) {
         if let (e = leaf(root, va, false)) {
             unsafe {
                 if ((*e & PRESENT) != 0) {
-                    if ((*e & DEVICE) == 0) { free_pages(frame_of(*e), 0); }
+                    if ((*e & DEVICE) == 0) { put_page(frame_of(*e)); }
                     *e = 0;
                 }
             }
@@ -235,7 +333,7 @@ fn free_level(table: usize, level: usize, entries: usize) {
         let v = unsafe { *slot(table, i) };
         if ((v & PRESENT) != 0) {
             if (level == 0) {
-                if ((v & DEVICE) == 0) { free_pages(frame_of(v), 0); }
+                if ((v & DEVICE) == 0) { put_page(frame_of(v)); }
             } else {
                 free_level(frame_of(v), level - 1, 512);
             }
@@ -251,7 +349,7 @@ pub fn kernel_space() usize { return unsafe { kernel_root }; }
 // address (DIRECT + pa), or 0. Every address space has them, as the
 // kernel's half is shared.
 pub fn map_device(pa: usize, len: usize) usize {
-    if (pa < MAX_PAGES * PAGE || len == 0) { return 0; }
+    if (pa < MAX_RAM || len == 0) { return 0; }
     var at = pa & ~(PAGE - 1);
     while (at < pa + len) {
         if (!map(unsafe { kernel_root }, DIRECT + at, at, WRITABLE | NO_EXEC | UNCACHED | DEVICE)) { return 0; }
@@ -276,7 +374,8 @@ fn copy_level(from: usize, to: usize, level: usize, entries: usize) bool {
     for (i in 0..entries) {
         let v = unsafe { *slot(from, i) };
         if ((v & PRESENT) == 0) { continue; }
-        if (level == 0 && (v & DEVICE) != 0) {
+        if (level == 0 && (v & (DEVICE | SHARED)) != 0) {   // the same page, not a copy
+            if ((v & SHARED) != 0) { get_page(frame_of(v)); }
             unsafe { *slot(to, i) = v; }
             continue;
         }

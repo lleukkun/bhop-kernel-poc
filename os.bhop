@@ -97,6 +97,8 @@ let ENXIO: i64 = 6;
 let ENOTBLK: i64 = 15;
 let ENAMETOOLONG: i64 = 36;
 let EPIPE: i64 = 32;
+let ENOBUFS: i64 = 105;
+let ETOOMANYREFS: i64 = 109;
 let ETIMEDOUT: i64 = 110;
 
 // A process's status: its exit code, or SIGNALLED + n when signal n ended it.
@@ -1517,10 +1519,34 @@ fn read_memory(info: usize) {
         }
         at += rd32(at) + 4;
     }
+    // The frame table, for every page from the lowest to the highest: in
+    // the first run of free pages it fits in.
+    var low = NONE;
+    var high: usize = 0;
+    for (i in 0..n) {
+        if (bases[i] < low) { low = bases[i]; }
+        if (ends[i] > high) { high = ends[i]; }
+    }
+    let size = (mm.frames_size(low, high) + mm.PAGE - 1) & ~(mm.PAGE - 1);
+    var table = NONE;
+    for (i in 0..n) {
+        var run: usize = 0;
+        var pa = (bases[i] + mm.PAGE - 1) & ~(mm.PAGE - 1);
+        while (table == NONE && pa + mm.PAGE <= ends[i] && pa + mm.PAGE <= mm.MAX_RAM) {
+            run = if (reserved(pa)) 0 else run + mm.PAGE;
+            if (run == size) { table = pa + mm.PAGE - size; }
+            pa += mm.PAGE;
+        }
+    }
+    if (table == NONE) {
+        say("no room for the frame table\n");
+        return;
+    }
+    mm.init_frames(low, high, table);
     for (i in 0..n) {
         var pa = (bases[i] + mm.PAGE - 1) & ~(mm.PAGE - 1);
         while (pa + mm.PAGE <= ends[i]) {
-            if (!reserved(pa)) { mm.add_memory(pa, pa + mm.PAGE); }
+            if (!reserved(pa) && (pa < table || pa >= table + size)) { mm.add_memory(pa, pa + mm.PAGE); }
             pa += mm.PAGE;
         }
     }
@@ -1603,7 +1629,7 @@ fn text_mode() {
 
 // ---- processes --------------------------------------------------------------
 
-let MAX_FDS: usize = 32;
+let MAX_FDS: usize = 128;
 
 // A task's view of its process. Threads of one process (tgid) share its
 // address space and descriptor table, which are counted objects below,
@@ -1710,7 +1736,7 @@ fn release_space(s: usize) {
 // An open file: what a descriptor refers to, shared by dup and fork, with
 // its position and flags. Pipes and epoll instances are counted
 // separately; a pidfd keeps its process's id.
-let MAX_FILES: usize = 128;
+let MAX_FILES: usize = 512;
 let O_NONBLOCK: usize = 0x800;
 let O_APPEND: usize = 0x400;
 let O_CREAT: usize = 0x40;
@@ -1718,12 +1744,12 @@ let O_EXCL: usize = 0x80;
 let O_TRUNC: usize = 0x200;
 let O_CLOEXEC: usize = 0x80000;
 
-var f_refs: [128]usize;
-var f_kind: [128]u8;
-var f_node: [128]usize;
-var f_pos: [128]usize;
-var f_obj: [128]usize;          // the pipe, epoll instance or pid
-var f_flags: [128]usize;        // O_ACCMODE and O_NONBLOCK
+var f_refs: [512]usize;
+var f_kind: [512]u8;
+var f_node: [512]usize;
+var f_pos: [512]usize;
+var f_obj: [512]usize;          // the pipe, epoll instance, socket, ... or pid
+var f_flags: [512]usize;        // O_ACCMODE and O_NONBLOCK
 
 // A new open file, or NONE.
 fn new_file(kind: u8, node: usize, obj: usize, flags: usize) usize {
@@ -1756,11 +1782,22 @@ fn put_file(f: usize) {
             wake(CH_IO);
         } else if (kind == EPOLL) {
             ep_used[f_obj[f]] = false;
+        } else if (kind == SOCK) {
+            sock_release(f_obj[f]);
+        } else if (kind == EVENTFD) {
+            ev_used[f_obj[f]] = false;
+        } else if (kind == TIMERFD) {
+            tm_used[f_obj[f]] = false;
         }
         f_kind[f] = 0;
         let n = f_node[f];
         if ((kind == REG || kind == DIR) && !node_open(n)) {
-            if (node_gone[n]) {
+            if (n == proc_mounts || n == proc_filesystems) {       // its text, made again at the next open
+                pages.free_all(node_map[n]);
+                node_map[n] = 0;
+                node_bytes[n] = 0;
+                node_valid[n] = 0;
+            } else if (node_gone[n]) {
                 if (node_fs[n] != 0) { ext2.release(node_fs[n] as usize - 1, node_ino[n]); }
                 free_node(n);
             } else if (kind == REG && node_fs[n] != 0) {
@@ -1777,8 +1814,8 @@ fn put_file(f: usize) {
 let MAX_TABLES: usize = 40;
 
 var fdt_refs: [40]usize;
-var fdt_file: [1280]usize;
-var fdt_cloexec: [1280]bool;
+var fdt_file: [5120]usize;
+var fdt_cloexec: [5120]bool;
 
 fn new_table() usize {
     for (t in (1 as usize)..MAX_TABLES) {
@@ -2936,6 +2973,12 @@ fn send_signal(tgid: usize, sig: usize) bool {
             unsafe { if (t_state[k] != FREE && proc_of(k).tgid == tgid) { t_pending[k] &= ~bit(18); } }
         }
     }
+    // One every thread blocks stays pending, ignored by default or not (a
+    // signalfd takes it), unless the process ignores it outright.
+    if (target == NONE && sig != 9 && handler_of(first, sig) != 1) {
+        post(first, sig);
+        return true;
+    }
     if (!acts(first, sig)) { return sig == 18; }
     post(if (target == NONE) first else target, sig);
     return true;
@@ -3353,6 +3396,7 @@ fn interrupt(vector: u64, from_user: bool) {
         for (k in 0..MAX_TASKS) {
             if (t_state[k] == BLOCKED && t_deadline[k] != 0 && now >= t_deadline[k]) { t_state[k] = READY; }
         }
+        timers_tick(now);
     }
     if (!unsafe { usb_irq }) {
         usb_keys();
@@ -3425,7 +3469,31 @@ fn ksyscall(frame: usize) {
         36, 38 => 0,                                        // getitimer, setitimer: no timers
         37 => 0,                                            // alarm
         40 => -EINVAL,                                      // sendfile: read and write do
-        41 => -EAFNOSUPPORT,                                // socket: no network
+        41 => sys_socket(a, b, c),
+        42 => sys_connect(a, b, c),
+        43 => sys_accept4(a, b, c, 0),
+        288 => sys_accept4(a, b, c, d),
+        44 => sys_sendto(a, b, c, d),
+        45 => sys_recvfrom(a, b, c, d, e, g),
+        46 => sys_sendmsg(a, b, c),
+        47 => sys_recvmsg(a, b, c),
+        48 => sys_shutdown(a, b),
+        49 => sys_bind(a, b, c),
+        50 => sys_listen(a),
+        51, 52 => sys_getsockname(a, b, c),                 // getpeername: as unnamed
+        53 => sys_socketpair(a, b, c, d),
+        54 => if (kind_of(a) == SOCK) 0 else -ENOTSOCK,     // setsockopt
+        55 => sys_getsockopt(a, b, c, d, e),
+        73 => if (file_of(a) == NONE) -EBADF else 0,        // flock: one machine, as if locked
+        284 => sys_eventfd2(a, 0),
+        290 => sys_eventfd2(a, b),
+        283 => sys_timerfd_create(a, b),
+        286 => sys_timerfd_settime(a, b, c, d),
+        287 => sys_timerfd_gettime(a, b),
+        282 => sys_signalfd4(a, b, c, 0),
+        289 => sys_signalfd4(a, b, c, d),
+        319 => sys_memfd_create(a, b),
+        285 => sys_fallocate(a, b, c, d),
         32 => sys_dup(a, 0, false),
         33 => sys_dup2(a, b, 0),
         35 => sys_nanosleep(a),
@@ -3512,6 +3580,7 @@ fn ksyscall(frame: usize) {
         213 => sys_epoll_create(0),
         217 => sys_getdents64(a, b, c),
         228 => sys_clock_gettime(a, b),
+        229 => sys_clock_getres(b),
         232, 281 => sys_epoll_wait(a, b, c, deadline_ms(d)),   // epoll_wait, epoll_pwait
         233 => sys_epoll_ctl(a, b, c, d),
         234 => sys_kill(a, c),                              // tgkill: the signal is for the process
@@ -3636,6 +3705,8 @@ fn sys_write(fd: usize, buf: usize, len: usize) i64 {
     }
     if (kind == NULL || kind == ZERO || kind == RANDOM) { return len as i64; }
     if (kind == PIPE_W) { return pipe_write(f, buf, len); }
+    if (kind == SOCK) { return sock_write(f, buf, len); }
+    if (kind == EVENTFD) { return eventfd_write(f, buf, len); }
     if (kind == BLK) {
         if (unsafe { f_flags[f] & 3 } == 0) { return -EBADF; }
         let r = blk_rw(unsafe { node_start[f_node[f]] }, unsafe { f_pos[f] }, buf, len, true);
@@ -3704,6 +3775,10 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
     }
     if (!user_ok(buf, len, true)) { return -EFAULT; }
     if (kind == PIPE_R) { return pipe_read(f, buf, len); }
+    if (kind == SOCK) { return sock_read(f, buf, len); }
+    if (kind == EVENTFD) { return eventfd_read(f, buf, len); }
+    if (kind == TIMERFD) { return timerfd_read(f, buf, len); }
+    if (kind == SIGNALFD) { return signalfd_read(f, buf, len); }
     if (kind != CONSOLE) { return -EINVAL; }
     if (len == 0) { return 0; }
     return console_read(buf, len, unsafe { (f_flags[f] & O_NONBLOCK) != 0 });
@@ -3715,7 +3790,7 @@ fn sys_readv(fd: usize, iov: usize, count: usize) i64 {
     for (i in 0..count) {
         let (buf, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
         if (len == 0) { continue; }
-        if (total > 0 && (kind_of(fd) == PIPE_R || kind_of(fd) == CONSOLE)) { break; }   // only what is there
+        if (total > 0 && (kind_of(fd) == PIPE_R || kind_of(fd) == CONSOLE || kind_of(fd) == SOCK)) { break; }   // only what is there
         let r = sys_read(fd, buf, len);
         if (r < 0) { return if (total > 0) total else r; }
         if (r == 0) { break; }
@@ -3824,8 +3899,884 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) i64 {
             0
         },
         6, 7, 36, 37, 38 => 0,                              // F_SETLK(W), F_OFD_*: one machine, as if locked
+        1033, 1034 => 0,                                    // F_ADD_SEALS, F_GET_SEALS: none kept
         _ => -EINVAL,
     };
+}
+
+// ---- Unix sockets ---------------------------------------------------------------------
+
+// Stream sockets between processes, as Wayland and D-Bus use them: bound
+// to a name in the file tree, listened on, connected to and accepted, or
+// made as a pair; with open files passed along (SCM_RIGHTS) and the
+// peer's process id (SO_PEERCRED). Each connected socket has a buffer of
+// what its peer sent it, and the open files sent with it, each kept until
+// the byte it came with is read. A netlink socket (udev's) takes
+// everything and never has anything to read.
+let SOCK: u8 = 15;                      // not a node: a socket, f_obj its number
+let SOCKNODE: u8 = 16;                  // a socket's name in the tree: node_start its number, or NONE
+let EVENTFD: u8 = 17;                   // not nodes: f_obj their number
+let TIMERFD: u8 = 18;
+let SIGNALFD: u8 = 19;                  // f_obj: the signals it takes
+
+let MAX_SOCKS: usize = 64;
+let SOCK_ORDER: usize = 3;              // its buffer: 8 pages
+let BACKLOG: usize = 16;
+let MAX_RIGHTS: usize = 64;             // open files in flight to a socket
+let S_NEW: u8 = 1;
+let S_LISTEN: u8 = 2;
+let S_CONN: u8 = 3;
+let S_NETLINK: u8 = 4;
+let ECONNREFUSED: i64 = 111;
+let EADDRINUSE: i64 = 98;
+let ENOTCONN: i64 = 107;
+let ENOTSOCK: i64 = 88;
+let EOPNOTSUPP: i64 = 95;
+let EISCONN: i64 = 106;
+let EPROTONOSUPPORT: i64 = 93;
+let MSG_DONTWAIT: usize = 0x40;
+let MSG_NOSIGNAL: usize = 0x4000;
+let MSG_CMSG_CLOEXEC: usize = 0x40000000;
+
+var s_state: [64]u8;                    // 0: free
+var s_peer: [64]usize;                  // the other end, or NONE once it has gone
+var s_buf: [64]usize;                   // physical: what the peer sent, a ring
+var s_head: [64]usize;
+var s_len: [64]usize;
+var s_taken: [64]usize;                 // bytes ever read from it
+var s_hup: [64]bool;                    // nothing more will come
+var s_pid: [64]usize;                   // the process that made it
+var s_node: [64]usize;                  // its name, or NONE
+var s_backlog: [1024]usize;             // BACKLOG each: connections not yet accepted
+var s_blen: [64]usize;
+var r_file: [4096]usize;                // MAX_RIGHTS each: open files sent to it
+var r_at: [4096]usize;                  // and the byte (counted as s_taken) they came with
+var r_len: [64]usize;
+
+fn sock_size() usize { return mm.PAGE << SOCK_ORDER; }
+
+fn new_socket(state: u8) usize {
+    for (s in 0..MAX_SOCKS) {
+        unsafe {
+            if (s_state[s] != 0) { continue; }
+            var buf: usize = 0;
+            if (state == S_CONN) {
+                buf = mm.alloc_pages(SOCK_ORDER);
+                if (buf == 0) { return NONE; }
+            }
+            s_state[s] = state;
+            s_peer[s] = NONE;
+            s_buf[s] = buf;
+            s_head[s] = 0;
+            s_len[s] = 0;
+            s_taken[s] = 0;
+            s_hup[s] = false;
+            s_pid[s] = cur.tgid;
+            s_node[s] = NONE;
+            s_blen[s] = 0;
+            r_len[s] = 0;
+            return s;
+        }
+    }
+    return NONE;
+}
+
+// Socket s, unconnected, connected to t, which is new.
+fn sock_connect_to(s: usize, t: usize) bool {
+    if (unsafe { s_buf[s] } == 0) {
+        let buf = mm.alloc_pages(SOCK_ORDER);
+        if (buf == 0) { return false; }
+        unsafe { s_buf[s] = buf; }
+    }
+    unsafe {
+        s_state[s] = S_CONN;
+        s_peer[s] = t;
+        s_peer[t] = s;
+    }
+    return true;
+}
+
+// The last open file of socket s closed (or it was never accepted): its
+// peer hears no more will come, what was sent to it goes.
+fn sock_release(s: usize) {
+    unsafe {
+        let p = s_peer[s];
+        if (p != NONE) {
+            s_hup[p] = true;
+            s_peer[p] = NONE;
+        }
+        for (i in 0..s_blen[s]) { sock_release(s_backlog[s * BACKLOG + i]); }
+        s_blen[s] = 0;
+        let rights = r_len[s];
+        r_len[s] = 0;
+        s_state[s] = 0;
+        if (s_buf[s] != 0) { mm.free_pages(s_buf[s], SOCK_ORDER); }
+        s_buf[s] = 0;
+        let n = s_node[s];
+        if (n != NONE && node_kind[n] == SOCKNODE && node_start[n] == s) { node_start[n] = NONE; }
+        for (i in 0..rights) { put_file(r_file[s * MAX_RIGHTS + i]); }
+    }
+    wake(CH_IO);
+}
+
+// The socket of fd: (its open file, its number), or (NONE, -errno).
+fn sock_of(fd: usize) (usize, i64) {
+    let f = file_of(fd);
+    if (f == NONE) { return (NONE, -EBADF); }
+    if (unsafe { f_kind[f] } != SOCK) { return (NONE, -ENOTSOCK); }
+    return (f, unsafe { f_obj[f] } as i64);
+}
+
+fn sys_socket(domain: usize, kind: usize, proto: usize) i64 {
+    _ = proto;
+    let t = kind & 0xF;
+    var state: u8 = 0;
+    if (domain == 1 && (t == 1 || t == 5)) { state = S_NEW; }                // AF_UNIX, stream or seqpacket
+    if (domain == 16) { state = S_NETLINK; }                                // AF_NETLINK
+    if (state == 0) { return if (domain == 1) -EPROTONOSUPPORT else -EAFNOSUPPORT; }
+    let s = new_socket(state);
+    if (s == NONE) { return -ENFILE; }
+    let f = new_file(SOCK, 0, s, 2 | (kind & O_NONBLOCK));
+    if (f == NONE) {
+        sock_release(s);
+        return -ENFILE;
+    }
+    return install(f, 0, (kind & O_CLOEXEC) != 0);
+}
+
+fn sys_socketpair(domain: usize, kind: usize, proto: usize, sv: usize) i64 {
+    _ = proto;
+    if (domain != 1) { return -EAFNOSUPPORT; }
+    let t = kind & 0xF;
+    if (t != 1 && t != 5) { return -EPROTONOSUPPORT; }
+    if (!user_ok(sv, 8, true)) { return -EFAULT; }
+    let a = new_socket(S_CONN);
+    if (a == NONE) { return -ENFILE; }
+    let b = new_socket(S_CONN);
+    if (b == NONE) {
+        sock_release(a);
+        return -ENFILE;
+    }
+    unsafe {
+        s_peer[a] = b;
+        s_peer[b] = a;
+    }
+    let fa = new_file(SOCK, 0, a, 2 | (kind & O_NONBLOCK));
+    if (fa == NONE) {
+        sock_release(a);
+        sock_release(b);
+        return -ENFILE;
+    }
+    let fb = new_file(SOCK, 0, b, 2 | (kind & O_NONBLOCK));
+    if (fb == NONE) {
+        put_file(fa);
+        sock_release(b);
+        return -ENFILE;
+    }
+    let cloexec = (kind & O_CLOEXEC) != 0;
+    let x = install(fa, 0, cloexec);
+    if (x < 0) {
+        put_file(fb);
+        return x;
+    }
+    let y = install(fb, 0, cloexec);
+    if (y < 0) {
+        _ = sys_close(x as usize);
+        return y;
+    }
+    unsafe {
+        *int_to_ptr[i32](sv) = x as i32;
+        *int_to_ptr[i32](sv + 4) = y as i32;
+    }
+    return 0;
+}
+
+// The path of a struct sockaddr_un at addr, len bytes: its address in the
+// program, or 0 (abstract names, which nothing here connects to, too).
+fn sun_path(addr: usize, len: usize) usize {
+    if (len < 3 || !user_ok(addr, len, false)) { return 0; }
+    if (unsafe { *int_to_ptr[u16](addr) } != 1) { return 0; }
+    if (unsafe { *int_to_ptr[u8](addr + 2) } == 0) { return 0; }
+    if (user_strlen(addr + 2) < 0) { return 0; }
+    return addr + 2;
+}
+
+fn sys_bind(fd: usize, addr: usize, len: usize) i64 {
+    let (_, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    let s = r as usize;
+    if (unsafe { s_state[s] } == S_NETLINK) { return 0; }
+    if (unsafe { s_state[s] } != S_NEW || unsafe { s_node[s] } != NONE) { return -EINVAL; }
+    let path = sun_path(addr, len);
+    if (path == 0) { return if (len >= 3) 0 else -EINVAL; }      // an abstract name: taken, and unreachable
+    var buf = [256]u8{};
+    let l = user_new_path(AT_FDCWD, path, mut buf[..]);
+    if (l < 0) { return l; }
+    if (l == 0) { return -EADDRINUSE; }
+    if (find_node_nofollow(buf[..l as usize]) != MAX_NODES) { return -EADDRINUSE; }
+    let p = parent_of(buf[..l as usize]);
+    if (p < 0) { return p; }
+    if (unsafe { node_fs[p as usize] } != 0) { return -EOPNOTSUPP; }   // on a disk: not here
+    let n = add_node(buf[..l as usize], SOCKNODE, s, 0);
+    if (n == MAX_NODES) { return -ENOSPC; }
+    unsafe {
+        node_mode[n] = ((0x1ED & ~umask_now) & 0xFFF) as u32 | 0x1000;
+        s_node[s] = n;
+    }
+    return 0;
+}
+
+fn sys_listen(fd: usize) i64 {
+    let (_, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    let s = r as usize;
+    if (unsafe { s_state[s] } == S_LISTEN) { return 0; }
+    if (unsafe { s_state[s] } != S_NEW) { return -EINVAL; }
+    unsafe { s_state[s] = S_LISTEN; }
+    return 0;
+}
+
+// Connected at once, the other end waiting to be accepted, as on Linux.
+fn sys_connect(fd: usize, addr: usize, len: usize) i64 {
+    let (_, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    let s = r as usize;
+    let state = unsafe { s_state[s] };
+    if (state == S_NETLINK) { return 0; }
+    if (state == S_CONN) { return -EISCONN; }
+    if (state != S_NEW) { return -EINVAL; }
+    let path = sun_path(addr, len);
+    if (path == 0) { return -ECONNREFUSED; }
+    let n = user_path(AT_FDCWD, path);
+    if (n < 0) { return n; }
+    if (unsafe { node_kind[n as usize] } != SOCKNODE) { return -ECONNREFUSED; }
+    let l = unsafe { node_start[n as usize] };
+    if (l == NONE || unsafe { s_state[l] } != S_LISTEN) { return -ECONNREFUSED; }
+    if (unsafe { s_blen[l] } == BACKLOG) { return -EAGAIN; }
+    let t = new_socket(S_CONN);
+    if (t == NONE) { return -ENFILE; }
+    unsafe { s_pid[t] = s_pid[l]; }
+    if (!sock_connect_to(s, t)) {
+        sock_release(t);
+        return -ENOMEM;
+    }
+    unsafe {
+        s_backlog[l * BACKLOG + s_blen[l]] = t;
+        s_blen[l] += 1;
+    }
+    wake(CH_IO);
+    return 0;
+}
+
+fn sys_accept4(fd: usize, addr: usize, addrlen: usize, flags: usize) i64 {
+    let (f, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    let s = r as usize;
+    if (unsafe { s_state[s] } != S_LISTEN) { return -EINVAL; }
+    while (unsafe { s_blen[s] } == 0) {
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    let t = unsafe { s_backlog[s * BACKLOG] };
+    let nf = new_file(SOCK, 0, t, 2 | (flags & O_NONBLOCK));
+    if (nf == NONE) { return -ENFILE; }
+    unsafe {
+        for (i in 1..s_blen[s]) { s_backlog[s * BACKLOG + i - 1] = s_backlog[s * BACKLOG + i]; }
+        s_blen[s] -= 1;
+    }
+    if (addr != 0 && addrlen != 0 && user_ok(addrlen, 4, true) && user_ok(addr, 2, true)) {
+        unsafe {
+            *int_to_ptr[u16](addr) = 1;                     // AF_UNIX, unnamed
+            *int_to_ptr[u32](addrlen) = 2;
+        }
+    }
+    return install(nf, 0, (flags & O_CLOEXEC) != 0);
+}
+
+fn sys_shutdown(fd: usize, how: usize) i64 {
+    let (_, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    let s = r as usize;
+    if (unsafe { s_state[s] } != S_CONN) { return -ENOTCONN; }
+    unsafe {
+        if (how != 1) { s_hup[s] = true; }                  // SHUT_RD, SHUT_RDWR
+        if (how != 0 && s_peer[s] != NONE) { s_hup[s_peer[s]] = true; }
+    }
+    wake(CH_IO);
+    return 0;
+}
+
+fn sys_getsockopt(fd: usize, level: usize, opt: usize, val: usize, lenp: usize) i64 {
+    let (_, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    let s = r as usize;
+    if (!user_ok(lenp, 4, true)) { return -EFAULT; }
+    let room = unsafe { *int_to_ptr[u32](lenp) } as usize;
+    if (level == 1 && opt == 17) {                          // SO_PEERCRED: pid, uid, gid
+        if (room < 12 || !user_ok(val, 12, true)) { return -EINVAL; }
+        let p = unsafe { s_peer[s] };
+        unsafe {
+            *int_to_ptr[u32](val) = (if (p == NONE) 0 else s_pid[p]) as u32;
+            *int_to_ptr[u32](val + 4) = 0;
+            *int_to_ptr[u32](val + 8) = 0;
+            *int_to_ptr[u32](lenp) = 12;
+        }
+        return 0;
+    }
+    if (room < 4 || !user_ok(val, 4, true)) { return -EINVAL; }
+    let v: usize = if (level != 1) 0 else match (opt) {
+        3 => 1,                                             // SO_TYPE: stream
+        7, 8 => sock_size(),                                // SO_SNDBUF, SO_RCVBUF
+        30 => if (unsafe { s_state[s] } == S_LISTEN) 1 else 0,   // SO_ACCEPTCONN
+        39 => if (unsafe { s_state[s] } == S_NETLINK) 16 else 1, // SO_DOMAIN
+        _ => 0,                                             // SO_ERROR and the rest
+    };
+    unsafe {
+        *int_to_ptr[u32](val) = v as u32;
+        *int_to_ptr[u32](lenp) = 4;
+    }
+    return 0;
+}
+
+fn sys_getsockname(fd: usize, addr: usize, lenp: usize) i64 {
+    let (_, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    if (!user_ok(lenp, 4, true) || unsafe { *int_to_ptr[u32](lenp) } < 2 || !user_ok(addr, 2, true)) { return -EINVAL; }
+    unsafe {
+        *int_to_ptr[u16](addr) = if (s_state[r as usize] == S_NETLINK) 16 else 1;
+        *int_to_ptr[u32](lenp) = 2;
+    }
+    return 0;
+}
+
+// Bytes from the program's iovecs into socket s's peer, with rights
+// (open files, already counted once more each) arriving with the first:
+// how many, all of them unless it doesn't block.
+fn sock_send(f: usize, s: usize, iov: usize, count: usize, rights: []usize, flags: usize) i64 {
+    var total: usize = 0;
+    for (i in 0..count) { total += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
+    let nonblock = unsafe { f_flags[f] & O_NONBLOCK } != 0 || (flags & MSG_DONTWAIT) != 0;
+    var given = false;
+    var done: usize = 0;
+    var i: usize = 0;
+    var off: usize = 0;
+    while (done < total || !given) {
+        let p = unsafe { s_peer[s] };
+        if (unsafe { s_state[s] } != S_CONN) { return -ENOTCONN; }
+        if (p == NONE || unsafe { s_hup[p] }) {
+            if ((flags & MSG_NOSIGNAL) == 0 && acts(unsafe { current }, 13)) { post(unsafe { current }, 13); }
+            for (k in 0..rights.len()) { if (!given) { put_file(rights[k]); } }
+            return if (done > 0) done as i64 else -EPIPE;
+        }
+        if (!given) {
+            if (unsafe { r_len[p] } + rights.len() > MAX_RIGHTS) {
+                for (k in 0..rights.len()) { put_file(rights[k]); }
+                return -ENOBUFS;
+            }
+            for (k in 0..rights.len()) {
+                unsafe {
+                    r_file[p * MAX_RIGHTS + r_len[p]] = rights[k];
+                    r_at[p * MAX_RIGHTS + r_len[p]] = s_taken[p] + s_len[p];
+                    r_len[p] += 1;
+                }
+            }
+            given = true;
+            if (total == 0) { break; }
+        }
+        let size = sock_size();
+        let room = size - unsafe { s_len[p] };
+        if (room == 0) {
+            if (nonblock) { return if (done > 0) done as i64 else -EAGAIN; }
+            block(CH_IO);
+            if (interrupted()) { return if (done > 0) done as i64 else -ERESTART; }
+            continue;
+        }
+        var put: usize = 0;
+        while (put < room && i < count) {
+            let (base, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+            if (off == len) {
+                i += 1;
+                off = 0;
+                continue;
+            }
+            let n = min_u(len - off, room - put);
+            unsafe {
+                let ring = mm.DIRECT + s_buf[p];
+                let tail = (s_head[p] + s_len[p]) % size;
+                for (k in 0..n) { *int_to_ptr[u8](ring + (tail + k) % size) = *int_to_ptr[u8](base + off + k); }
+                s_len[p] += n;
+            }
+            off += n;
+            put += n;
+        }
+        done += put;
+        wake(CH_IO);
+    }
+    return done as i64;
+}
+
+// Bytes from socket s into the program's iovecs, and the open files that
+// came with them as descriptors into the control buffer at ctrl (room
+// bytes; what was used at *ctrl_used, MSG_CTRUNC in *flags_at if some did
+// not fit): how many bytes, 0 at the end.
+fn sock_recv(f: usize, s: usize, iov: usize, count: usize, ctrl: usize, room: usize, ctrl_used: usize, flags_at: usize, flags: usize) i64 {
+    var want: usize = 0;
+    for (i in 0..count) { want += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
+    let nonblock = unsafe { f_flags[f] & O_NONBLOCK } != 0 || (flags & MSG_DONTWAIT) != 0;
+    if (unsafe { s_state[s] } == S_NETLINK) { return if (nonblock) -EAGAIN else 0; }
+    if (unsafe { s_state[s] } != S_CONN) { return -ENOTCONN; }
+    while (unsafe { s_len[s] } == 0 && unsafe { r_len[s] } == 0) {
+        if (unsafe { s_hup[s] } || unsafe { s_peer[s] } == NONE) { return 0; }
+        if (nonblock) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    let size = sock_size();
+    let n = min_u(want, unsafe { s_len[s] });
+    var got: usize = 0;
+    var i: usize = 0;
+    while (got < n && i < count) {
+        let (base, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        let k = min_u(len, n - got);
+        unsafe {
+            let ring = mm.DIRECT + s_buf[s];
+            for (j in 0..k) { *int_to_ptr[u8](base + j) = *int_to_ptr[u8](ring + (s_head[s] + got + j) % size); }
+        }
+        got += k;
+        i += 1;
+    }
+    unsafe {
+        s_head[s] = (s_head[s] + n) % size;
+        s_len[s] -= n;
+        s_taken[s] += n;
+    }
+    // The open files whose first byte has now been read (or that came
+    // with nothing to read).
+    var fit = if (room >= 16) (room - 16) / 4 else 0;
+    var given: usize = 0;
+    var cut = false;
+    while (unsafe { r_len[s] } > 0 && (unsafe { r_at[s * MAX_RIGHTS] } < unsafe { s_taken[s] } || unsafe { s_len[s] } == 0)) {
+        let rf = unsafe { r_file[s * MAX_RIGHTS] };
+        unsafe {
+            for (k in 1..r_len[s]) {
+                r_file[s * MAX_RIGHTS + k - 1] = r_file[s * MAX_RIGHTS + k];
+                r_at[s * MAX_RIGHTS + k - 1] = r_at[s * MAX_RIGHTS + k];
+            }
+            r_len[s] -= 1;
+        }
+        if (given == fit) {
+            put_file(rf);
+            cut = true;
+            continue;
+        }
+        let fd = install(rf, 0, (flags & MSG_CMSG_CLOEXEC) != 0);
+        if (fd < 0) {
+            cut = true;
+            continue;
+        }
+        unsafe { *int_to_ptr[i32](ctrl + 16 + 4 * given) = fd as i32; }
+        given += 1;
+    }
+    _ = fit;
+    unsafe {
+        if (given > 0) {
+            *int_to_ptr[u64](ctrl) = (16 + 4 * given) as u64;   // cmsg_len
+            *int_to_ptr[u32](ctrl + 8) = 1;                     // SOL_SOCKET
+            *int_to_ptr[u32](ctrl + 12) = 1;                    // SCM_RIGHTS
+        }
+        if (ctrl_used != 0) { *int_to_ptr[u64](ctrl_used) = if (given > 0) ((16 + 4 * given + 7) & ~(7 as usize)) as u64 else 0; }
+        if (flags_at != 0) { *int_to_ptr[u32](flags_at) = if (cut) 8 else 0; }   // MSG_CTRUNC
+    }
+    wake(CH_IO);
+    return n as i64;
+}
+
+fn iov_ok(iov: usize, count: usize, write: bool) bool {
+    if (count > 1024 || !user_ok(iov, 16 * count, false)) { return false; }
+    for (i in 0..count) {
+        let (base, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        if (len > 0 && !user_ok(base, len, write)) { return false; }
+    }
+    return true;
+}
+
+// write and read on a socket: one iovec.
+fn sock_write(f: usize, buf: usize, len: usize) i64 {
+    let iov = [2]usize{ buf, len };
+    let none = [1]usize{ 0 };
+    return sock_send(f, unsafe { f_obj[f] }, unsafe { ptr_to_int(ptr_of(iov)) }, 1, none[..0], 0);
+}
+
+fn sock_read(f: usize, buf: usize, len: usize) i64 {
+    let iov = [2]usize{ buf, len };
+    return sock_recv(f, unsafe { f_obj[f] }, unsafe { ptr_to_int(ptr_of(iov)) }, 1, 0, 0, 0, 0, 0);
+}
+
+fn sys_sendto(fd: usize, buf: usize, len: usize, flags: usize) i64 {
+    let (f, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    if (!user_ok(buf, len, false)) { return -EFAULT; }
+    if (unsafe { s_state[r as usize] } == S_NETLINK) { return len as i64; }
+    let iov = [2]usize{ buf, len };
+    let none = [1]usize{ 0 };
+    return sock_send(f, r as usize, unsafe { ptr_to_int(ptr_of(iov)) }, 1, none[..0], flags);
+}
+
+fn sys_recvfrom(fd: usize, buf: usize, len: usize, flags: usize, addr: usize, addrlen: usize) i64 {
+    let (f, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    if (!user_ok(buf, len, true)) { return -EFAULT; }
+    if (addrlen != 0 && user_ok(addrlen, 4, true)) { unsafe { *int_to_ptr[u32](addrlen) = 0; } }
+    _ = addr;
+    let iov = [2]usize{ buf, len };
+    return sock_recv(f, r as usize, unsafe { ptr_to_int(ptr_of(iov)) }, 1, 0, 0, 0, 0, flags);
+}
+
+// struct msghdr: name 0, namelen 8, iov 16, iovlen 24, control 32,
+// controllen 40, flags 48.
+fn sys_sendmsg(fd: usize, msg: usize, flags: usize) i64 {
+    let (f, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    if (!user_ok(msg, 56, false)) { return -EFAULT; }
+    let (iov, count, ctrl, clen) = unsafe { (*int_to_ptr[usize](msg + 16), *int_to_ptr[usize](msg + 24),
+                                             *int_to_ptr[usize](msg + 32), *int_to_ptr[usize](msg + 40)) };
+    if (!iov_ok(iov, count, false)) { return -EFAULT; }
+    if (unsafe { s_state[r as usize] } == S_NETLINK) {
+        var total: usize = 0;
+        for (i in 0..count) { total += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
+        return total as i64;
+    }
+    var rights = [64]usize{};
+    var n: usize = 0;
+    if (clen > 0) {
+        if (!user_ok(ctrl, clen, false)) { return -EFAULT; }
+        var at: usize = 0;
+        while (at + 16 <= clen) {
+            let (len, level, kind) = unsafe { (*int_to_ptr[u64](ctrl + at) as usize, *int_to_ptr[u32](ctrl + at + 8), *int_to_ptr[u32](ctrl + at + 12)) };
+            if (len < 16 || at + len > clen) { break; }
+            if (level == 1 && kind == 1) {                  // SCM_RIGHTS
+                for (k in 0..((len - 16) / 4)) {
+                    let rf = file_of(unsafe { *int_to_ptr[i32](ctrl + at + 16 + 4 * k) } as usize);
+                    if (rf == NONE || n == 64) {
+                        for (j in 0..n) { put_file(rights[j]); }
+                        return if (rf == NONE) -EBADF else -ETOOMANYREFS;
+                    }
+                    unsafe { f_refs[rf] += 1; }
+                    rights[n] = rf;
+                    n += 1;
+                }
+            }
+            at += (len + 7) & ~(7 as usize);
+        }
+    }
+    return sock_send(f, r as usize, iov, count, rights[..n], flags);
+}
+
+fn sys_recvmsg(fd: usize, msg: usize, flags: usize) i64 {
+    let (f, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    if (!user_ok(msg, 56, true)) { return -EFAULT; }
+    let (iov, count, ctrl, clen) = unsafe { (*int_to_ptr[usize](msg + 16), *int_to_ptr[usize](msg + 24),
+                                             *int_to_ptr[usize](msg + 32), *int_to_ptr[usize](msg + 40)) };
+    if (!iov_ok(iov, count, true)) { return -EFAULT; }
+    if (clen > 0 && !user_ok(ctrl, clen, true)) { return -EFAULT; }
+    unsafe { *int_to_ptr[u32](msg + 8) = 0; }               // no name
+    return sock_recv(f, r as usize, iov, count, ctrl, if (ctrl == 0) 0 else clen, msg + 40, msg + 48, flags);
+}
+
+fn sock_ready(s: usize) u32 {
+    unsafe {
+        let state = s_state[s];
+        if (state == S_NETLINK) { return POLLOUT; }
+        if (state == S_LISTEN) { return if (s_blen[s] > 0) POLLIN else 0; }
+        if (state != S_CONN) { return POLLOUT | POLLHUP; }
+        var m: u32 = 0;
+        if (s_len[s] > 0 || r_len[s] > 0) { m |= POLLIN; }
+        let p = s_peer[s];
+        if (s_hup[s] || p == NONE) { m |= POLLIN | POLLHUP | POLLRDHUP; }
+        if (p != NONE && !s_hup[p] && s_len[p] < sock_size()) { m |= POLLOUT; }
+        return m;
+    }
+}
+
+// ---- eventfd, timerfd, signalfd -----------------------------------------------------------
+
+let MAX_EVENTS: usize = 64;
+var ev_used: [64]bool;
+var ev_count: [64]u64;
+var ev_semaphore: [64]bool;
+
+fn sys_eventfd2(initval: usize, flags: usize) i64 {
+    for (e in 0..MAX_EVENTS) {
+        unsafe {
+            if (ev_used[e]) { continue; }
+            let f = new_file(EVENTFD, 0, e, 2 | (flags & O_NONBLOCK));
+            if (f == NONE) { return -ENFILE; }
+            ev_used[e] = true;
+            ev_count[e] = (initval & 0xFFFFFFFF) as u64;
+            ev_semaphore[e] = (flags & 1) != 0;
+            return install(f, 0, (flags & O_CLOEXEC) != 0);
+        }
+    }
+    return -ENFILE;
+}
+
+fn eventfd_read(f: usize, buf: usize, len: usize) i64 {
+    if (len < 8) { return -EINVAL; }
+    let e = unsafe { f_obj[f] };
+    while (unsafe { ev_count[e] } == 0) {
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    unsafe {
+        let v = if (ev_semaphore[e]) 1 as u64 else ev_count[e];
+        ev_count[e] -= v;
+        *int_to_ptr[u64](buf) = v;
+    }
+    wake(CH_IO);
+    return 8;
+}
+
+fn eventfd_write(f: usize, buf: usize, len: usize) i64 {
+    if (len < 8) { return -EINVAL; }
+    let v = unsafe { *int_to_ptr[u64](buf) };
+    if (v == 0xFFFFFFFFFFFFFFFF) { return -EINVAL; }
+    unsafe { ev_count[f_obj[f]] += v; }
+    wake(CH_IO);
+    return 8;
+}
+
+// Timers: their next expiry in nanos (0: disarmed) and their interval.
+let MAX_TIMERS: usize = 64;
+var tm_used: [64]bool;
+var tm_deadline: [64]u64;
+var tm_interval: [64]u64;
+var tm_wall: [64]bool;                  // CLOCK_REALTIME: absolute times are the wall clock's
+var tm_woken: [64]bool;                 // its expiry has woken the waiters
+
+fn sys_timerfd_create(clock_id: usize, flags: usize) i64 {
+    for (t in 0..MAX_TIMERS) {
+        unsafe {
+            if (tm_used[t]) { continue; }
+            let f = new_file(TIMERFD, 0, t, 2 | (flags & O_NONBLOCK));
+            if (f == NONE) { return -ENFILE; }
+            tm_used[t] = true;
+            tm_deadline[t] = 0;
+            tm_interval[t] = 0;
+            tm_wall[t] = is_wall_clock(clock_id);
+            tm_woken[t] = false;
+            return install(f, 0, (flags & O_CLOEXEC) != 0);
+        }
+    }
+    return -ENFILE;
+}
+
+fn timer_of(fd: usize) usize {
+    let f = file_of(fd);
+    if (f == NONE || unsafe { f_kind[f] } != TIMERFD) { return NONE; }
+    return unsafe { f_obj[f] };
+}
+
+fn ts_nanos(at: usize) u64 {
+    return unsafe { *int_to_ptr[u64](at) * 1000000000 + *int_to_ptr[u64](at + 8) };
+}
+
+fn put_ts(at: usize, ns: u64) {
+    unsafe {
+        *int_to_ptr[u64](at) = ns / 1000000000;
+        *int_to_ptr[u64](at + 8) = ns % 1000000000;
+    }
+}
+
+fn timer_get(t: usize, old: usize) {
+    let now = nanos();
+    let d = unsafe { tm_deadline[t] };
+    put_ts(old, unsafe { tm_interval[t] });
+    put_ts(old + 16, if (d == 0) 0 else if (d > now) d - now else 1);
+}
+
+fn sys_timerfd_settime(fd: usize, flags: usize, new: usize, old: usize) i64 {
+    let t = timer_of(fd);
+    if (t == NONE) { return -EBADF; }
+    if (!user_ok(new, 32, false) || (old != 0 && !user_ok(old, 32, true))) { return -EFAULT; }
+    if (old != 0) { timer_get(t, old); }
+    let interval = ts_nanos(new);
+    let value = ts_nanos(new + 16);
+    var deadline: u64 = 0;
+    if (value != 0) {
+        if ((flags & 1) == 0) {                             // relative
+            deadline = nanos() + value;
+        } else if (unsafe { tm_wall[t] }) {                 // the wall clock's time
+            let now = wall_nanos();
+            deadline = nanos() + (if (value > now) value - now else 0);
+        } else {
+            deadline = value;
+        }
+        if (deadline == 0) { deadline = 1; }
+    }
+    unsafe {
+        tm_interval[t] = interval;
+        tm_deadline[t] = deadline;
+        tm_woken[t] = false;
+    }
+    wake(CH_IO);
+    return 0;
+}
+
+fn sys_timerfd_gettime(fd: usize, cur_value: usize) i64 {
+    let t = timer_of(fd);
+    if (t == NONE) { return -EBADF; }
+    if (!user_ok(cur_value, 32, true)) { return -EFAULT; }
+    timer_get(t, cur_value);
+    return 0;
+}
+
+// How often timer t has expired since it was last read; it moves on.
+fn timer_take(t: usize) u64 {
+    let now = nanos();
+    unsafe {
+        let d = tm_deadline[t];
+        if (d == 0 || now < d) { return 0; }
+        var n: u64 = 1;
+        if (tm_interval[t] == 0) {
+            tm_deadline[t] = 0;
+        } else {
+            n = 1 + (now - d) / tm_interval[t];
+            tm_deadline[t] = d + n * tm_interval[t];
+        }
+        tm_woken[t] = false;
+        return n;
+    }
+}
+
+fn timerfd_read(f: usize, buf: usize, len: usize) i64 {
+    if (len < 8) { return -EINVAL; }
+    let t = unsafe { f_obj[f] };
+    while (true) {
+        let n = timer_take(t);
+        if (n > 0) {
+            unsafe { *int_to_ptr[u64](buf) = n; }
+            return 8;
+        }
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        _ = block_until(CH_IO, unsafe { tm_deadline[t] });
+        if (interrupted()) { return -ERESTART; }
+    }
+    return 0;
+}
+
+// From the timer: waiters on descriptors woken for timers that expired.
+fn timers_tick(now: u64) {
+    var any = false;
+    for (t in 0..MAX_TIMERS) {
+        unsafe {
+            if (tm_used[t] && tm_deadline[t] != 0 && now >= tm_deadline[t] && !tm_woken[t]) {
+                tm_woken[t] = true;
+                any = true;
+            }
+        }
+    }
+    if (any) { wake(CH_IO); }
+}
+
+// signalfd: the signals of its mask that are pending, taken by reading.
+fn sys_signalfd4(fd: usize, mask: usize, size: usize, flags: usize) i64 {
+    if (size != 8 || !user_ok(mask, 8, false)) { return -EINVAL; }
+    let m = unsafe { *int_to_ptr[u64](mask) } & ~(bit(9) | bit(19));   // not SIGKILL, SIGSTOP
+    if (sign32(fd) == -1) {
+        let f = new_file(SIGNALFD, 0, m as usize, 2 | (flags & O_NONBLOCK));
+        if (f == NONE) { return -ENFILE; }
+        return install(f, 0, (flags & O_CLOEXEC) != 0);
+    }
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    if (unsafe { f_kind[f] } != SIGNALFD) { return -EINVAL; }
+    unsafe { f_obj[f] = m as usize; }
+    return fd as i64;
+}
+
+// struct signalfd_siginfo, 128 bytes each, for as many as fit and are pending.
+fn signalfd_read(f: usize, buf: usize, len: usize) i64 {
+    if (len < 128) { return -EINVAL; }
+    let m = unsafe { f_obj[f] } as u64;
+    while (true) {
+        let pending = unsafe { t_pending[current] } & m;
+        if (pending != 0) {
+            var done: usize = 0;
+            for (sig in (1 as usize)..65) {
+                if (done + 128 > len) { break; }
+                if ((pending & bit(sig)) == 0) { continue; }
+                unsafe {
+                    t_pending[current] &= ~bit(sig);
+                    for (k in 0..(16 as usize)) { *int_to_ptr[u64](buf + done + 8 * k) = 0; }
+                    *int_to_ptr[u32](buf + done) = sig as u32;
+                }
+                done += 128;
+            }
+            return done as i64;
+        }
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    return 0;
+}
+
+// ---- memfd ----------------------------------------------------------------------------------
+
+var memfd_next: usize;
+
+// A file in memory with no name in the tree, gone at its last close.
+fn sys_memfd_create(name: usize, flags: usize) i64 {
+    _ = name;
+    var path = [32]u8{};
+    var len: usize = 0;
+    for (c in "/.memfd-".bytes()) {
+        path[len] = c;
+        len += 1;
+    }
+    var v = unsafe { memfd_next };
+    unsafe { memfd_next += 1; }
+    var digits = [20]u8{};
+    var d: usize = 0;
+    while (d == 0 || v > 0) {
+        digits[d] = 48 + (v % 10) as u8;
+        v /= 10;
+        d += 1;
+    }
+    while (d > 0) {
+        d -= 1;
+        path[len] = digits[d];
+        len += 1;
+    }
+    let n = add_node(path[..len], REG, 0, 0);
+    if (n == MAX_NODES) { return -ENOMEM; }
+    let f = new_file(REG, n, 0, 2);
+    if (f == NONE) {
+        free_node(n);
+        return -ENFILE;
+    }
+    unsafe {
+        node_mode[n] = 0x1180;
+        node_gone[n] = true;                                // no name: freed at the last close
+        node_len[n] = 0;
+        node_parent[n] = NONE;
+    }
+    return install(f, 0, (flags & 1) != 0);                 // MFD_CLOEXEC
+}
+
+// Space for a file: as Linux's mode 0 does, the file grows to hold it.
+fn sys_fallocate(fd: usize, mode: usize, off: usize, len: usize) i64 {
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    if (unsafe { f_kind[f] } != REG) { return -ENODEV; }
+    if (unsafe { f_flags[f] & 3 } == 0) { return -EBADF; }
+    if (mode != 0) { return -EOPNOTSUPP; }
+    let n = unsafe { f_node[f] };
+    if (off + len > node_size(n)) { return truncate_node(n, off + len); }
+    return 0;
 }
 
 // ---- pipes ----------------------------------------------------------------------
@@ -3968,6 +4919,16 @@ fn ready_mask(f: usize) u32 {
         }
         if (kind == PIDFD) { return if (group_alive(f_obj[f])) 0 else POLLIN; }
         if (kind == EPOLL) { return 0; }
+        if (kind == SOCK) { return sock_ready(f_obj[f]); }
+        if (kind == EVENTFD) {
+            let e = f_obj[f];
+            return (if (ev_count[e] > 0) POLLIN else 0) | (if (ev_count[e] < 0xFFFFFFFFFFFFFFFE) POLLOUT else 0);
+        }
+        if (kind == TIMERFD) {
+            let t = f_obj[f];
+            return if (tm_deadline[t] != 0 && nanos() >= tm_deadline[t]) POLLIN else 0;
+        }
+        if (kind == SIGNALFD) { return if ((t_pending[current] & (f_obj[f] as u64)) != 0) POLLIN else 0; }
         if (kind == CONSOLE) { return if (tty_readable()) POLLIN | POLLOUT else POLLOUT; }
         return POLLIN | POLLOUT;
     }
@@ -4000,7 +4961,7 @@ fn wait_io(deadline: u64) i64 {
 }
 
 fn sys_poll(fds: usize, n: usize, deadline: u64) i64 {
-    if (n > 64 || !user_ok(fds, 8 * n, true)) { return -EFAULT; }
+    if (n > 256 || !user_ok(fds, 8 * n, true)) { return -EFAULT; }
     while (true) {
         var ready: i64 = 0;
         for (i in 0..n) {
@@ -4037,15 +4998,15 @@ fn sys_pidfd_open(pid: usize, flags: usize) i64 {
 // descriptor it was added by, the events wanted and the caller's data.
 // Level-triggered; EPOLLONESHOT disarms an entry once it is reported.
 let MAX_EPOLLS: usize = 16;
-let EP_SIZE: usize = 32;
+let EP_SIZE: usize = 128;
 let EPOLLONESHOT: u32 = 0x40000000;
 
 var ep_used: [16]bool;
-var ep_file: [512]usize;                // file + 1, 0: a free entry
-var ep_fd: [512]usize;
-var ep_events: [512]u32;
-var ep_data: [512]u64;
-var ep_armed: [512]bool;
+var ep_file: [2048]usize;               // file + 1, 0: a free entry
+var ep_fd: [2048]usize;
+var ep_events: [2048]u32;
+var ep_data: [2048]u64;
+var ep_armed: [2048]bool;
 
 fn sys_epoll_create(flags: usize) i64 {
     for (e in 0..MAX_EPOLLS) {
@@ -4618,7 +5579,7 @@ fn removable(n: usize, dir: bool) i64 {
         return 0;
     }
     if (kind == DIR) { return -EISDIR; }
-    if (kind != REG && unsafe { node_fs[n] } == 0) { return -EPERM; }
+    if (kind != REG && kind != SOCKNODE && unsafe { node_fs[n] } == 0) { return -EPERM; }
     return 0;
 }
 
@@ -4859,6 +5820,7 @@ fn fill_stat(st: usize, n: usize) i64 {
             10 => (0x21B6, 0x0105),                         // zero
             11 => (0x21B6, 0x0109),                         // urandom
             12 => (0x61B0, disk_rdev(node_start[n])),        // a disk, rw-rw----
+            16 => (0xC1ED, 0),                              // a socket's name
             _ => (0x21B0, 0x1D00),                          // fb0, rw-rw----
         };
         *int_to_ptr[u32](st + 24) = if (node_mode[n] != 0) (mode & 0xF000) | (node_mode[n] & 0xFFF) else mode;
@@ -4878,7 +5840,13 @@ fn sys_fstat(fd: usize, st: usize) i64 {
         if (r == 0) { unsafe { *int_to_ptr[u32](st + 24) = 0x1180; } }   // a FIFO, rw-------
         return r;
     }
-    return fill_stat(st, if (kind == PIDFD || kind == EPOLL) MAX_NODES else node_of(fd));
+    if (kind == SOCK) {
+        let r = fill_stat(st, MAX_NODES);
+        if (r == 0) { unsafe { *int_to_ptr[u32](st + 24) = 0xC1FF; } }   // a socket
+        return r;
+    }
+    let none = kind == PIDFD || kind == EPOLL || kind == EVENTFD || kind == TIMERFD || kind == SIGNALFD;
+    return fill_stat(st, if (none) MAX_NODES else node_of(fd));
 }
 
 fn sys_stat(dirfd: usize, path: usize, st: usize, follow: bool) i64 {
@@ -5870,7 +6838,24 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
             }
             return at as i64;
         }
-        if (!mm.map_fresh(root(), at, at + size, pte)) {
+        let map_shared = (flags & 3) == 1;                      // MAP_SHARED
+        if (map_shared && kind == REG) {
+            // The file's own pages: what one process writes there, the
+            // others mapping it, and read and write, see.
+            let n = node_of(fd);
+            var p: usize = 0;
+            while (p < size) {
+                let pa = own_page(n, (off + p) / mm.PAGE);
+                if (pa == 0 || !mm.map(root(), at + p, pa, pte | mm.SHARED)) {
+                    mm.unmap(root(), at, at + p);                // what was mapped of it
+                    return -ENOMEM;
+                }
+                mm.get_page(pa);
+                p += mm.PAGE;
+            }
+            return at as i64;
+        }
+        if (!mm.map_fresh(root(), at, at + size, pte | (if (map_shared) mm.SHARED else 0))) {   // shared: by a fork too
             mm.unmap(root(), at, at + size);
             return -ENOMEM;
         }
@@ -5907,7 +6892,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) i64 {
         while (va < end) {
             let e = mm.lookup(r, va);
             if ((e & mm.PRESENT) != 0) {
-                mm.set_flags(r, va, flags | (e & mm.DEVICE));
+                mm.set_flags(r, va, flags | (e & (mm.DEVICE | mm.SHARED)));
             } else if (!mm.map_fresh(r, va, va + mm.PAGE, flags)) {
                 return -ENOMEM;
             }
@@ -6053,6 +7038,14 @@ fn sys_clock_gettime(which: usize, ts: usize) i64 {
         *int_to_ptr[u64](ts) = ns / 1000000000;
         *int_to_ptr[u64](ts + 8) = ns % 1000000000;
     }
+    return 0;
+}
+
+// Every clock counts nanoseconds.
+fn sys_clock_getres(ts: usize) i64 {
+    if (ts == 0) { return 0; }
+    if (!user_ok(ts, 16, true)) { return -EFAULT; }
+    put_ts(ts, 1);
     return 0;
 }
 

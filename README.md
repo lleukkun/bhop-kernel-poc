@@ -111,9 +111,13 @@ serial port, mirrored on the VGA text screen):
   program ends, the text screen comes back, font, palette and contents.
   `fbbunny` is the hopping bunny, as a program in user mode;
 - `mm/mm.bhop`: a buddy allocator for physical memory, from the Multiboot
-  memory map, and four-level page tables. Each process gets its own address
-  space, freed when it exits; `mem` in the kernel monitor shows that every
-  page came back;
+  memory map, and four-level page tables. Every physical page has an entry
+  in one contiguous frame table, placed in RAM at boot (as zsos does it):
+  whether it is RAM, whether it starts a free block and of what order, and
+  how many own it. A page shared by mappings, or by a file and a mapping,
+  is freed with its last owner. Each process gets its own address space,
+  freed when it exits; `mem` in the kernel monitor shows that every page
+  came back;
 - `elf/elf.bhop`: the ELF loader (`PT_LOAD`, `PT_INTERP`, position-independent
   files) and the initial stack with argv, envp and the auxiliary vector;
 - threads (`clone` with `CLONE_VM`, `CLONE_THREAD`, `CLONE_SETTLS`,
@@ -127,6 +131,14 @@ serial port, mirrored on the VGA text screen):
   BunnyHopper's std needs for `os.Command`: `user/capture.bhop` runs a
   program with `Command.output()`, which waits for it on a pidfd from a
   second thread;
+- what Wayland needs: Unix stream sockets (`socketpair`, or `bind` to a name
+  in the tree, `listen`, `connect`, `accept4`), with open files passed in
+  `SCM_RIGHTS` and the peer's pid in `SO_PEERCRED`; `memfd_create`,
+  `fallocate` and `MAP_SHARED` (a file's own pages, seen by every process
+  that maps it, a child after `fork` too); `eventfd`, `timerfd` and
+  `signalfd` (a signal every thread blocks stays pending for it, even one
+  ignored by default, as `SIGCHLD`). A netlink socket takes what it is sent
+  and never has anything to read. `user/unix.c` checks them all;
 - signals as Linux has them: actions per process and masks per thread,
   handlers that run on the program's stack in an `rt_sigframe` with every
   register and the FPU state, `rt_sigreturn`, `SA_RESTART` (a blocking
@@ -449,6 +461,24 @@ the compiler, by default `bhopc` on `PATH`:
 ```
 BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
 ```
+
+### Weston
+
+`user/weston.sh` (after `user/build.sh`) adds Weston 13, the Wayland
+compositor, to the tree: Ubuntu 24.04's packages, fetched by exact version
+and checked by SHA-256, with the libraries they need copied from the build
+machine (Ubuntu 24.04 too) and the xkb files of a US keyboard. On the OS,
+in busybox's `ash`:
+
+```
+weston-headless &              # no screen yet: clients draw into memory
+wl weston-simple-shm           # a client, on /run/user/0/wayland-0
+```
+
+`os-weston-test.sh` counts the frames `weston-simple-shm` gets through
+Weston in three seconds (about 110), checks that Weston quits on
+`SIGTERM` (through its `signalfd`), and that every page comes back. It is
+skipped when the tree has no Weston.
 
 ## What it relies on, and what's missing
 
