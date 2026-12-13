@@ -131,7 +131,9 @@ serial port, mirrored on the VGA text screen):
   register and the FPU state, `rt_sigreturn`, `SA_RESTART` (a blocking
   call starts again) or `EINTR`, `SA_NODEFER`, `SA_RESETHAND`,
   `sigsuspend`, `SIGCHLD`, and faults that go to a handler if there is
-  one or end the program with the signal Linux would send;
+  one or end the program with the signal Linux would send. Stop signals
+  stop a process, all its threads, until `SIGCONT`, and `wait4` and
+  `waitid` tell the parent (`WUNTRACED`, `WCONTINUED`): job control;
 - process groups and sessions (`setpgid`, `setsid`, `kill` to a group),
   and a terminal: termios kept and obeyed (canonical lines with erase,
   kill and word erase, or raw bytes with `VMIN`/`VTIME`; echo; `ISIG`, so
@@ -156,7 +158,8 @@ terminfo entry it needs, and busybox (if this machine has a static one)
 for the usual commands: its applets are links, which the kernel gets as
 more paths of one module. zsh runs interactively, on the serial port or on
 the screen and keyboard: its line editor in raw mode, colours, history,
-Tab completion, job control with Ctrl-C, pipelines of busybox programs,
+Tab completion, job control (Ctrl-C, Ctrl-Z, `bg`, `fg`, `jobs`, `kill
+-STOP`), pipelines of busybox programs,
 redirection to files, scripts, `vi` and `less`, and its history file in
 `/root`, for as long as the machine runs. Type `zsh` at bsh's prompt, or
 boot into it with `INIT=/bin/zsh ./os-run.sh` (the kernel's `init=`
