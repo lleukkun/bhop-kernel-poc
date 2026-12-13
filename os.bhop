@@ -3934,12 +3934,7 @@ fn user_new_path(dirfd: usize, path: usize, buf: []mut u8) i64 {
         if (kind != DIR) { return -ENOTDIR; }
         base = node_of(dirfd);
     }
-    // The path is copied first: given as raw_slice(...) straight to
-    // normalize, the native backend passed base as its pointer.
-    if (n >= 256) { return -ENAMETOOLONG; }
-    var given = [256]u8{};
-    for (k in 0..(n as usize)) { given[k] = unsafe { *int_to_ptr[u8](path + k) }; }
-    let len = normalize(base, given[..n as usize], mut buf);
+    let len = unsafe { normalize(base, raw_slice(int_to_ptr[u8](path), n as usize), mut buf) };
     if (len == NONE || len >= PATH_MAX) { return -ENAMETOOLONG; }
     return len as i64;
 }

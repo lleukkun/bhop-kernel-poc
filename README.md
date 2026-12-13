@@ -302,8 +302,10 @@ since QEMU loads only 32-bit ELF.
 | `screenshot.py`, `record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |
 
 Requires `qemu-system-x86_64`, GCC, binutils and a `bhopc` built from
-https://github.com/bhop-lang/bhop (tested at commit 32fd4d3; the demos need
-bhop-lang/bhop#15, tested at d5f9313). `BHOPC` selects
+https://github.com/bhop-lang/bhop with bhop-lang/bhop#15 (`volatile_store`,
+which every kernel's `vga` module uses), tested at commit da3cb9c with #15
+on top. Older compilers miscompile the OS kernel (bhop-lang/bhop#26, below).
+`BHOPC` selects
 the compiler, by default `bhopc` on `PATH`:
 
 ```
@@ -336,11 +338,10 @@ BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
 - The native backend loses a quotient used as `raw_slice`'s length
   (`raw_slice(p, n / 8)` gets a garbage length at `--opt=1` and above; the C
   backend and `--opt=debug` are right; bhop-lang/bhop#17). `mm.zero` uses
-  `n >> 3` instead. In another call, `normalize(base, raw_slice(...), mut
-  buf)` in `user_new_path`, it passed one register as both slices'
-  pointers (or `base` as the first one's); the kernel copies the path into
-  a local array first. A small program of the same shape compiles right,
-  so this one has no reduced test case yet.
+  `n >> 3` instead. Up to 32fd4d3 it also passed one register as both
+  slices' pointers in `normalize(base, raw_slice(...), mut buf)` in
+  `user_new_path`, at `--opt=2` and above (bhop-lang/bhop#26, fixed by
+  da3cb9c), so new files got garbage paths.
 
 ## Related
 
@@ -348,5 +349,7 @@ BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
 - bhop-lang/bhop#14: draft spec for GCC-style inline assembly.
 - bhop-lang/bhop#15: `volatile_load` and `volatile_store`.
 - bhop-lang/bhop#17: the `raw_slice` length miscompile.
+- bhop-lang/bhop#26: the two-slices-one-register miscompile, with a reduced
+  test case.
 - `pkg/digest` is a copy of bhop-lang/bhop#10, under BunnyHopper's license
   (`pkg/digest/README.md`).
