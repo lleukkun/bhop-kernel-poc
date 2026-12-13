@@ -1,0 +1,266 @@
+// SATA disks on an AHCI controller (PCI class 010601), read and written by
+// DMA, polled. A disk that can queue (NCQ) gets a request bigger than one
+// command as several READ or WRITE FPDMA QUEUED commands at once, on tags
+// of their own; one that can't, as DMA EXT commands one after the other.
+//
+// The controller reads its command lists, tables and the data from memory
+// itself, by physical address; registers and that memory are accessed
+// volatile, so what is written is written in order.
+
+import "mm";
+import "pci";
+import "clock";
+
+fn r32(a: usize) u32 { unsafe { return volatile_load(int_to_ptr[u32](a)); } }
+fn w32(a: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u32](a), (v & 0xFFFFFFFF) as u32); } }
+fn set32(pa: usize, v: usize) { w32(mm.DIRECT + pa, v); }
+fn set64(pa: usize, v: usize) {
+    set32(pa, v & 0xFFFFFFFF);
+    set32(pa + 4, v >> 32);
+}
+fn set8(pa: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u8](mm.DIRECT + pa), (v & 0xFF) as u8); } }
+fn m16(pa: usize) usize { unsafe { return volatile_load(int_to_ptr[u16](mm.DIRECT + pa)) as usize; } }
+
+fn min_u(a: usize, b: usize) usize { return if (a < b) a else b; }
+
+pub let MAX: usize = 8;                 // disks
+let CHUNK: usize = 128;                 // sectors in a command: 64 KiB
+
+var abar: usize;
+var slots: usize;                       // command slots the controller has
+var ncq_hba: bool;
+var d_port: [8]usize;                   // the port's registers, mapped
+var d_list: [8]usize;                   // physical: the command list (1 KiB), then the received FISes
+var d_tables: [8]usize;                 // physical: two pages of 32 command tables, 256 bytes each
+var d_sectors: [8]u64;
+var d_depth: [8]usize;                  // commands at once: 1 without NCQ
+var d_most: [8]usize;                   // the most commands it has been given at once
+var d_model: [320]u8;                   // 40 bytes each
+var d_count: usize;
+
+pub fn count() usize { return unsafe { d_count }; }
+pub fn sectors(u: usize) u64 { return unsafe { d_sectors[u] }; }
+pub fn queue_depth(u: usize) usize { return unsafe { d_depth[u] }; }
+pub fn most_queued(u: usize) usize { return unsafe { d_most[u] }; }
+
+// Its model, without padding, into out: the length.
+pub fn model(u: usize, out: []mut u8) usize {
+    var len: usize = 0;
+    for (k in 0..min_u(40, out.len())) {
+        out[k] = unsafe { d_model[40 * u + k] };
+        if (out[k] != 32 && out[k] != 0) { len = k + 1; }
+    }
+    return len;
+}
+
+fn table(u: usize, slot: usize) usize { return unsafe { d_tables[u] } + 256 * slot; }
+
+// Fills slot's command header and table: a command with an H2D register
+// FIS, its data len bytes at pa in PRDs of at most 4 MiB.
+fn prepare(u: usize, slot: usize, cmd: usize, features: usize, lba: u64, cnt: usize, pa: usize, len: usize, write: bool) {
+    let t = table(u, slot);
+    mm.zero(t, 256);
+    set8(t, 0x27);                                          // H2D register FIS
+    set8(t + 1, 0x80);                                      // a command
+    set8(t + 2, cmd);
+    set8(t + 3, features & 0xFF);
+    set8(t + 4, (lba & 0xFF) as usize);
+    set8(t + 5, ((lba >> 8) & 0xFF) as usize);
+    set8(t + 6, ((lba >> 16) & 0xFF) as usize);
+    set8(t + 7, 0x40);                                      // LBA
+    set8(t + 8, ((lba >> 24) & 0xFF) as usize);
+    set8(t + 9, ((lba >> 32) & 0xFF) as usize);
+    set8(t + 10, ((lba >> 40) & 0xFF) as usize);
+    set8(t + 11, (features >> 8) & 0xFF);
+    set8(t + 12, cnt & 0xFF);
+    set8(t + 13, (cnt >> 8) & 0xFF);
+    var prds: usize = 0;
+    var done: usize = 0;
+    while (done < len && prds < 8) {
+        let n = min_u(len - done, 0x400000);
+        let e = t + 0x80 + 16 * prds;
+        set64(e, pa + done);
+        set32(e + 12, n - 1);
+        done += n;
+        prds += 1;
+    }
+    let h = unsafe { d_list[u] } + 32 * slot;
+    set32(h, 5 | (if (write) 1 << 6 else 0 as usize) | (prds << 16));   // FIS of 5 dwords
+    set32(h + 4, 0);
+    set64(h + 8, t);
+}
+
+// Waits until the slots in mask are done: whether they all worked. queued:
+// NCQ commands, which are done when their SActive bits clear.
+fn wait(u: usize, mask: usize, queued: bool) bool {
+    let p = unsafe { d_port[u] };
+    let until = clock.ns() + 5000000000;
+    while (clock.ns() < until) {
+        let status = r32(p + 0x10) as usize;
+        if ((status & 0x40000000) != 0 || (r32(p + 0x20) & 1) != 0) {   // a task file error
+            w32(p + 0x10, status);
+            recover(u);
+            return false;
+        }
+        let busy = (r32(p + 0x38) as usize | (if (queued) r32(p + 0x34) as usize else 0)) & mask;
+        if (busy == 0) {
+            w32(p + 0x10, status);
+            return true;
+        }
+    }
+    recover(u);
+    return false;
+}
+
+// After an error: the port stopped and started again, which clears what
+// was issued.
+fn recover(u: usize) {
+    let p = unsafe { d_port[u] };
+    stop(p);
+    w32(p + 0x30, 0xFFFFFFFF);                              // SError
+    w32(p + 0x10, 0xFFFFFFFF);
+    start(p);
+}
+
+fn stop(p: usize) {
+    w32(p + 0x18, r32(p + 0x18) as usize & ~(0x11 as usize));   // ST, FRE off
+    var n: usize = 0;
+    while ((r32(p + 0x18) & 0xC000) != 0 && n < 500) {      // CR, FR
+        clock.delay_us(1000);
+        n += 1;
+    }
+}
+
+fn start(p: usize) {
+    var n: usize = 0;
+    while ((r32(p + 0x20) & 0x88) != 0 && n < 1000) {       // BSY, DRQ
+        clock.delay_us(1000);
+        n += 1;
+    }
+    w32(p + 0x18, r32(p + 0x18) as usize | 0x10);           // FRE
+    w32(p + 0x18, r32(p + 0x18) as usize | 0x01);           // ST
+}
+
+// One command in slot 0, waited for: whether it worked.
+fn command(u: usize, cmd: usize, lba: u64, cnt: usize, pa: usize, len: usize, write: bool) bool {
+    prepare(u, 0, cmd, 0, lba, cnt, pa, len, write);
+    w32(unsafe { d_port[u] } + 0x38, 1);
+    return wait(u, 1, false);
+}
+
+// count sectors from sector lba of disk u to or from physical memory at
+// pa: whether it worked.
+pub fn io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
+    if (u >= count_disks()) { return false; }
+    let p = unsafe { d_port[u] };
+    var done: usize = 0;
+    while (done < count) {
+        if (unsafe { d_depth[u] } == 1) {
+            let n = min_u(count - done, CHUNK);
+            if (!command(u, if (write) 0x35 else 0x25, lba + done as u64, n, pa + 512 * done, 512 * n, write)) { return false; }
+            done += n;
+            continue;
+        }
+        // NCQ: as many commands as fit, each on its own tag, issued together.
+        var mask: usize = 0;
+        var tag: usize = 0;
+        while (done < count && tag < unsafe { d_depth[u] }) {
+            let n = min_u(count - done, CHUNK);
+            prepare(u, tag, if (write) 0x61 else 0x60, n, lba + done as u64, tag << 3, pa + 512 * done, 512 * n, write);
+            mask |= (1 as usize) << tag;
+            done += n;
+            tag += 1;
+        }
+        unsafe { if (tag > d_most[u]) { d_most[u] = tag; } }
+        w32(p + 0x34, mask);                                // SActive, then issue
+        w32(p + 0x38, mask);
+        if (!wait(u, mask, true)) { return false; }
+    }
+    return true;
+}
+
+fn count_disks() usize { return unsafe { d_count }; }
+
+// FLUSH CACHE EXT: whether disk u has what it was given.
+pub fn flush(u: usize) bool {
+    if (u >= count_disks()) { return false; }
+    return command(u, 0xEA, 0, 0, 0, 0, false);
+}
+
+// ---- finding them -------------------------------------------------------------------
+
+fn add_port(p: usize) {
+    unsafe {
+        if (d_count == MAX) { return; }
+    }
+    if ((r32(p + 0x28) & 0xF) != 3) { return; }             // no device, or no link
+    if (r32(p + 0x24) != 0x00000101) { return; }            // not a disk (ATAPI, a port multiplier)
+    let list = mm.alloc_page();
+    let tables = mm.alloc_pages(1);
+    let id = mm.alloc_page();
+    if (list == 0 || tables == 0 || id == 0) { return; }
+    mm.zero(tables, 2 * mm.PAGE);
+    stop(p);
+    let u = unsafe { d_count };
+    unsafe {
+        d_port[u] = p;
+        d_list[u] = list;
+        d_tables[u] = tables;
+    }
+    w32(p, list & 0xFFFFFFFF);                              // CLB
+    w32(p + 4, list >> 32);
+    w32(p + 8, (list + 1024) & 0xFFFFFFFF);                 // FB
+    w32(p + 12, (list + 1024) >> 32);
+    w32(p + 0x30, 0xFFFFFFFF);
+    w32(p + 0x10, 0xFFFFFFFF);
+    w32(p + 0x14, 0);                                       // no interrupts
+    start(p);
+    if (!command(u, 0xEC, 0, 0, id, 512, false)) {          // IDENTIFY DEVICE
+        mm.free_pages(id, 0);
+        return;
+    }
+    // Sectors: words 100 to 103 (LBA48).
+    let n = (m16(id + 200) as u64) | ((m16(id + 202) as u64) << 16) | ((m16(id + 204) as u64) << 32) | ((m16(id + 206) as u64) << 48);
+    for (k in 0..(20 as usize)) {                           // words 27 to 46, big-endian pairs
+        let w = m16(id + 54 + 2 * k);
+        unsafe {
+            d_model[40 * u + 2 * k] = ((w >> 8) & 0xFF) as u8;
+            d_model[40 * u + 2 * k + 1] = (w & 0xFF) as u8;
+        }
+    }
+    var depth: usize = 1;
+    if (unsafe { ncq_hba } && (m16(id + 152) & 0x100) != 0) {   // word 76 bit 8: NCQ
+        depth = min_u((m16(id + 150) & 31) + 1, min_u(unsafe { slots }, 32));   // word 75: depth - 1
+    }
+    mm.free_pages(id, 0);
+    if (n == 0) { return; }
+    unsafe {
+        d_sectors[u] = n;
+        d_depth[u] = depth;
+        d_most[u] = 0;
+        d_count = u + 1;
+    }
+}
+
+// Finds the controller and the disks on its ports: whether there is one.
+pub fn init() bool {
+    let i = pci.find(0x010601, 0);
+    if (i == pci.MAX) { return false; }
+    let (addr, size, ports) = pci.bar(i, 5);                // ABAR
+    if (ports || size == 0) { return false; }
+    let a = mm.map_device(addr, size);
+    if (a == 0) { return false; }
+    pci.enable(i);
+    unsafe { abar = a; }
+    w32(a + 4, r32(a + 4) as usize | 0x80000000);           // GHC: AHCI mode
+    let cap = r32(a) as usize;
+    unsafe {
+        slots = ((cap >> 8) & 31) + 1;
+        ncq_hba = (cap & 0x40000000) != 0;
+    }
+    let pi = r32(a + 0x0C) as usize;
+    for (k in 0..(32 as usize)) {
+        if ((pi & ((1 as usize) << k)) != 0) { add_port(a + 0x100 + 0x80 * k); }
+    }
+    return true;
+}

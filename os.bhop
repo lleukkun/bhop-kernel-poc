@@ -27,6 +27,7 @@ import "pages";
 import "clock";
 import "pci";
 import "usb";
+import "ahci";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -5140,6 +5141,15 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
 fn disks_init() {
     blk.init();
     pci.init();
+    var sd: u8 = 0;                                         // sda, sdb, ...: SATA disks, then USB sticks
+    if (ahci.init()) {
+        for (u in 0..ahci.count()) {
+            var label = [3]u8{ 115, 100, 97 + sd };
+            sd += 1;
+            let d = blk.add(blk.SATA, u, 0, ahci.sectors(u), blk.MAX_DEVS, label[..]);
+            if (d != blk.MAX_DEVS) { blk.find_partitions(d); }
+        }
+    }
     if (usb.init()) {
         for (i in 0..usb.count()) {
             say("usb: port ");
@@ -5154,13 +5164,33 @@ fn disks_init() {
                 _ => "\n",
             });
         }
-        for (u in 0..usb.storage_count()) {                 // sda, sdb, ...
-            var label = [3]u8{ 115, 100, 97 + u as u8 };
+        for (u in 0..usb.storage_count()) {
+            var label = [3]u8{ 115, 100, 97 + sd };
+            sd += 1;
             let d = blk.add(blk.USB, u, 0, usb.storage_sectors(u), blk.MAX_DEVS, label[..]);
             if (d != blk.MAX_DEVS) { blk.find_partitions(d); }
         }
     }
     for (d in 0..blk.count()) { blk_node(d); }
+}
+
+// The block devices, their sizes, and for SATA disks their command queue.
+fn say_disks() {
+    for (d in 0..blk.count()) {
+        var name = [8]u8{};
+        let n = blk.name(d, mut name[..]);
+        write_bytes(name[..n], KERNEL);
+        say(": ");
+        say_u64(blk.size(d) / 2048);
+        say(" MiB");
+        if (blk.disk(d) == d && blk.driver(d) == blk.SATA) {
+            say(", NCQ depth ");
+            say_u64(ahci.queue_depth(blk.unit(d)) as u64);
+            say(", most queued ");
+            say_u64(ahci.most_queued(blk.unit(d)) as u64);
+        }
+        say("\n");
+    }
 }
 
 fn say_hex4(v: usize) {
@@ -5187,6 +5217,14 @@ fn blk_node(d: usize) {
         var model = [40]u8{};
         let m = blk.model(blk.unit(d), mut model[..]);
         write_bytes(model[..m], KERNEL);
+        say(", ");
+    }
+    if (blk.disk(d) == d && blk.driver(d) == blk.SATA) {
+        var model = [40]u8{};
+        let m = ahci.model(blk.unit(d), mut model[..]);
+        write_bytes(model[..m], KERNEL);
+        say(", NCQ ");
+        say_u64(ahci.queue_depth(blk.unit(d)) as u64);
         say(", ");
     }
     if (blk.disk(d) == d && blk.driver(d) == blk.USB) {
@@ -5222,29 +5260,41 @@ fn blk_rw(d: usize, pos: usize, buf: usize, len: usize, write: bool) i64 {
     let size = (blk.size(d) * 512) as usize;
     if (pos >= size) { return if (write && len > 0) -ENOSPC else 0; }
     let total = min_u(len, size - pos);
-    let page = mm.alloc_page();
-    if (page == 0) { return -ENOMEM; }
+    // Through a bounce buffer of up to 1 MiB (smaller if memory is short),
+    // so that a big request reaches the disk whole: as queued commands on
+    // a disk that can queue them.
+    var order: usize = 8;
+    while ((mm.PAGE << order) > total + mm.PAGE && order > 0) { order -= 1; }
+    var bounce = mm.alloc_pages(order);
+    while (bounce == 0 && order > 0) {
+        order -= 1;
+        bounce = mm.alloc_pages(order);
+    }
+    if (bounce == 0) { return -ENOMEM; }
+    let window = mm.PAGE << order;
     var done: usize = 0;
     var r: i64 = 0;
     while (done < total) {
         let at = pos + done;
         let first = at & ~(mm.PAGE - 1);                    // the page of the disk at is in
         let off = at - first;
-        let n = min_u(total - done, mm.PAGE - off);
-        let sectors = min_u(mm.PAGE, size - first) / 512;
-        let whole = write && off == 0 && n == sectors * 512;
-        if (!whole && !blk.io(d, (first / 512) as u64, sectors, page, false)) { r = -EIO; break; }
+        let want = (off + (total - done) + mm.PAGE - 1) & ~(mm.PAGE - 1);
+        let span = min_u(min_u(window, want), size - first);
+        let n = min_u(total - done, span - off);
+        let sectors = span / 512;
+        let whole = write && off == 0 && n == span;
+        if (!whole && !blk.io(d, (first / 512) as u64, sectors, bounce, false)) { r = -EIO; break; }
         unsafe {
             if (write) {
-                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + page + off), n), raw_slice(int_to_ptr[u8](buf + done), n));
+                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + bounce + off), n), raw_slice(int_to_ptr[u8](buf + done), n));
             } else {
-                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](buf + done), n), raw_slice(int_to_ptr[u8](mm.DIRECT + page + off), n));
+                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](buf + done), n), raw_slice(int_to_ptr[u8](mm.DIRECT + bounce + off), n));
             }
         }
-        if (write && !blk.io(d, (first / 512) as u64, sectors, page, true)) { r = -EIO; break; }
+        if (write && !blk.io(d, (first / 512) as u64, sectors, bounce, true)) { r = -EIO; break; }
         done += n;
     }
-    mm.free_pages(page, 0);
+    mm.free_pages(bounce, order);
     return if (done > 0) done as i64 else r;
 }
 
@@ -6020,13 +6070,15 @@ fn command(cmd: []u8, text: []u8, starts: []usize, lens: []usize) bool {
         unmount_all();
         return false;
     } else if (same(cmd, "help")) {
-        say("Type a program's path (or name in /bin) and its arguments. Also: files, mem, keymap us|fi, strace PROGRAM ARGS, halt.\n");
+        say("Type a program's path (or name in /bin) and its arguments. Also: files, mem, disks, keymap us|fi, strace PROGRAM ARGS, halt.\n");
     } else if (same(cmd, "keymap")) {
         if (starts.len() < 2 || !set_keymap(text[starts[1]..starts[1] + lens[1]])) { say("keymap: us or fi\n"); }
     } else if (same(cmd, "files")) {
         say_files();
     } else if (same(cmd, "mem")) {
         say_memory();
+    } else if (same(cmd, "disks")) {
+        say_disks();
     } else if (same(cmd, "strace") && starts.len() > 1) {
         unsafe { tracing = true; }
         let r = command(text[starts[1]..starts[1] + lens[1]], text, starts[1..], lens[1..]);

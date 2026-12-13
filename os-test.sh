@@ -5,7 +5,7 @@
 # at once: two busy ones whose lines interleave, and a Ctrl-C, typed after
 # a pause so that the program is running, which ends the program in the
 # foreground but not the job in the background. Then the PS/2 keyboard,
-# with os-keys-test.py, zsh with os-zsh-test.sh, disks with os-ext2-test.sh, and a USB stick with os-usb-test.sh. Needs build/os.bin
+# with os-keys-test.py, zsh with os-zsh-test.sh, disks with os-ext2-test.sh, a USB stick with os-usb-test.sh, and SATA with os-sata-test.sh. Needs build/os.bin
 # (KERNEL=os ./build.sh) and build/root (user/build.sh, with BHOPC set).
 set -u
 cd "$(dirname "$0")"
@@ -110,4 +110,5 @@ if [ -n "$first" ] && [ "$first" = "$last" ]; then echo "ok    no memory lost: $
 ./os-zsh-test.sh || status=1
 ./os-ext2-test.sh || status=1
 ./os-usb-test.sh || status=1
+./os-sata-test.sh || status=1
 exit $status

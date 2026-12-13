@@ -205,6 +205,21 @@ an MBR and one with a GPT, uses them from zsh (with a write that fails on
 purpose, through QEMU's `blkdebug`), and then checks them with `e2fsck`
 and `debugfs`.
 
+### SATA
+
+`ahci/` drives the disks on an AHCI controller by DMA: each port with a
+disk is given a command list, received-FIS area and command tables, and
+IDENTIFY tells its size, model and whether it can queue commands (NCQ).
+One that can gets a request bigger than one command (64 KiB) as several
+READ or WRITE FPDMA QUEUED commands, on tags of their own, issued
+together; one that can't, as DMA EXT commands in turn. They are
+`/dev/sda`, `/dev/sdb`, ... (before USB sticks), with their MBR or GPT
+partitions. Reading and writing a disk device goes through a buffer of up
+to 1 MiB, so `dd bs=1M` reaches a SATA disk as 16 queued commands at once;
+the kernel monitor's `disks` says how many it has queued at most.
+`SATA=FILE ./os-run.sh` adds QEMU's AHCI controller with FILE on it;
+`os-sata-test.sh` checks files, raw megabytes and the queue.
+
 ### USB
 
 `pci/` finds the PCI devices (through the bridges too) and sizes their
@@ -249,6 +264,8 @@ KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
 ./os-zsh-test.sh                   # a zsh session over the serial port
 ./os-ext2-test.sh                  # disks and ext2, checked with e2fsck
 ./os-usb-test.sh                   # a USB stick, checked with e2fsck
+./os-sata-test.sh                  # a SATA disk: files, raw dd, NCQ
+SATA=disk.img ./os-run.sh          # disk.img on an AHCI controller, as /dev/sda
 USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
 DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
 ./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
@@ -363,7 +380,7 @@ since QEMU loads only 32-bit ELF.
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks, MBR and GPT partitions) and the ext2 file system on them |
-| `pci/pci.bhop`, `usb/usb.bhop`, `clock/clock.bhop` | the PCI bus; USB (xHCI, keyboards, sticks); the time since boot, for drivers' delays |
+| `pci/pci.bhop`, `ahci/ahci.bhop`, `usb/usb.bhop`, `clock/clock.bhop` | the PCI bus; SATA (AHCI, DMA, NCQ); USB (xHCI, keyboards, sticks); the time since boot, for drivers' delays |
 | `pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
 | `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-ext2-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |
