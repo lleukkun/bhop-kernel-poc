@@ -168,8 +168,15 @@ option). `os-zsh-test.sh` boots into zsh and checks a session of it.
 
 ### Disks and ext2
 
-`blk/` finds the disks on the two IDE channels (ATA, PIO) and the
-partitions in their MBR or GPT; they are `/dev/hda`, `/dev/hda1`, ...,
+`blk/` finds the disks on the two IDE channels (ATA) and the
+partitions in their MBR or GPT. They are read and written by bus-master
+DMA when the kernel finds the PCI IDE controller (in legacy mode, as
+QEMU's PIIX is): a command moves up to 64 KiB straight to or from memory,
+and with the IO-APIC the task sleeps until IRQ 14 or 15 says it is done.
+Without it, for a disk that can't, or with the kernel option `noidedma`,
+they go by PIO, which a failed DMA request also falls back to. On QEMU a
+40 MiB `dd` from `/dev/hda` takes 0.16 s by DMA and 3.7 s by PIO, 8 MiB to
+it 0.03 s and 22 s. The disks are `/dev/hda`, `/dev/hda1`, ...,
 `/dev/hdd`, which can be read, written and seeked as files. `ext2/` reads
 and writes the second extended file system on any of them (revisions 0
 and 1, blocks of 1 to 4 KiB, single, double and triple indirect blocks;
@@ -422,7 +429,7 @@ since QEMU loads only 32-bit ELF.
 | `bunny.bhop`, `demo.bhop` | the mode 13h demos (above) |
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
-| `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks, MBR and GPT partitions) and the ext2 file system on them |
+| `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks by DMA or PIO, MBR and GPT partitions, 4 KiB sectors, hotplug) and the ext2 file system on them |
 | `pci/pci.bhop`, `ahci/ahci.bhop`, `usb/usb.bhop`, `clock/clock.bhop` | the PCI bus and MSI; SATA (AHCI, DMA, NCQ); USB (xHCI, keyboards, sticks, hotplug); the time since boot, for drivers' delays |
 | `acpi/acpi.bhop`, `apic/apic.bhop` | ACPI's tables; the local APIC and IO-APICs (x86) |
 | `pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |

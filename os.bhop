@@ -5224,12 +5224,15 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
 // the x86 part; an arm64 kernel would have its GIC's instead.
 let IRQ_USB: u64 = 48;
 let IRQ_SATA: u64 = 49;
+let IRQ_IDE: u64 = 50;                  // and 51: the IDE channels, IRQ 14 and 15
 let SPURIOUS: u64 = 63;
 var ioapic: bool;                       // the IO-APIC has the timer and the keyboard
 var no_ioapic: bool;                    // the noioapic option
+var no_ide_dma: bool;                   // the noidedma option: IDE by PIO
 var usb_irq: bool;
 var sata_irq: bool;
-var irq_count: [2]u64;                  // interrupts taken: USB, SATA
+var irq_count: [3]u64;                  // interrupts taken: USB, SATA, IDE
+var ide_irq: bool;
 
 fn apic_init() {
     if (!apic.init(SPURIOUS as u32)) {
@@ -5283,14 +5286,19 @@ fn device_interrupt(vector: u64) {
         unsafe { irq_count[1] += 1; }
         ahci.interrupt();
     }
+    if (vector == IRQ_IDE || vector == IRQ_IDE + 1) {
+        unsafe { irq_count[2] += 1; }
+        blk.ide_interrupt((vector - IRQ_IDE) as usize);
+    }
     wake(CH_DISK);
     apic.eoi();
 }
 
 fn disks_init() {
     blk.init();
-    for (d in 0..blk.count()) { blk_node(d); }                // the IDE disks
     pci.init();
+    ide_dma();
+    for (d in 0..blk.count()) { blk_node(d); }                // the IDE disks
     if (ahci.init()) {
         let i = pci.find(0x010601, 0);
         if (msi(i, IRQ_SATA)) {
@@ -5308,6 +5316,27 @@ fn disks_init() {
         for (i in 0..usb.count()) { usb_device(i); }
         hotplug_start();
     }
+}
+
+// The PCI IDE controller, if its channels are at the legacy ports (where
+// blk/ found the disks) and it is a bus master: its bus master ports to
+// blk/, for DMA, and IRQ 14 and 15 through the IO-APIC, to sleep on.
+fn ide_dma() {
+    if (unsafe { no_ide_dma }) { return; }
+    var i: usize = 0;
+    while (i < pci.count() && (pci.class(i) >> 8) != 0x0101) { i += 1; }
+    if (i == pci.count()) { return; }
+    let progif = pci.class(i) & 0xFF;
+    if ((progif & 0x80) == 0 || (progif & 0x05) != 0) { return; }   // no bus master, or native ports
+    let (port, size, io) = pci.bar(i, 4);
+    if (!io || size < 16 || port == 0 || port > 0xFFF0) { return; }
+    pci.enable(i);
+    var interrupts = false;
+    if (unsafe { ioapic }) {
+        interrupts = apic.route_isa(14, IRQ_IDE as u32) && apic.route_isa(15, (IRQ_IDE + 1) as u32);
+    }
+    unsafe { ide_irq = interrupts; }
+    blk.use_dma(port as u16, interrupts);
 }
 
 // Whole disk number u of driver drv, sdX with the first letter no device
@@ -5478,6 +5507,8 @@ fn say_disks() {
     if (unsafe { usb_irq }) { say_u64(unsafe { irq_count[0] }); } else { say("none, polled"); }
     say(", sata ");
     if (unsafe { sata_irq }) { say_u64(unsafe { irq_count[1] }); } else { say("none, polled"); }
+    say(", ide ");
+    if (unsafe { ide_irq }) { say_u64(unsafe { irq_count[2] }); } else { say("none, polled"); }
     say("\n");
     for (d in 0..blk.count()) {
         if (!blk.exists(d)) { continue; }
@@ -5493,6 +5524,14 @@ fn say_disks() {
             say_u64(ahci.queue_depth(blk.unit(d)) as u64);
             say(", most queued ");
             say_u64(ahci.most_queued(blk.unit(d)) as u64);
+        }
+        if (blk.disk(d) == d && blk.driver(d) == blk.ATA) {
+            if (blk.dma(blk.unit(d))) {
+                say(", DMA transfers ");
+                say_u64(blk.transfers(blk.unit(d)));
+            } else {
+                say(", PIO");
+            }
         }
         say("\n");
     }
@@ -5545,6 +5584,7 @@ fn blk_node(d: usize) {
         say_u64(blk.block_size(d) as u64);
         say("-byte sectors");
     }
+    if (blk.disk(d) == d && blk.driver(d) == blk.ATA) { say(if (blk.dma(blk.unit(d))) ", bus-master DMA" else ", PIO"); }
     say("\n");
 }
 
@@ -6479,6 +6519,9 @@ fn kernel_options(info_phys: usize) {
             if (same(raw_slice(int_to_ptr[u8](line + i), 8), "noioapic") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
                 no_ioapic = true;
             }
+            if (same(raw_slice(int_to_ptr[u8](line + i), 8), "noidedma") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
+                no_ide_dma = true;
+            }
             if (same(raw_slice(int_to_ptr[u8](line + i), 5), "init=") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
                 init_len = 0;
                 while (*int_to_ptr[u8](line + i + 5 + init_len) > 32 && init_len < 95) {
@@ -6541,8 +6584,8 @@ fn kmain(info_phys: usize) {
     if (!check_clock()) { say("clock: the tick conversion is wrong\n"); }
     rtc_init();
     ext2.set_now(wall_seconds() as u32);
-    say_memory();
     disks_init();
+    say_memory();                                           // what is free once the drivers have theirs
     if (unsafe { init_len } == 0) {
         for (b in "/bin/sh".bytes()) {
             unsafe {

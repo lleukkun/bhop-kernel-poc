@@ -10,6 +10,8 @@
 # twice, unmounts and mounts again, and rewrites the file whose writes
 # fail. Then e2fsck must find every file system clean, debugfs must find
 # what was written, and the file whose rewrite failed must be as it was.
+# The IDE disks go by bus-master DMA; a last boot with noidedma reads and
+# writes hda by PIO.
 # Needs build/os.bin and build/root with zsh and busybox (user/build.sh),
 # mkfs.ext2, e2fsck, debugfs and sfdisk.
 set -u
@@ -83,7 +85,7 @@ do
     printf '%s\r' "$line"
     sleep 2
 done
-printf '%s\n' 'halt'
+printf '%s\n' 'disks' 'halt'
 sleep 2
 } |
     DISK=$work/hda.img DISK2=$work/hdb.img DISK3=$work/hdc.img DISK4="blkdebug:$work/hdd.conf:$work/hdd.img" \
@@ -96,7 +98,7 @@ check() {
 check_host() {
     if [ "$2" = "$3" ]; then printf 'ok    host: %s\n' "$1"; else printf 'FAIL  host: %s (%s, wanted %s)\n' "$1" "$2" "$3"; status=1; fi
 }
-check 'hda: QEMU HARDDISK, 32 MiB'
+check 'hda: QEMU HARDDISK, 32 MiB, bus-master DMA'
 check 'hdb1: 16 MiB'
 check 'hdc2: 4 MiB'
 check 'resource busy'
@@ -151,5 +153,32 @@ check_host 'g2.txt' "$(debugfs -R 'cat /g2.txt' "$work/gpt2.img" 2>/dev/null)" '
 fsck "$work/hdd.img"
 check_host 'old.txt kept' "$(debugfs -R 'cat /old.txt' "$work/hdd.img" 2>/dev/null)" 'the old contents'
 check_host 'old.txt block' "$(debugfs -R 'bmap /old.txt 0' "$work/hdd.img" 2>/dev/null)" "$old_block"
+if grep -aqE 'ide [1-9]' "$out" && grep -aqE 'hda: 32 MiB, DMA transfers [1-9]' "$out"; then
+    echo 'ok    ide: DMA, by interrupts'
+else
+    echo 'FAIL  ide: DMA, by interrupts'
+    status=1
+fi
+if [ $status != 0 ]; then echo '--- transcript'; cat "$out"; fi
+# By PIO: hda read, written, and clean.
+{
+sleep 4
+for line in \
+    'mount -t ext2 /dev/hda /mnt && md5sum /mnt/large.txt | cut -c1-32; seq 1 30000 > /mnt/pio.txt; umount /mnt; echo pio $?' \
+    'exit'
+do
+    printf '%s\r' "$line"
+    sleep 4
+done
+printf '%s\n' 'halt'
+sleep 2
+} |
+    DISK=$work/hda.img KARGS=noidedma INIT=/bin/zsh timeout 60 ./os-run.sh 2>&1 |
+    sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tr -d '\r\017' > "$out"
+check 'hda: QEMU HARDDISK, 32 MiB, PIO'
+check "$(seq 1 1500000 | md5sum | cut -c1-32)"
+check 'pio 0'
+fsck "$work/hda.img"
+check_host 'pio.txt' "$(debugfs -R 'cat /pio.txt' "$work/hda.img" 2>/dev/null | md5sum)" "$(seq 1 30000 | md5sum)"
 if [ $status != 0 ]; then echo '--- transcript'; cat "$out"; fi
 exit $status
