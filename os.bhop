@@ -4425,6 +4425,9 @@ fn run_words(node: usize, words: []u8, starts: []usize, lens: []usize) i64 {
 }
 
 // The kernel's command line (QEMU's -append): keymap=fi or keymap=us.
+var init_path: [96]u8;                  // init=PATH: the program to start, /bin/sh unless said
+var init_len: usize;
+
 fn kernel_options(info_phys: usize) {
     unsafe {
         let info = mm.DIRECT + info_phys;
@@ -4436,6 +4439,13 @@ fn kernel_options(info_phys: usize) {
                 var n: usize = 0;
                 while (*int_to_ptr[u8](line + i + 7 + n) > 32) { n += 1; }
                 if (!set_keymap(raw_slice(int_to_ptr[u8](line + i + 7), n))) { say("unknown keymap\n"); }
+            }
+            if (same(raw_slice(int_to_ptr[u8](line + i), 5), "init=") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
+                init_len = 0;
+                while (*int_to_ptr[u8](line + i + 5 + init_len) > 32 && init_len < 95) {
+                    init_path[init_len] = *int_to_ptr[u8](line + i + 5 + init_len);
+                    init_len += 1;
+                }
             }
             i += 1;
         }
@@ -4479,10 +4489,23 @@ fn kmain(info_phys: usize) {
     }
     timer_init();
     say_memory();
-    let sh = find_node("/bin/sh".bytes());
-    if (sh != MAX_NODES) {
-        let (starts, lens) = ([1]usize{ 0 }, [1]usize{ 2 });
-        say_status(run_words(sh, "sh".bytes(), starts[..], lens[..]));
+    if (unsafe { init_len } == 0) {
+        for (b in "/bin/sh".bytes()) {
+            unsafe {
+                init_path[init_len] = b;
+                init_len += 1;
+            }
+        }
+    }
+    let init = find_node(unsafe { init_path[..init_len] });
+    if (init != MAX_NODES) {
+        let name = name_start(init);
+        let (starts, lens) = ([1]usize{ name }, [1]usize{ unsafe { init_len } - name });
+        say_status(run_words(init, unsafe { init_path[..init_len] }, starts[..], lens[..]));
+    } else {
+        say("no ");
+        unsafe { write_bytes(init_path[..init_len], KERNEL); }
+        say("\n");
     }
     say("kernel monitor: type help\n");
     monitor();

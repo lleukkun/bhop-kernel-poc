@@ -60,7 +60,8 @@ PROMPT='%F{green}%n@bunnyhopper%f:%F{cyan}%~%f%# '
 HISTSIZE=200
 bindkey -e
 bindkey '\e[1~' beginning-of-line '\e[4~' end-of-line '\e[3~' delete-char
-autoload -Uz compinit && compinit -C -D 2>/dev/null
+# No compinit: zsh's function library is not in the tree; Tab completes
+# commands and files all the same.
 ZSHRC
 fi
 # Busybox, if this machine has it static, and its applets as links (the
