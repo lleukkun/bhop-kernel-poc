@@ -515,15 +515,24 @@ what a device says it is and its events.
 `user/weston.sh` (after `user/build.sh`) adds Weston 13, the Wayland
 compositor, to the tree: Ubuntu 24.04's packages, fetched by exact version
 and checked by SHA-256, with the libraries they need copied from the build
-machine (Ubuntu 24.04 too) and the xkb files of a US keyboard. On the OS,
-in busybox's `ash`:
+machine (Ubuntu 24.04 too), the xkb files of a US keyboard, libinput's
+device quirks and DejaVu fonts. To see it, boot with the screen in a
+window (`./os-run.sh -display gtk`), and type into the console where
+`os-run.sh` runs, in busybox's `ash`:
 
 ```
+ash                            # first, from bsh: job control, $PATH for the launchers
 weston-desktop &               # on the screen: its desktop shell, a terminal on its panel
 weston-drm &                   # or its kiosk shell: one client, fullscreen
 weston-headless &              # or with no screen: clients draw into memory
 wl weston-simple-shm           # a client, on /run/user/0/wayland-0
 ```
+
+Click into QEMU's window to give the OS the mouse (Ctrl+Alt+G takes it
+back), then the panel's terminal icon for `weston-terminal`. Weston's
+keyboard is a US one whatever `KEYMAP` says (that is the console's), and
+there are no Compose files: the warnings about them are harmless. `kill
+%1` in the console stops Weston, and the text screen comes back.
 
 `os-weston-test.sh` counts the frames `weston-simple-shm` gets through
 headless Weston in three seconds (about 110), checks that Weston quits on

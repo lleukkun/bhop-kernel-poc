@@ -76,7 +76,7 @@ cp -L /usr/share/libinput/*.quirks "$root/usr/share/libinput/"
 
 # Fonts for weston-terminal and the desktop shell's panel: DejaVu, from
 # this machine (fonts-dejavu), and fontconfig told where they are.
-mkdir -p "$root/usr/share/fonts/dejavu" "$root/etc/fonts" "$root/var/cache/fontconfig"
+mkdir -p "$root/usr/share/fonts/dejavu" "$root/etc/fonts"
 for f in DejaVuSans DejaVuSans-Bold DejaVuSansMono DejaVuSansMono-Bold; do
     cp -L "/usr/share/fonts/truetype/dejavu/$f.ttf" "$root/usr/share/fonts/dejavu/"
 done
@@ -85,7 +85,7 @@ cat > "$root/etc/fonts/fonts.conf" <<'XML'
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
   <dir>/usr/share/fonts</dir>
-  <cachedir>/var/cache/fontconfig</cachedir>
+  <cachedir>/tmp/fontconfig</cachedir>
   <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>
   <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
   <alias><family>serif</family><prefer><family>DejaVu Sans</family></prefer></alias>

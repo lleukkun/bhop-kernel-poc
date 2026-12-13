@@ -11,7 +11,8 @@
 #   kernel demo);
 # - /bin/zsh: this machine's zsh, with the libraries it needs beyond libc
 #   (libcap, libtinfo), the modules it loads (zle, completion, ...), the
-#   terminfo entry for TERM=linux, /etc/passwd and /etc/zsh/zshrc;
+#   terminfo entries for TERM=linux (the console) and xterm (weston-terminal),
+#   /etc/passwd and /etc/zsh/zshrc;
 # - /bin/busybox, if this machine has a static one, with links for its
 #   applets (ls, grep, sed, awk, vi, less, ...);
 # - /etc/motd.
@@ -50,8 +51,9 @@ if [ -n "$zsh" ]; then
              langinfo rlimits stat system datetime mathfunc zleparameter; do
         cp -L "$moddir/zsh/$m.so" "$root$moddir/zsh/"
     done
-    mkdir -p "$root/usr/share/terminfo/l" "$root/etc/zsh"
+    mkdir -p "$root/usr/share/terminfo/l" "$root/usr/share/terminfo/x" "$root/etc/zsh"
     cp -L /usr/share/terminfo/l/linux "$root/usr/share/terminfo/l/"
+    cp -L /usr/share/terminfo/x/xterm /usr/share/terminfo/x/xterm-256color "$root/usr/share/terminfo/x/"
     printf 'root:x:0:0:root:/root:/bin/zsh\n' > "$root/etc/passwd"
     printf 'root:x:0:\n' > "$root/etc/group"
     cat > "$root/etc/zsh/zshrc" <<'ZSHRC'
