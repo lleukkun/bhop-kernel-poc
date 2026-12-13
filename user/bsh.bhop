@@ -13,7 +13,8 @@
 // default, and a job keeps ignoring it, as POSIX has it for a shell
 // without job control: Ctrl-C ends what runs in the foreground only, and
 // `kill PID` a job. Words are split at spaces, and quotes ('' or "") keep
-// spaces in one, and `|` and `&` in one too.
+// spaces in one, and `|` and `&` in one too. `sh -c LINE` and `sh FILE`
+// run commands without a prompt, as scripts.
 
 import "std/fs";
 import "std/io";
@@ -241,19 +242,27 @@ fn launch(words: []str, background: bool, input: c_int, output: c_int) i32 {
     };
     if (err != 0) {
         io.eprint("bsh: {}: {}\n", words[0], if (err == 2) "not found" else "can't run it");
+        unsafe { last_status = if (err == 2) 127 else 126; }
         return 0;
     }
     return pid;
 }
 
 // What waitpid's status says, if anything is worth saying.
+// Keeps it as the last status, $? as other shells have it.
 fn say_status(name: str, status: c_int) {
+    let quiet = unsafe { !interactive };
+    unsafe { last_status = if ((status & 0x7F) != 0) 128 + (status & 0x7F) else (status >> 8) & 0xFF; }
+    if (quiet) { return; }
     if ((status & 0x7F) != 0) {
         io.print("[{} killed by signal {}]\n", name, status & 0x7F);
     } else if ((status >> 8) & 0xFF != 0) {
         io.print("[{} exited with {}]\n", name, (status >> 8) & 0xFF);
     }
 }
+
+var last_status: c_int;
+var interactive: bool;
 
 // Says which jobs have ended (all of them, waiting for each, if wait_all),
 // and forgets them.
@@ -412,7 +421,53 @@ fn command(words: []str, ops: []bool, jobs: mut List[Job]) bool {
     return true;
 }
 
+// Runs a command line; false to leave.
+fn run_line(line: []u8, jobs: mut List[Job]) bool {
+    var i: usize = 0;
+    while (i < line.len() && (line[i] == 32 || line[i] == 9)) { i += 1; }
+    if (i < line.len() && line[i] == 35) { return true; }   // # a comment
+    var ops = List[bool].new();
+    let words = split_words(line, mut ops);
+    if (words.len() == 0) { return true; }
+    unsafe { last_status = 0; }
+    return command(words[..], ops[..], mut jobs);
+}
+
+fn run_lines(b: []u8, jobs: mut List[Job]) {
+    var start: usize = 0;
+    for (k in 0..(b.len() + 1)) {
+        if (k < b.len() && b[k] != 10) { continue; }
+        if (!run_line(b[start..k], mut jobs)) { return; }
+        start = k + 1;
+    }
+}
+
+// `sh -c LINE` runs LINE, `sh FILE` the lines of FILE: then the shell
+// ends, with the status of the last command.
+fn script(argv: List[str]) never {
+    var jobs = List[Job].new();
+    if (argv[1] == "-c") {
+        if (argv.len() < 3) {
+            io.eprint("sh: -c needs a command\n");
+            os.exit(2);
+        }
+        _ = run_line(argv[2].bytes(), mut jobs);
+    } else {
+        let text = fs.read_to_str(argv[1]) catch {
+            io.eprint("sh: {}: can't read it\n", argv[1]);
+            os.exit(127);
+        };
+        run_lines(text.bytes(), mut jobs);
+    }
+    reap(mut jobs, true);
+    io.flush();
+    os.exit(unsafe { last_status });
+}
+
 pub fn main() {
+    let argv = os.args() catch List[str].new();
+    if (argv.len() >= 2) { script(argv); }
+    unsafe { interactive = true; }
     unsafe { _ = signal(2, 1); }                            // SIGINT: SIG_IGN; its programs get SIGINT
     let motd = fs.read_to_str("/etc/motd") catch "";
     io.print("{}", motd);
@@ -427,10 +482,7 @@ pub fn main() {
             io.print("\n");
             return;
         }
-        var ops = List[bool].new();
-        let words = split_words(line[..], mut ops);
-        if (words.len() == 0) { continue; }
-        if (!command(words[..], ops[..], mut jobs)) {
+        if (!run_line(line[..], mut jobs)) {
             reap(mut jobs, true);
             return;
         }

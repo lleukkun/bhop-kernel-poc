@@ -5,7 +5,7 @@
 # at once: two busy ones whose lines interleave, and a Ctrl-C, typed after
 # a pause so that the program is running, which ends the program in the
 # foreground but not the job in the background. Then the PS/2 keyboard,
-# with os-keys-test.py. Needs build/os.bin
+# with os-keys-test.py, and zsh with os-zsh-test.sh. Needs build/os.bin
 # (KERNEL=os ./build.sh) and build/root (user/build.sh, with BHOPC set).
 set -u
 cd "$(dirname "$0")"
@@ -107,4 +107,5 @@ last=$(grep '^memory:' "$out" | tail -1)
 if [ -n "$first" ] && [ "$first" = "$last" ]; then echo "ok    no memory lost: $last"; else echo "FAIL  memory: $first / $last"; status=1; fi
 [ $status = 0 ] || { echo "--- transcript"; cat "$out"; }
 ./os-keys-test.py || status=1
+./os-zsh-test.sh || status=1
 exit $status

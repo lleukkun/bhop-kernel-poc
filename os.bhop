@@ -81,6 +81,7 @@ let EEXIST: i64 = 17;
 let EAFNOSUPPORT: i64 = 97;
 let ENFILE: i64 = 23;
 let ENOSPC: i64 = 28;
+let ENAMETOOLONG: i64 = 36;
 let EPIPE: i64 = 32;
 let ETIMEDOUT: i64 = 110;
 
@@ -1088,6 +1089,8 @@ let CONSOLE: u8 = 3;
 let NULL: u8 = 4;
 let FB: u8 = 5;
 let PIDFD: u8 = 6;                      // not a node: a descriptor for a process
+let ZERO: u8 = 10;                      // /dev/zero
+let RANDOM: u8 = 11;                    // /dev/random, /dev/urandom
 
 let MAX_NODES: usize = 512;
 let PATH_MAX: usize = 96;
@@ -1098,6 +1101,9 @@ var node_parent: [512]usize;
 var node_start: [512]usize;             // a file's bytes, physical
 var node_end: [512]usize;
 var node_count: usize;
+var node_mode: [512]u32;                // permission bits; 0: as its kind has them
+var node_block: [512]usize;             // the order + 1 of the block a file written to owns; 0: none
+var node_gone: [512]bool;               // removed while open: freed at the last close
 var mods_top: usize;                    // the end of the last module
 var console: usize;
 
@@ -1138,15 +1144,25 @@ fn add_node(path: []u8, kind: u8, start: usize, end: usize) usize {
         if (parent == MAX_NODES) { return MAX_NODES; }
     }
     unsafe {
-        if (node_count == MAX_NODES || path.len() >= PATH_MAX) { return MAX_NODES; }
-        let n = node_count;
+        if (path.len() >= PATH_MAX) { return MAX_NODES; }
+        var n = node_count;
+        for (k in 1..node_count) {                          // a removed node's place
+            if (node_kind[k] == 0) {
+                n = k;
+                break;
+            }
+        }
+        if (n == MAX_NODES) { return MAX_NODES; }
         for (k in 0..path.len()) { node_path[PATH_MAX * n + k] = path[k]; }
         node_len[n] = path.len();
         node_kind[n] = kind;
         node_parent[n] = parent;
         node_start[n] = start;
         node_end[n] = end;
-        node_count = n + 1;
+        node_block[n] = 0;
+        node_mode[n] = 0;
+        node_gone[n] = false;
+        if (n == node_count) { node_count = n + 1; }
         return n;
     }
 }
@@ -1173,8 +1189,17 @@ fn say_path(n: usize) {
 // The node a path names: from directory base unless it begins with '/',
 // with "." and ".." and repeated slashes taken as usual; MAX_NODES if none.
 fn resolve(base: usize, path: []u8) usize {
-    if (path.len() == 0) { return MAX_NODES; }
     var buf = [256]u8{};
+    let len = normalize(base, path, mut buf[..]);
+    if (len == NONE) { return MAX_NODES; }
+    if (len == 0) { return 0; }
+    return find_node(buf[..len]);
+}
+
+// The absolute path that path names, from directory base, into buf: its
+// length (0 for "/"), NONE if it is empty or too long.
+fn normalize(base: usize, path: []u8, buf: []mut u8) usize {
+    if (path.len() == 0) { return NONE; }
     var len: usize = 0;
     if (path[0] != 47) {
         unsafe {
@@ -1195,7 +1220,7 @@ fn resolve(base: usize, path: []u8) usize {
             while (len > 0 && buf[len - 1] != 47) { len -= 1; }
             if (len > 0) { len -= 1; }
         } else {
-            if (len + 1 + (j - i) >= 256) { return MAX_NODES; }
+            if (len + 1 + (j - i) >= 256) { return NONE; }
             buf[len] = 47;
             len += 1;
             for (k in i..j) {
@@ -1205,8 +1230,7 @@ fn resolve(base: usize, path: []u8) usize {
         }
         i = j;
     }
-    if (len == 0) { return 0; }
-    return find_node(buf[..len]);
+    return len;
 }
 
 // The modules, each at the path after its name in its string, or at
@@ -1486,6 +1510,10 @@ fn release_space(s: usize) {
 // separately; a pidfd keeps its process's id.
 let MAX_FILES: usize = 128;
 let O_NONBLOCK: usize = 0x800;
+let O_APPEND: usize = 0x400;
+let O_CREAT: usize = 0x40;
+let O_EXCL: usize = 0x80;
+let O_TRUNC: usize = 0x200;
 let O_CLOEXEC: usize = 0x80000;
 
 var f_refs: [128]usize;
@@ -1505,7 +1533,7 @@ fn new_file(kind: u8, node: usize, obj: usize, flags: usize) usize {
             f_node[f] = node;
             f_pos[f] = 0;
             f_obj[f] = obj;
-            f_flags[f] = flags & (3 | O_NONBLOCK);
+            f_flags[f] = flags & (3 | O_NONBLOCK | O_APPEND);
             return f;
         }
     }
@@ -1528,6 +1556,7 @@ fn put_file(f: usize) {
             ep_used[f_obj[f]] = false;
         }
         f_kind[f] = 0;
+        if ((kind == REG || kind == DIR) && node_gone[f_node[f]] && !node_open(f_node[f])) { free_node(f_node[f]); }
     }
     epoll_forget(f);
 }
@@ -1950,10 +1979,12 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
         unsafe { write_cr3(before); }
         mm.free_space(space);
         if (l.err == 0) {
-            say_path(node);
-            say(": ");
-            say(elf.error_text(err));
-            say("\n");
+            if (err != 1) {                                 // not ELF at all: for a shell to run, quietly
+                say_path(node);
+                say(": ");
+                say(elf.error_text(err));
+                say("\n");
+            }
             l.err = if (err == 5) ENOMEM else ENOEXEC;
         }
         return l;
@@ -2144,18 +2175,73 @@ fn copy_strings(list: usize, text: []mut u8, starts: []mut usize, lens: []mut us
     return (0, u, c);
 }
 
+// "#!interpreter [argument]" at the start of file node: the interpreter
+// and the argument as the first strings of text; how many (0 when it is
+// not a script), or -errno.
+fn interpreter(node: usize, text: []mut u8, starts: []mut usize, lens: []mut usize) i64 {
+    if (unsafe { node_kind[node] } != REG) { return 0; }
+    let size = min_u(node_size(node), 255);
+    let at = unsafe { node_start[node] };
+    if (size < 3 || byte_at(at + 0) != 35 || byte_at(at + 1) != 33) { return 0; }
+    var i: usize = 2;
+    while (i < size && (byte_at(at + i) == 32 || byte_at(at + i) == 9)) { i += 1; }
+    let a = i;
+    while (i < size && byte_at(at + i) != 32 && byte_at(at + i) != 9 && byte_at(at + i) != 10) { i += 1; }
+    if (i == a) { return -ENOEXEC; }
+    for (k in a..i) { text[k - a] = byte_at(at + k); }
+    starts[0] = 0;
+    lens[0] = i - a;
+    while (i < size && (byte_at(at + i) == 32 || byte_at(at + i) == 9)) { i += 1; }
+    let b = i;
+    while (i < size && byte_at(at + i) != 10) { i += 1; }
+    var e = i;
+    while (e > b && (byte_at(at + e - 1) == 32 || byte_at(at + e - 1) == 9 || byte_at(at + e - 1) == 13)) { e -= 1; }
+    if (e == b) { return 1; }
+    for (k in b..e) { text[lens[0] + k - b] = byte_at(at + k); }
+    starts[1] = lens[0];
+    lens[1] = e - b;
+    return 2;
+}
+
 // The process becomes the program at path: on success, the system call
 // returns to the program's entry, with fresh registers. Its other threads
 // end, and descriptors marked close-on-exec close.
 fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
     let r = user_path(AT_FDCWD, path);
     if (r < 0) { return r; }
-    let node = r as usize;
+    var node = r as usize;
     var text = [8192]u8{};
     var starts = [128]usize{};
     var lens = [128]usize{};
-    let (e1, u1, argc) = copy_strings(argv, mut text[..], mut starts[..], mut lens[..], 0, 0);
+    // A script's interpreter, if it names one, first: argv becomes the
+    // interpreter, its argument, the script's path, and the rest.
+    var (u0, c0) = (0 as usize, 0 as usize);
+    let script = interpreter(node, mut text[..], mut starts[..], mut lens[..]);
+    if (script < 0) { return script; }
+    if (script > 0) {
+        c0 = script as usize;
+        u0 = starts[c0 - 1] + lens[c0 - 1];
+        let n = user_strlen(path);
+        if (n < 0) { return -EFAULT; }
+        if (u0 + (n as usize) > 8192) { return -E2BIG; }
+        starts[c0] = u0;
+        lens[c0] = n as usize;
+        for (k in 0..(n as usize)) { text[u0 + k] = unsafe { *int_to_ptr[u8](path + k) }; }
+        u0 += n as usize;
+        c0 += 1;
+        node = resolve(unsafe { cur.cwd }, text[starts[0]..starts[0] + lens[0]]);
+        if (node == MAX_NODES) { return -ENOENT; }
+    }
+    let (e1, u1, argc1) = copy_strings(argv, mut text[..], mut starts[..], mut lens[..], u0, c0);
     if (e1 != 0) { return -e1; }
+    var argc = argc1;
+    if (script > 0 && argc > c0) {                          // the script's own argv[0] goes
+        for (k in c0..(argc - 1)) {
+            starts[k] = starts[k + 1];
+            lens[k] = lens[k + 1];
+        }
+        argc -= 1;
+    }
     let (e2, used, count) = copy_strings(envp, mut text[..], mut starts[..], mut lens[..], u1, argc);
     if (e2 != 0) { return -e2; }
     let l = load_program(node, text[..used], starts[..count], lens[..count], argc);
@@ -2853,7 +2939,7 @@ fn ksyscall(frame: usize) {
     let result: i64 = match (nr) {
         0 => sys_read(a, b, c),
         1 => sys_write(a, b, c),
-        2 => sys_openat(AT_FDCWD, a, b),
+        2 => sys_openat(AT_FDCWD, a, b, c),
         3 => sys_close(a),
         4, 6 => sys_stat(AT_FDCWD, a, b),                   // stat, lstat: no links here
         5 => sys_fstat(a, b),
@@ -2880,6 +2966,7 @@ fn ksyscall(frame: usize) {
         28 => 0,                                            // madvise
         36, 38 => 0,                                        // getitimer, setitimer: no timers
         37 => 0,                                            // alarm
+        40 => -EINVAL,                                      // sendfile: read and write do
         41 => -EAFNOSUPPORT,                                // socket: no network
         32 => sys_dup(a, 0, false),
         33 => sys_dup2(a, b, 0),
@@ -2904,6 +2991,18 @@ fn ksyscall(frame: usize) {
         62 => sys_kill(a, b),
         63 => sys_uname(a),
         72 => sys_fcntl(a, b, c),
+        74, 75, 162 => 0,                                   // fsync, fdatasync, sync: it is all in memory
+        76 => sys_truncate(AT_FDCWD, a, b),
+        77 => sys_ftruncate(a, b),
+        82 => sys_renameat(AT_FDCWD, a, AT_FDCWD, b),
+        83 => sys_mkdirat(AT_FDCWD, a, b),
+        84 => sys_unlinkat(AT_FDCWD, a, AT_REMOVEDIR),     // rmdir
+        85 => sys_openat(AT_FDCWD, a, O_CREAT | O_TRUNC | 1, b),   // creat
+        86, 88, 265, 266 => -EPERM,                         // link, symlink: not here
+        87 => sys_unlinkat(AT_FDCWD, a, 0),
+        90 => sys_chmod(AT_FDCWD, a, b),
+        91 => sys_fchmod(a, b),
+        92, 93, 94 => 0,                                    // chown and the like: as if done
         79 => sys_getcwd(a, b),
         80 => sys_chdir(a),
         81 => sys_fchdir(a),
@@ -2944,7 +3043,14 @@ fn ksyscall(frame: usize) {
         233 => sys_epoll_ctl(a, b, c, d),
         234 => sys_kill(a, c),                              // tgkill: the signal is for the process
         247 => sys_waitid(a, b, c, d),
-        257 => sys_openat(a, b, c),
+        257 => sys_openat(a, b, c, d),
+        258 => sys_mkdirat(a, b, c),
+        263 => sys_unlinkat(a, b, c),
+        264 => sys_renameat(a, b, c, d),
+        316 => if (e != 0) -EINVAL else sys_renameat(a, b, c, d),   // renameat2
+        268 => sys_chmod(a, b, c),                          // fchmodat
+        260 => 0,                                           // fchownat: as if done
+        280 => if (b == 0) 0 else sys_access(a, b),         // utimensat: no times kept, but the file must be there
         262 => sys_newfstatat(a, b, c, d),
         269, 439 => sys_access(a, b),                       // faccessat(2)
         270 => sys_select(a, b, c, d, deadline_ts(e)),      // pselect6
@@ -3053,8 +3159,16 @@ fn sys_write(fd: usize, buf: usize, len: usize) i64 {
         unsafe { write_bytes(raw_slice(int_to_ptr[u8](buf), len), if ((fd & 0xFFFFFFFF) == 2) ERR else OUT); }
         return len as i64;
     }
-    if (kind == NULL) { return len as i64; }
+    if (kind == NULL || kind == ZERO || kind == RANDOM) { return len as i64; }
     if (kind == PIPE_W) { return pipe_write(f, buf, len); }
+    if (kind == REG) {
+        if (unsafe { f_flags[f] & 3 } == 0) { return -EBADF; }
+        let n = unsafe { f_node[f] };
+        let pos = if (unsafe { f_flags[f] & O_APPEND } != 0) node_size(n) else unsafe { f_pos[f] };
+        let r = write_node(n, pos, buf, len);
+        if (r > 0) { unsafe { f_pos[f] = pos + r as usize; } }
+        return r;
+    }
     if (kind == FB) {
         let pos = unsafe { f_pos[f] };
         let size = node_size(unsafe { f_node[f] });
@@ -3094,6 +3208,12 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
         return r;
     }
     if (kind == NULL) { return 0; }
+    if (kind == ZERO || kind == RANDOM) {
+        if (!user_ok(buf, len, true)) { return -EFAULT; }
+        if (kind == RANDOM) { return sys_getrandom(buf, len); }
+        for (i in 0..len) { unsafe { *int_to_ptr[u8](buf + i) = 0; } }
+        return len as i64;
+    }
     if (kind == DIR) { return -EISDIR; }
     if (!user_ok(buf, len, true)) { return -EFAULT; }
     if (kind == PIPE_R) { return pipe_read(f, buf, len); }
@@ -3209,10 +3329,16 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) i64 {
             0
         },
         3 => unsafe { f_flags[f] } as i64,                  // F_GETFL
-        4 => {                                              // F_SETFL: O_NONBLOCK only
-            unsafe { f_flags[f] = (f_flags[f] & 3) | (arg & O_NONBLOCK); }
+        4 => {                                              // F_SETFL: O_NONBLOCK and O_APPEND
+            unsafe { f_flags[f] = (f_flags[f] & 3) | (arg & (O_NONBLOCK | O_APPEND)); }
             0
         },
+        5 => {                                              // F_GETLK: nobody holds a lock
+            if (!user_ok(arg, 2, true)) { return -EFAULT; }
+            unsafe { *int_to_ptr[u16](arg) = 2; }           // F_UNLCK
+            0
+        },
+        6, 7, 36, 37, 38 => 0,                              // F_SETLK(W), F_OFD_*: one machine, as if locked
         _ => -EINVAL,
     };
 }
@@ -3560,19 +3686,299 @@ fn user_path(dirfd: usize, path: usize) i64 {
     return if (node == MAX_NODES) -ENOENT else node as i64;
 }
 
-fn sys_openat(dirfd: usize, path: usize, flags: usize) i64 {
-    let r = user_path(dirfd, path);
-    if (r == -ENOENT && (flags & 0x40) != 0) { return -EROFS; }   // O_CREAT
+fn sys_openat(dirfd: usize, path: usize, flags: usize, mode: usize) i64 {
+    var r = user_path(dirfd, path);
+    if (r >= 0 && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) { return -EEXIST; }
+    if (r == -ENOENT && (flags & O_CREAT) != 0) { r = create_node(dirfd, path, REG, mode); }
     if (r < 0) { return r; }
     let node = r as usize;
     let kind = unsafe { node_kind[node] };
     let writing = (flags & 3) != 0;
     if ((flags & 0x10000) != 0 && kind != DIR) { return -ENOTDIR; }   // O_DIRECTORY
-    if (writing && kind == REG) { return -EROFS; }
     if (writing && kind == DIR) { return -EISDIR; }
+    if (writing && kind == REG && (flags & O_TRUNC) != 0) {
+        let t = truncate_node(node, 0);
+        if (t < 0) { return t; }
+    }
     let fd = open_node(node, flags);
     if (fd >= 0 && kind == FB) { graphics_mode(); }
     return fd;
+}
+
+// ---- files in memory ----------------------------------------------------------------
+
+// Every file can be written, created, renamed and removed, in memory: a
+// file written to gets a block of its own from the page allocator (the
+// first write copies a module's bytes into it), twice as big each time it
+// runs out, up to 4 MiB. A file removed while open lives on until it is
+// closed, as on Linux.
+let MAX_FILE_ORDER: usize = 10;
+let AT_REMOVEDIR: usize = 0x200;
+let ENOTEMPTY: i64 = 39;
+let EFBIG: i64 = 27;
+let EBUSY: i64 = 16;
+
+fn node_open(n: usize) bool {
+    for (f in 0..MAX_FILES) {
+        if (unsafe { f_refs[f] > 0 && f_node[f] == n && (f_kind[f] == REG || f_kind[f] == DIR) }) { return true; }
+    }
+    return false;
+}
+
+fn free_node(n: usize) {
+    unsafe {
+        if (node_block[n] != 0) { mm.free_pages(node_start[n], node_block[n] - 1); }
+        node_block[n] = 0;
+        node_kind[n] = 0;
+        node_len[n] = 0;
+        node_parent[n] = NONE;
+        node_start[n] = 0;
+        node_end[n] = 0;
+        node_gone[n] = false;
+        node_mode[n] = 0;
+    }
+}
+
+// Room in node n's own block for size bytes, keeping what it has up to
+// that size: whether there is.
+fn make_room(n: usize, size: usize) bool {
+    var order: usize = 0;
+    while ((mm.PAGE << order) < size) { order += 1; }
+    unsafe {
+        if (node_block[n] != 0 && order <= node_block[n] - 1) { return true; }
+        if (order > MAX_FILE_ORDER) { return false; }
+        if (node_block[n] != 0) { order = max_u(order, node_block[n]); }   // twice as big at least
+        let pa = mm.alloc_pages(order);
+        if (pa == 0) { return false; }
+        let old = min_u(node_end[n] - node_start[n], size);  // truncating: no more than fits
+        let (to, from) = (mm.DIRECT + pa, mm.DIRECT + node_start[n]);
+        for (k in 0..old) { *int_to_ptr[u8](to + k) = *int_to_ptr[u8](from + k); }
+        if (node_block[n] != 0) { mm.free_pages(node_start[n], node_block[n] - 1); }
+        node_start[n] = pa;
+        node_end[n] = pa + old;
+        node_block[n] = order + 1;
+    }
+    return true;
+}
+
+// Writes len bytes from the program's buf at pos in file n: how many, or
+// -errno.
+fn write_node(n: usize, pos: usize, buf: usize, len: usize) i64 {
+    if (len == 0) { return 0; }
+    let size = node_size(n);
+    let end = pos + len;
+    if (!make_room(n, max_u(end, size))) { return if (end > (mm.PAGE << MAX_FILE_ORDER)) -EFBIG else -ENOSPC; }
+    unsafe {
+        let at = mm.DIRECT + node_start[n];
+        for (k in size..pos) { *int_to_ptr[u8](at + k) = 0; }   // a hole: zeros
+        copy_bytes(mut raw_slice_mut(int_to_ptr[u8](at + pos), len), raw_slice(int_to_ptr[u8](buf), len));
+        if (end > size) { node_end[n] = node_start[n] + end; }
+    }
+    return len as i64;
+}
+
+fn truncate_node(n: usize, len: usize) i64 {
+    if (unsafe { node_kind[n] } != REG) { return -EINVAL; }
+    let size = node_size(n);
+    if (len == size) { return 0; }
+    if (!make_room(n, len)) { return -EFBIG; }
+    unsafe {
+        let at = mm.DIRECT + node_start[n];
+        for (k in size..len) { *int_to_ptr[u8](at + k) = 0; }
+        node_end[n] = node_start[n] + len;
+    }
+    return 0;
+}
+
+// The path a program names, absolute, into buf: its length, or -errno.
+fn user_new_path(dirfd: usize, path: usize, buf: []mut u8) i64 {
+    let n = user_strlen(path);
+    if (n < 0) { return -EFAULT; }
+    if (n == 0) { return -ENOENT; }
+    var base = unsafe { cur.cwd };
+    if (unsafe { *int_to_ptr[u8](path) } != 47 && (dirfd & 0xFFFFFFFF) != AT_FDCWD) {
+        let kind = kind_of(dirfd);
+        if (kind == 0) { return -EBADF; }
+        if (kind != DIR) { return -ENOTDIR; }
+        base = node_of(dirfd);
+    }
+    // The path is copied first: given as raw_slice(...) straight to
+    // normalize, the native backend passed base as its pointer.
+    if (n >= 256) { return -ENAMETOOLONG; }
+    var given = [256]u8{};
+    for (k in 0..(n as usize)) { given[k] = unsafe { *int_to_ptr[u8](path + k) }; }
+    let len = normalize(base, given[..n as usize], mut buf);
+    if (len == NONE || len >= PATH_MAX) { return -ENAMETOOLONG; }
+    return len as i64;
+}
+
+// The directory a new path would be in: its node, or -errno.
+fn parent_of(path: []u8) i64 {
+    var cut: usize = 0;
+    for (k in 0..path.len()) {
+        if (path[k] == 47) { cut = k; }
+    }
+    let p = if (cut == 0) 0 else find_node(path[..cut]);
+    if (p == MAX_NODES) { return -ENOENT; }
+    if (unsafe { node_kind[p] } != DIR) { return -ENOTDIR; }
+    return p as i64;
+}
+
+// A new file or directory: its node, or -errno.
+fn create_node(dirfd: usize, path: usize, kind: u8, mode: usize) i64 {
+    var buf = [256]u8{};
+    let len = user_new_path(dirfd, path, mut buf[..]);
+    if (len < 0) { return len; }
+    if (len == 0) { return -EEXIST; }
+    let l = len as usize;
+    if (find_node(buf[..l]) != MAX_NODES) { return -EEXIST; }
+    let p = parent_of(buf[..l]);
+    if (p < 0) { return p; }
+    let n = add_node(buf[..l], kind, 0, 0);
+    if (n == MAX_NODES) { return -ENOSPC; }
+    unsafe { node_mode[n] = ((mode & ~umask_now) & 0xFFF) as u32 | 0x1000; }
+    return n as i64;
+}
+
+fn sys_mkdirat(dirfd: usize, path: usize, mode: usize) i64 {
+    let r = create_node(dirfd, path, DIR, mode);
+    return if (r < 0) r else 0;
+}
+
+fn has_children(n: usize) bool {
+    for (k in 0..unsafe { node_count }) {
+        if (unsafe { node_kind[k] != 0 && node_parent[k] == n && k != n }) { return true; }
+    }
+    return false;
+}
+
+fn is_cwd(n: usize) bool {
+    if (unsafe { cur.cwd } == n) { return true; }
+    for (k in 0..MAX_TASKS) {
+        if (alive(k) && proc_of(k).cwd == n) { return true; }
+    }
+    return false;
+}
+
+// Takes node n out of the tree: freed now, or at its last close.
+fn remove_node(n: usize) {
+    if (node_open(n)) {
+        unsafe {
+            node_gone[n] = true;
+            node_len[n] = 0;
+            node_parent[n] = NONE;
+        }
+    } else {
+        free_node(n);
+    }
+}
+
+fn removable(n: usize, dir: bool) i64 {
+    let kind = unsafe { node_kind[n] };
+    if (dir) {
+        if (kind != DIR) { return -ENOTDIR; }
+        if (n == 0 || is_cwd(n)) { return -EBUSY; }
+        if (has_children(n)) { return -ENOTEMPTY; }
+        return 0;
+    }
+    if (kind == DIR) { return -EISDIR; }
+    if (kind != REG) { return -EPERM; }
+    return 0;
+}
+
+fn sys_unlinkat(dirfd: usize, path: usize, flags: usize) i64 {
+    let r = user_path(dirfd, path);
+    if (r < 0) { return r; }
+    let n = r as usize;
+    let ok = removable(n, (flags & AT_REMOVEDIR) != 0);
+    if (ok < 0) { return ok; }
+    remove_node(n);
+    return 0;
+}
+
+fn sys_renameat(olddir: usize, old: usize, newdir: usize, new: usize) i64 {
+    let r = user_path(olddir, old);
+    if (r < 0) { return r; }
+    let n = r as usize;
+    if (n == 0) { return -EBUSY; }
+    var buf = [256]u8{};
+    let len = user_new_path(newdir, new, mut buf[..]);
+    if (len < 0) { return len; }
+    if (len == 0) { return -EBUSY; }
+    let l = len as usize;
+    let target = find_node(buf[..l]);
+    if (target == n) { return 0; }
+    let p = parent_of(buf[..l]);
+    if (p < 0) { return p; }
+    let is_dir = unsafe { node_kind[n] } == DIR;
+    let old_len = unsafe { node_len[n] };
+    if (is_dir && l > old_len && buf[old_len] == 47 && node_is(n, buf[..old_len])) { return -EINVAL; }   // into itself
+    if (target != MAX_NODES) {
+        let ok = removable(target, is_dir);
+        if (ok < 0) { return ok; }
+    }
+    // The paths below a directory change with it: they must fit.
+    for (k in 0..unsafe { node_count }) {
+        if (k != n && below(k, n) && unsafe { node_len[k] } - old_len + l >= PATH_MAX) { return -ENAMETOOLONG; }
+    }
+    if (target != MAX_NODES) { remove_node(target); }
+    for (k in 0..unsafe { node_count }) {
+        if (k != n && below(k, n)) { repath(k, buf[..l], old_len); }
+    }
+    repath(n, buf[..l], old_len);
+    unsafe { node_parent[n] = p as usize; }
+    return 0;
+}
+
+// Whether node k is somewhere below directory n.
+fn below(k: usize, n: usize) bool {
+    unsafe {
+        let len = node_len[n];
+        if (node_kind[k] == 0 || node_len[k] <= len || node_path[PATH_MAX * k + len] != 47) { return false; }
+        for (i in 0..len) {
+            if (node_path[PATH_MAX * k + i] != node_path[PATH_MAX * n + i]) { return false; }
+        }
+    }
+    return true;
+}
+
+// Node k's path with its first cut bytes replaced by prefix.
+fn repath(k: usize, prefix: []u8, cut: usize) {
+    var tail = [96]u8{};
+    unsafe {
+        let rest = node_len[k] - cut;
+        for (i in 0..rest) { tail[i] = node_path[PATH_MAX * k + cut + i]; }
+        for (i in 0..prefix.len()) { node_path[PATH_MAX * k + i] = prefix[i]; }
+        for (i in 0..rest) { node_path[PATH_MAX * k + prefix.len() + i] = tail[i]; }
+        node_len[k] = prefix.len() + rest;
+    }
+}
+
+fn sys_chmod(dirfd: usize, path: usize, mode: usize) i64 {
+    let r = user_path(dirfd, path);
+    if (r < 0) { return r; }
+    unsafe { node_mode[r as usize] = (mode & 0xFFF) as u32 | 0x1000; }   // 0x1000: set, even to 0
+    return 0;
+}
+
+fn sys_fchmod(fd: usize, mode: usize) i64 {
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    unsafe { node_mode[f_node[f]] = (mode & 0xFFF) as u32 | 0x1000; }
+    return 0;
+}
+
+fn sys_truncate(dirfd: usize, path: usize, len: usize) i64 {
+    let r = user_path(dirfd, path);
+    if (r < 0) { return r; }
+    return truncate_node(r as usize, len);
+}
+
+fn sys_ftruncate(fd: usize, len: usize) i64 {
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    if (unsafe { f_kind[f] } != REG || unsafe { f_flags[f] & 3 } == 0) { return -EINVAL; }
+    return truncate_node(unsafe { f_node[f] }, len);
 }
 
 // struct stat of a node, or of a pidfd for MAX_NODES.
@@ -3593,9 +3999,11 @@ fn fill_stat(st: usize, n: usize) i64 {
             2 => (0x41ED, 0),                               // a directory
             3 => (0x2190, 0x0501),                          // the console, rw--w----
             4 => (0x21B6, 0x0103),                          // null, rw-rw-rw-
+            10 => (0x21B6, 0x0105),                         // zero
+            11 => (0x21B6, 0x0109),                         // urandom
             _ => (0x21B0, 0x1D00),                          // fb0, rw-rw----
         };
-        *int_to_ptr[u32](st + 24) = mode;
+        *int_to_ptr[u32](st + 24) = if (node_mode[n] != 0) (mode & 0xF000) | (node_mode[n] & 0xFFF) else mode;
         *int_to_ptr[u64](st + 40) = rdev;
         let size = node_size(n) as u64;
         *int_to_ptr[u64](st + 48) = size;
@@ -4478,6 +4886,11 @@ fn kmain(info_phys: usize) {
         _ = add_node("/dev/tty".bytes(), CONSOLE, 0, 0);
         _ = add_node("/dev/null".bytes(), NULL, 0, 0);
         _ = add_node("/dev/fb0".bytes(), FB, 0xA0000, 0xA0000 + 64000);
+        _ = add_node("/dev/zero".bytes(), ZERO, 0, 0);
+        _ = add_node("/dev/random".bytes(), RANDOM, 0, 0);
+        _ = add_node("/dev/urandom".bytes(), RANDOM, 0, 0);
+        _ = add_node("/tmp".bytes(), DIR, 0, 0);
+        _ = add_node("/root".bytes(), DIR, 0, 0);
     }
     read_memory(info_phys);
     mm.init();

@@ -57,7 +57,8 @@ if [ -n "$zsh" ]; then
     cat > "$root/etc/zsh/zshrc" <<'ZSHRC'
 # zsh on BunnyHopper OS
 PROMPT='%F{green}%n@bunnyhopper%f:%F{cyan}%~%f%# '
-HISTSIZE=200
+HISTSIZE=200 SAVEHIST=200 HISTFILE=/root/.zsh_history   # in memory, for as long as the machine runs
+setopt inc_append_history hist_fcntl_lock
 bindkey -e
 bindkey '\e[1~' beginning-of-line '\e[4~' end-of-line '\e[3~' delete-char
 # No compinit: zsh's function library is not in the tree; Tab completes
@@ -69,10 +70,10 @@ fi
 busybox=$(command -v busybox || true)
 if [ -n "$busybox" ] && file -L "$busybox" | grep -q 'statically linked'; then
     cp -L "$busybox" "$root/bin/busybox"
-    for a in ash awk base64 basename bc cal cat clear cmp cut date dc diff dirname du echo \
+    for a in ash awk base64 basename bc cal cat chmod clear cmp cp cut date dc dd diff dirname du echo \
              egrep env expand expr factor false fgrep find fold grep head hexdump id less ls \
-             md5sum more nl nproc od paste printf readlink realpath reset rev sed seq sha1sum \
-             sha256sum sleep sort stat strings stty tac tail tee test time timeout tr true tty \
+             md5sum mkdir more mv nl nproc od paste printf readlink realpath reset rev rm rmdir sed seq sha1sum \
+             sha256sum sleep sort stat strings stty tac tail tee test time timeout touch tr true tty \
              uname uniq vi watch wc which whoami xargs xxd yes; do
         ln -s busybox "$root/bin/$a"
     done
