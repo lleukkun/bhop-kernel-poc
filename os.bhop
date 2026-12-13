@@ -169,7 +169,11 @@ fn attr(colour: u8) u8 {
     }
 }
 
-fn blank(colour: u8) u16 { return 32 | ((attr(colour) as u16 & 0xF0) << 8); }
+// An erased cell: a space in the current colours, as Linux erases. Its
+// foreground matters although a space shows none: the VGA cursor is drawn
+// in the foreground colour of the cell it is on, and is invisible on black
+// on black.
+fn blank(colour: u8) u16 { return 32 | ((attr(colour) as u16) << 8); }
 
 // Rows top..bot (inclusive) move up by n; new rows at the bottom are blank.
 fn scroll_up(top: usize, bot: usize, n: usize, colour: u8) {
