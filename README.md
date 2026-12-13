@@ -91,10 +91,18 @@ serial port, mirrored on the VGA text screen):
   a program's time slice every 10 ms, and a task waiting for a child, a
   key or the clock blocks until it comes. The kernel itself is never
   preempted: it runs with interrupts off, and halts when nothing is ready;
-- a read-only file tree from the Multiboot modules (QEMU's `-initrd`), each
-  given its path, with directories (`getdents64`, `chdir`, `getcwd`,
-  `openat` relative to a directory, `..`) and `/dev/console`, `/dev/null`
-  and `/dev/fb0`;
+- a file tree from the Multiboot modules (QEMU's `-initrd`), each given
+  its path (and more paths, as links), with directories (`getdents64`,
+  `chdir`, `getcwd`, `openat` relative to a directory, `..`), `/tmp`,
+  `/root` and `/dev/console`, `/dev/null`, `/dev/zero`, `/dev/urandom` and
+  `/dev/fb0`. It lives in memory and can be written: a file written to
+  gets a block of its own from the page allocator (the first write copies
+  a module's bytes into it), twice as big each time it runs out, up to
+  4 MiB; files and directories can be created, truncated, appended to,
+  renamed and removed, and one removed while open lives until it is
+  closed. `execve` runs a script with the interpreter its `#!` line names;
+  bsh runs `sh -c LINE` and `sh FILE`, which is what zsh does with a script
+  without one;
 - `/dev/fb0`, the Linux framebuffer interface over VGA mode 13h: opening it
   switches to 320x200 in 256 colours, `mmap` maps the frame into the
   program, and the fbdev `ioctl`s work (`FBIOGET_VSCREENINFO`,
@@ -148,9 +156,11 @@ terminfo entry it needs, and busybox (if this machine has a static one)
 for the usual commands: its applets are links, which the kernel gets as
 more paths of one module. zsh runs interactively, on the serial port or on
 the screen and keyboard: its line editor in raw mode, colours, history,
-Tab completion, job control with Ctrl-C, pipelines of busybox programs.
-Type `zsh` at bsh's prompt, or boot into it with `INIT=/bin/zsh
-./os-run.sh`.
+Tab completion, job control with Ctrl-C, pipelines of busybox programs,
+redirection to files, scripts, `vi` and `less`, and its history file in
+`/root`, for as long as the machine runs. Type `zsh` at bsh's prompt, or
+boot into it with `INIT=/bin/zsh ./os-run.sh` (the kernel's `init=`
+option). `os-zsh-test.sh` boots into zsh and checks a session of it.
 
 ![zsh on BunnyHopper OS, on the VGA screen](docs/os-zsh.png)
 
@@ -167,7 +177,8 @@ BHOPC=... user/build.sh            # the programs, into the file tree build/root
 ./os-run.sh                        # the console on this terminal; exit, then halt, to stop
 INIT=/bin/zsh ./os-run.sh          # zsh instead of bsh
 KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
-./os-test.sh                       # a scripted session, checked, then os-keys-test.py
+./os-test.sh                       # a scripted session, checked, then the two below
+./os-zsh-test.sh                   # a zsh session over the serial port
 ./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
 ./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
 ./os-screenshot.py raw:zsh shot:4:z 'raw:ls /bin' shot:1:zsh   # zsh, as build/zsh.png
@@ -280,7 +291,7 @@ since QEMU loads only 32-bit ELF.
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
-| `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`), picture it |
+| `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |
 | `vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
 | `run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success |
 | `screenshot.py`, `record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |
@@ -320,7 +331,11 @@ BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
 - The native backend loses a quotient used as `raw_slice`'s length
   (`raw_slice(p, n / 8)` gets a garbage length at `--opt=1` and above; the C
   backend and `--opt=debug` are right; bhop-lang/bhop#17). `mm.zero` uses
-  `n >> 3` instead.
+  `n >> 3` instead. In another call, `normalize(base, raw_slice(...), mut
+  buf)` in `user_new_path`, it passed one register as both slices'
+  pointers (or `base` as the first one's); the kernel copies the path into
+  a local array first. A small program of the same shape compiles right,
+  so this one has no reduced test case yet.
 
 ## Related
 
