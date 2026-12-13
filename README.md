@@ -552,13 +552,21 @@ client drawing into shared memory needs (`create_surface`, `create_pool`,
 binds `wl_compositor`, `wl_shm`, `xdg_wm_base` and `wl_seat` in one
 roundtrip, and `shm_file()` for the shared memory.
 
-`wlbunny` puts two 640x400 buffers in one pool, the 320x200 picture doubled
-into them, and draws a frame each time Weston's frame callback says it is
-time: about 60 a second. A button press on it starts a move
-(`xdg_toplevel.move`); Esc or q, or closing it, ends it, and `wlbunny
-SECONDS` stops after that long and prints its frame count.
+`wlbunny` draws a frame each time Weston's frame callback says it is time,
+about 60 a second, into one of two buffers in one pool. Weston, like GNOME,
+leaves decorations to its clients (there GTK, Qt's plugins and libdecor
+draw them), so `wlbunny` draws its own: a title bar with minimize, maximize
+and close buttons that light up under the pointer, a border to resize the
+window by (`xdg_toplevel.resize`), and the pointer's arrow
+(`wl_pointer.set_cursor`). The 320x200 picture is scaled to whatever size
+the window gets, black bars keeping its shape. Dragging the title bar moves
+the window, a double click on it maximizes it, F11 makes it fullscreen; Esc
+or q, or the close button, ends it, and `wlbunny SECONDS` stops after that
+long and prints its frame count. The library reuses object ids the
+compositor has deleted, as libwayland does, so Weston's table of them stays
+small however long it runs.
 
-![wlbunny: the bunny in a window under Weston's desktop shell](docs/os-wlbunny.png)
+![wlbunny: the bunny in its own decorated window under Weston's desktop shell](docs/os-wlbunny.png)
 
 `os-weston-test.sh` counts the frames `weston-simple-shm` gets through
 headless Weston in three seconds (about 110), and the ones `wlbunny` draws,

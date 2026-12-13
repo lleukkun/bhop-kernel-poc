@@ -2,9 +2,17 @@
 // as in the kernel demo and fbbunny, and wayland/wayland.bhop (Wayland's
 // wire protocol in BunnyHopper, no libwayland) shows it in a window of its
 // own: a wl_shm pool with two buffers in it, a frame drawn each time the
-// compositor's frame callback says it is time. The window is 640x400, the
-// 320x200 picture doubled; dragging it moves it; Esc or q, or closing it,
-// ends it.
+// compositor's frame callback says it is time.
+//
+// Weston leaves decorations to its clients (as GNOME does; GTK, Qt's
+// plugins and libdecor draw them there), so this one draws its own: a
+// title bar with minimize, maximize and close buttons, a border to resize
+// it by, and the pointer's arrow. The 320x200 picture is scaled to the
+// window, whatever its size, black bars keeping its shape. Dragging the
+// title bar (or the picture) moves the window, a double click on the title
+// bar or the middle button maximizes it, F11 makes it fullscreen, the
+// right button on the title bar asks for the compositor's window menu;
+// Esc or q, or the close button, ends it.
 //
 // wlbunny [SECONDS]: runs for that long (until closed, by default), then
 // prints its frame rate.
@@ -12,38 +20,211 @@
 import "std/io";
 import "std/os";
 import "std/time";
+import "gfx";
 import "hop";
 import "wayland";
 
-let W: usize = 640;
-let H: usize = 400;
-let STRIDE: usize = 2560;               // W * 4: XRGB8888
-let BUF_SIZE: usize = 1024000;          // STRIDE * H
+let MAX_W: usize = 2560;                // the largest window drawn (a bigger one is cut)
+let MAX_H: usize = 1600;
+let MAX_BUF: usize = 16384000;          // MAX_W * MAX_H * 4
+let TITLE: usize = 28;                  // the title bar's height
+let BORDER: usize = 4;                  // the frame around the rest
+let GRAB: usize = 8;                    // how near an edge a press resizes
+let BTN_W: usize = 22;
+let BTN_H: usize = 18;
+let NORMAL_W: usize = 648;              // 640x400 for the picture, with the frame
+let NORMAL_H: usize = 432;
+
+// The arrow: 12 by 17, X black, . white, the rest clear.
+let CURSOR_W: usize = 12;
+let CURSOR_H: usize = 17;
+let ARROW: str = "X           XX          X.X         X..X        X...X       X....X      X.....X     X......X    X.......X   X........X  X.....XXXXX X..X..X     X.X X..X    XX  X..X    X    X..X        X..X         XX    ";
+
+let NONE: usize = 0;                    // what the pointer is over
+let CLOSE: usize = 1;
+let MAXIMIZE: usize = 2;
+let MINIMIZE: usize = 3;
+let BAR: usize = 4;
+let PICTURE: usize = 5;
+let EDGE: usize = 6;
 
 fn fail_with(what: str) {
     io.eprint("wlbunny: {}\n", what);
     os.exit(1);
 }
 
-// The picture, doubled, into the buffer at base, its colours from hop's
-// 6-bit palette.
-fn draw(base: usize, back: []u8, rgb: []u8) {
+// The window's look and where the pointer is in it.
+struct Frame: Plain {
+    w: usize;
+    h: usize;
+    maximized: bool;
+    fullscreen: bool;
+    active: bool;
+    px: i64;                            // the pointer, -1: elsewhere
+    py: i64;
+}
+
+fn bar_h(f: Frame) usize { return if (f.fullscreen) 0 else TITLE; }
+fn border(f: Frame) usize { return if (f.fullscreen || f.maximized) 0 else BORDER; }
+
+// Button k's left edge: 0 close, 1 maximize, 2 minimize, from the right.
+fn button_x(f: Frame, k: usize) usize { return f.w - border(f) - 6 - BTN_W - k * (BTN_W + 4); }
+fn button_y() usize { return (TITLE - BTN_H) / 2; }
+
+fn inside(x: i64, y: i64, x0: usize, y0: usize, w: usize, h: usize) bool {
+    return x >= x0 as i64 && y >= y0 as i64 && x < (x0 + w) as i64 && y < (y0 + h) as i64;
+}
+
+// What is at x, y, and for EDGE the edges to resize by.
+fn hit(f: Frame, x: i64, y: i64) (usize, u32) {
+    if (x < 0 || y < 0 || x >= f.w as i64 || y >= f.h as i64) { return (NONE, 0); }
+    if (!f.maximized && !f.fullscreen) {
+        var edges: u32 = 0;
+        if (y < 4) { edges |= wayland.RESIZE_TOP; }
+        if (y >= (f.h - GRAB) as i64) { edges |= wayland.RESIZE_BOTTOM; }
+        if (x < GRAB as i64) { edges |= wayland.RESIZE_LEFT; }
+        if (x >= (f.w - GRAB) as i64) { edges |= wayland.RESIZE_RIGHT; }
+        if (edges != 0) { return (EDGE, edges); }
+    }
+    if (y < bar_h(f) as i64) {
+        if (inside(x, y, button_x(f, 0), button_y(), BTN_W, BTN_H)) { return (CLOSE, 0); }
+        if (inside(x, y, button_x(f, 1), button_y(), BTN_W, BTN_H)) { return (MAXIMIZE, 0); }
+        if (inside(x, y, button_x(f, 2), button_y(), BTN_W, BTN_H)) { return (MINIMIZE, 0); }
+        return (BAR, 0);
+    }
+    return (PICTURE, 0);
+}
+
+// A buffer to draw into: w pixels wide, XRGB8888, h rows.
+struct Canvas: Plain {
+    base: usize;
+    w: usize;
+    h: usize;
+}
+
+fn rect(c: Canvas, x0: usize, y0: usize, w: usize, h: usize, colour: u32) {
+    if (x0 >= c.w || y0 >= c.h) { return; }
+    let x1 = if (x0 + w > c.w) c.w else x0 + w;
+    let y1 = if (y0 + h > c.h) c.h else y0 + h;
+    unsafe {
+        for (y in y0..y1) {
+            let row = c.base + 4 * y * c.w;
+            for (x in x0..x1) { *int_to_ptr[u32](row + 4 * x) = colour; }
+        }
+    }
+}
+
+fn dot(c: Canvas, x: usize, y: usize, colour: u32) { rect(c, x, y, 2, 2, colour); }
+
+// Text in the 5x7 font, each of its pixels scale by scale.
+fn text(c: Canvas, x0: usize, y0: usize, s: str, scale: usize, colour: u32) {
+    var x = x0;
+    for (b in s.bytes()) {
+        for (row in (0 as usize)..7) {
+            let bits = gfx.glyph_row(b, row);
+            for (col in (0 as usize)..5) {
+                if (((bits >> (4 - col) as u8) & 1) == 1) { rect(c, x + col * scale, y0 + row * scale, scale, scale, colour); }
+            }
+        }
+        x += 6 * scale;
+    }
+}
+
+// The title bar and the border.
+fn decorate(c: Canvas, f: Frame) {
+    var bar: u32 = 0x55575C;
+    var edge: u32 = 0x6E7076;
+    var ink: u32 = 0xB4B4B4;
+    if (f.active) {
+        bar = 0x2B2F3A;
+        edge = 0x4C5466;
+        ink = 0xF2F2F2;
+    }
+    let b = border(f);
+    let th = bar_h(f);
+    if (th > 0) {
+        rect(c, 0, 0, f.w, th, bar);
+        rect(c, 0, 0, f.w, 1, edge);                    // a lighter top edge
+        let title = "BUNNYHOPPER";
+        let tw = 12 * title.len() - 2;
+        let room = button_x(f, 2);
+        if (tw + 16 < room) {
+            var tx = (f.w - tw) / 2;                    // centred, unless the buttons are in the way
+            if (tx + tw + 8 > room) { tx = (room - tw) / 2; }
+            text(c, tx, (TITLE - 14) / 2, title, 2, ink);
+        }
+        let (over, _) = hit(f, f.px, f.py);
+        for (k in (0 as usize)..3) {
+            let x = button_x(f, k);
+            let y = button_y();
+            let lit = (k == 0 && over == CLOSE) || (k == 1 && over == MAXIMIZE) || (k == 2 && over == MINIMIZE);
+            var under = bar;
+            if (lit) {
+                under = if (k == 0) 0xC8352E as u32 else edge;
+                rect(c, x, y, BTN_W, BTN_H, under);
+            }
+            let (ix, iy) = (x + (BTN_W - 10) / 2, y + (BTN_H - 10) / 2);
+            if (k == 0) {                               // close: an X
+                for (i in (0 as usize)..9) {
+                    dot(c, ix + i, iy + i, ink);
+                    dot(c, ix + 8 - i, iy + i, ink);
+                }
+            } else if (k == 1 && f.maximized) {         // restore: two windows
+                rect(c, ix + 3, iy, 7, 2, ink);
+                rect(c, ix + 8, iy, 2, 7, ink);
+                rect(c, ix, iy + 3, 7, 7, ink);
+                rect(c, ix + 2, iy + 6, 3, 2, under);
+            } else if (k == 1) {                        // maximize: a window
+                rect(c, ix, iy, 10, 10, ink);
+                rect(c, ix + 2, iy + 3, 6, 5, under);
+            } else {                                    // minimize: a line
+                rect(c, ix, iy + 8, 10, 2, ink);
+            }
+        }
+    }
+    if (b > 0) {
+        rect(c, 0, th, b, f.h - th, bar);
+        rect(c, f.w - b, th, b, f.h - th, bar);
+        rect(c, 0, f.h - b, f.w, b, bar);
+    }
+}
+
+// The picture, scaled into the rest of the window and centred on black,
+// its colours from hop's 6-bit palette.
+fn picture(c: Canvas, f: Frame, back: []u8, rgb: []u8) {
     var lut = [256]u32{};
     for (i in (0 as usize)..256) {
         let (r, g, b) = (rgb[3 * i] as u32, rgb[3 * i + 1] as u32, rgb[3 * i + 2] as u32);
         lut[i] = ((r << 2 | r >> 4) << 16) | ((g << 2 | g >> 4) << 8) | (b << 2 | b >> 4);
     }
+    let bd = border(f);
+    let x0 = bd;
+    let y0 = bar_h(f);
+    if (f.w <= 2 * bd || f.h <= y0 + bd) { return; }
+    let cw = f.w - 2 * bd;
+    let ch = f.h - y0 - bd;
+    var iw = cw;
+    var ih = cw * 200 / 320;
+    if (ih > ch) {
+        ih = ch;
+        iw = ch * 320 / 200;
+    }
+    if (iw == 0 || ih == 0) { return; }
+    let ox = x0 + (cw - iw) / 2;
+    let oy = y0 + (ch - ih) / 2;
+    rect(c, x0, y0, cw, oy - y0, 0);                    // the bars
+    rect(c, x0, oy + ih, cw, y0 + ch - oy - ih, 0);
+    rect(c, x0, oy, ox - x0, ih, 0);
+    rect(c, ox + iw, oy, x0 + cw - ox - iw, ih, 0);
+    var src = [2560]u16{};
+    let n = if (ox + iw > c.w) c.w - ox else iw;
+    for (x in 0..n) { src[x] = (x * 320 / iw) as u16; }
+    let rows = if (oy + ih > c.h) c.h - oy else ih;
     unsafe {
-        for (y in (0 as usize)..200) {
-            let row = base + 2 * y * STRIDE;
-            for (x in (0 as usize)..320) {
-                let c = lut[back[320 * y + x] as usize];
-                let p = row + 8 * x;
-                *int_to_ptr[u32](p) = c;
-                *int_to_ptr[u32](p + 4) = c;
-                *int_to_ptr[u32](p + STRIDE) = c;
-                *int_to_ptr[u32](p + STRIDE + 4) = c;
-            }
+        for (y in 0..rows) {
+            let from = 320 * (y * 200 / ih);
+            let row = c.base + 4 * ((oy + y) * c.w + ox);
+            for (x in 0..n) { *int_to_ptr[u32](row + 4 * x) = lut[back[from + src[x] as usize] as usize]; }
         }
     }
 }
@@ -59,15 +240,35 @@ pub fn main() {
     let g = found!;
     if (g.compositor == 0 || g.shm == 0 || g.wm_base == 0) { fail_with("the compositor lacks wl_compositor 4, wl_shm or xdg_wm_base"); }
 
-    // Two buffers in one pool of shared memory.
-    let (fd, pixels) = wayland.shm_file(2 * BUF_SIZE);
+    // One pool: two buffers of up to MAX_W x MAX_H, then the arrow. Pages
+    // come as they are drawn into.
+    let pool_size = 2 * MAX_BUF + 4 * CURSOR_W * CURSOR_H;
+    let (fd, pixels) = wayland.shm_file(pool_size);
     if (fd < 0) { fail_with("no shared memory"); }
-    let pool = wayland.create_pool(mut c, g.shm, fd, 2 * BUF_SIZE);
+    let pool = wayland.create_pool(mut c, g.shm, fd, pool_size);
     if (!wayland.flush(mut c)) { fail_with("the compositor went away"); }
     wayland.close_fd(fd);
-    var buffers = [2]u32{};
+    var buffers = [2]u32{};                                 // 0: none yet
+    var buf_w = [2]usize{};
+    var buf_h = [2]usize{};
     var busy = [2]bool{};
-    for (b in (0 as usize)..2) { buffers[b] = wayland.create_buffer(mut c, pool, b * BUF_SIZE, W, H, STRIDE, wayland.XRGB8888); }
+
+    // The arrow's surface, for set_cursor.
+    unsafe {
+        let at = pixels + 2 * MAX_BUF;
+        for (k in 0..(CURSOR_W * CURSOR_H)) {
+            let ch = ARROW.bytes()[k];
+            var v: u32 = 0;
+            if (ch == 88) { v = 0xFF000000; }
+            if (ch == 46) { v = 0xFFFFFFFF; }
+            *int_to_ptr[u32](at + 4 * k) = v;
+        }
+    }
+    let arrow = wayland.create_surface(mut c, g.compositor);
+    let arrow_buffer = wayland.create_buffer(mut c, pool, 2 * MAX_BUF, CURSOR_W, CURSOR_H, 4 * CURSOR_W, wayland.ARGB8888);
+    wayland.attach(mut c, arrow, arrow_buffer, 0, 0);
+    wayland.damage_buffer(mut c, arrow, 0, 0, CURSOR_W as i32, CURSOR_H as i32);
+    wayland.commit(mut c, arrow);
 
     // The window.
     let surface = wayland.create_surface(mut c, g.compositor);
@@ -75,6 +276,7 @@ pub fn main() {
     let toplevel = wayland.get_toplevel(mut c, xdg_surface);
     wayland.set_title(mut c, toplevel, "BunnyHopper");
     wayland.set_app_id(mut c, toplevel, "wlbunny");
+    wayland.set_min_size(mut c, toplevel, 200, 160);
     wayland.commit(mut c, surface);                         // no buffer yet: for the first configure
     if (!wayland.flush(mut c)) { fail_with("the compositor went away"); }
 
@@ -87,11 +289,20 @@ pub fn main() {
     var zbuf = [64000]f64{};
     let start = time.now();
     var frames: u64 = 0;
+    var f = Frame{ w = NORMAL_W, h = NORMAL_H, maximized = false, fullscreen = false, active = false, px = -1, py = -1 };
+    var normal_w = NORMAL_W;                                // to go back to from maximized
+    var normal_h = NORMAL_H;
+    var want_w: i32 = 0;                                    // from xdg_toplevel's configure
+    var want_h: i32 = 0;
+    var want_max = false;
+    var want_full = false;
+    var want_active = false;
     var configured = false;
     var frame_due = false;
     var callback: u32 = 0;
     var pointer: u32 = 0;
     var keyboard: u32 = 0;
+    var last_click: u32 = 0;                                // the time of the last press on the title bar
     var quit = false;
     while (!quit) {
         let s = ((start.elapsed() as i64) as f64) / 1e9;
@@ -100,14 +311,27 @@ pub fn main() {
             var b: usize = 2;
             for (k in (0 as usize)..2) { if (b == 2 && !busy[k]) { b = k; } }
             if (b < 2) {
+                let w = if (f.w > MAX_W) MAX_W else f.w;
+                let h = if (f.h > MAX_H) MAX_H else f.h;
+                if (buffers[b] == 0 || buf_w[b] != w || buf_h[b] != h) {   // a new size: a new buffer in its place
+                    if (buffers[b] != 0) { wayland.destroy_buffer(mut c, buffers[b]); }
+                    buffers[b] = wayland.create_buffer(mut c, pool, b * MAX_BUF, w, h, 4 * w, wayland.XRGB8888);
+                    buf_w[b] = w;
+                    buf_h[b] = h;
+                }
                 _ = hop.render(mesh, mut proj, mut zbuf[..], mut back[..], stars, hop.wrap(s), "ON WAYLAND, IN A WINDOW");
                 let title = hop.title_rgb(hop.wrap(s));
                 for (k in (0 as usize)..3) { rgb[3 * (hop.TITLE as usize) + k] = title[k]; }
-                draw(pixels + b * BUF_SIZE, back[..], rgb[..]);
+                let canvas = Canvas{ base = pixels + b * MAX_BUF, w = w, h = h };
+                var shown = f;
+                shown.w = w;
+                shown.h = h;
+                decorate(canvas, shown);
+                picture(canvas, shown, back[..], rgb[..]);
                 busy[b] = true;
                 frame_due = false;
                 wayland.attach(mut c, surface, buffers[b], 0, 0);
-                wayland.damage_buffer(mut c, surface, 0, 0, W as i32, H as i32);
+                wayland.damage_buffer(mut c, surface, 0, 0, w as i32, h as i32);
                 callback = wayland.frame(mut c, surface);
                 wayland.commit(mut c, surface);
                 frames += 1;
@@ -116,34 +340,101 @@ pub fn main() {
         if (!wayland.flush(mut c)) { break; }
         let e = wayland.next_event(mut c) ?? break;
         if (e.obj == wayland.DISPLAY && e.op == wayland.DISPLAY_ERROR) {
-            var text = [256]u8{};
-            let n = wayland.error_message(e, mut text[..]);
-            io.eprint("wlbunny: protocol error {}: {}\n", wayland.u32_at(e, 1), str.from_utf8(text[..n]) catch "?");
+            var msg = [256]u8{};
+            let n = wayland.error_message(e, mut msg[..]);
+            io.eprint("wlbunny: protocol error {}: {}\n", wayland.u32_at(e, 1), str.from_utf8(msg[..n]) catch "?");
             os.exit(1);
         }
         if (e.obj == g.wm_base && e.op == wayland.WM_BASE_PING) { wayland.pong(mut c, g.wm_base, wayland.u32_at(e, 0)); }
+        if (e.obj == toplevel && e.op == wayland.TOPLEVEL_CONFIGURE) {     // what to be: taken at the xdg_surface's configure
+            want_w = wayland.i32_at(e, 0);
+            want_h = wayland.i32_at(e, 1);
+            want_max = wayland.array_has(e, 2, wayland.STATE_MAXIMIZED);
+            want_full = wayland.array_has(e, 2, wayland.STATE_FULLSCREEN);
+            want_active = wayland.array_has(e, 2, wayland.STATE_ACTIVATED);
+        }
         if (e.obj == xdg_surface && e.op == wayland.XDG_SURFACE_CONFIGURE) {
             wayland.ack_configure(mut c, xdg_surface, wayland.u32_at(e, 0));
-            if (!configured) {
-                configured = true;
-                frame_due = true;
+            if (!f.maximized && !f.fullscreen) {
+                normal_w = f.w;
+                normal_h = f.h;
             }
+            f.maximized = want_max;
+            f.fullscreen = want_full;
+            f.active = want_active;
+            if (want_w > 0 && want_h > 0) {
+                f.w = want_w as usize;
+                f.h = want_h as usize;
+            } else if (!want_max && !want_full) {
+                f.w = normal_w;
+                f.h = normal_h;
+            }
+            if (f.w < 200) { f.w = 200; }
+            if (f.h < 160) { f.h = 160; }
+            configured = true;
+            frame_due = true;
         }
         if (e.obj == toplevel && e.op == wayland.TOPLEVEL_CLOSE) { quit = true; }
-        if (e.obj == callback && e.op == wayland.CALLBACK_DONE) { frame_due = true; }
+        if (e.obj == callback && e.op == wayland.CALLBACK_DONE) { frame_due = configured; }
         for (k in (0 as usize)..2) { if (e.obj == buffers[k] && e.op == wayland.BUFFER_RELEASE) { busy[k] = false; } }
         if (e.obj == g.seat && e.op == wayland.SEAT_CAPABILITIES) {
             let caps = wayland.u32_at(e, 0);
             if ((caps & wayland.POINTER) != 0 && pointer == 0) { pointer = wayland.get_pointer(mut c, g.seat); }
             if ((caps & wayland.KEYBOARD) != 0 && keyboard == 0) { keyboard = wayland.get_keyboard(mut c, g.seat); }
         }
-        if (e.obj == pointer && e.op == wayland.POINTER_BUTTON && wayland.u32_at(e, 3) == wayland.PRESSED) {
-            wayland.start_move(mut c, toplevel, g.seat, wayland.u32_at(e, 0));   // dragged, it moves
+        if (pointer != 0 && e.obj == pointer) {
+            if (e.op == wayland.POINTER_ENTER) {
+                if (wayland.u32_at(e, 1) == surface) {
+                    f.px = wayland.fixed_at(e, 2) as i64;
+                    f.py = wayland.fixed_at(e, 3) as i64;
+                }
+                wayland.set_cursor(mut c, pointer, wayland.u32_at(e, 0), arrow, 0, 0);
+            }
+            if (e.op == wayland.POINTER_LEAVE) {
+                f.px = -1;
+                f.py = -1;
+            }
+            if (e.op == wayland.POINTER_MOTION) {
+                f.px = wayland.fixed_at(e, 1) as i64;
+                f.py = wayland.fixed_at(e, 2) as i64;
+            }
+            if (e.op == wayland.POINTER_BUTTON && wayland.u32_at(e, 3) == wayland.PRESSED) {
+                let serial = wayland.u32_at(e, 0);
+                let when = wayland.u32_at(e, 1);
+                let button = wayland.u32_at(e, 2);
+                let (over, edges) = hit(f, f.px, f.py);
+                var toggle = button == 0x112 && (over == BAR || over == MAXIMIZE);      // the middle button
+                if (button == wayland.BTN_LEFT) {
+                    if (over == CLOSE) { quit = true; }
+                    if (over == MAXIMIZE) { toggle = true; }
+                    if (over == MINIMIZE) { wayland.set_minimized(mut c, toplevel); }
+                    if (over == EDGE) { wayland.start_resize(mut c, toplevel, g.seat, serial, edges); }
+                    if (over == PICTURE) { wayland.start_move(mut c, toplevel, g.seat, serial); }
+                    if (over == BAR) {
+                        if (last_click != 0 && when - last_click < 400) {   // a double click
+                            toggle = true;
+                            last_click = 0;
+                        } else {
+                            last_click = when;
+                            wayland.start_move(mut c, toplevel, g.seat, serial);
+                        }
+                    }
+                }
+                if (toggle) {
+                    if (f.maximized) { wayland.unset_maximized(mut c, toplevel); } else { wayland.set_maximized(mut c, toplevel); }
+                }
+                if (button == wayland.BTN_RIGHT && over == BAR) { wayland.show_window_menu(mut c, toplevel, g.seat, serial, f.px as i32, f.py as i32); }
+            }
         }
-        if (e.obj == keyboard && e.op == wayland.KEYBOARD_KEYMAP) { wayland.close_fd(wayland.take_fd(mut c)); }
-        if (e.obj == keyboard && e.op == wayland.KEYBOARD_KEY && wayland.u32_at(e, 3) == wayland.PRESSED) {
-            let key = wayland.u32_at(e, 2);
-            if (key == 1 || key == 16) { quit = true; }     // Esc, q
+        if (keyboard != 0 && e.obj == keyboard) {
+            if (e.op == wayland.KEYBOARD_KEYMAP) { wayland.close_fd(wayland.take_fd(mut c)); }
+            if (e.op == wayland.KEYBOARD_KEY && wayland.u32_at(e, 3) == wayland.PRESSED) {
+                let key = wayland.u32_at(e, 2);
+                if (key == 1 || key == 16) { quit = true; }     // Esc, q
+                if (key == 87) {                                // F11
+                    if (f.fullscreen) { wayland.unset_fullscreen(mut c, toplevel); } else { wayland.set_fullscreen(mut c, toplevel); }
+                }
+            }
         }
     }
     let ms = (start.elapsed() as i64) / 1000000;
