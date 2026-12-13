@@ -81,7 +81,7 @@ serial port, mirrored on the VGA text screen):
   including the shell, which starts programs with glibc's `posix_spawnp`
   (`clone`, then `execve` in the child) and waits for them with `waitpid`,
   or leaves them running in the background (`prog &`, then `jobs`, `wait`
-  and `kill PID`);
+  and `kill PID` or `kill %N`), and pipelines (`ls /bin | upper`);
 - processes, running at once: `fork` (the child gets a copy of every
   page), `vfork` and `clone` (the parent waits until the child calls
   `execve` or ends, as for `vfork`, since the two share a stack), `execve`,
@@ -107,12 +107,52 @@ serial port, mirrored on the VGA text screen):
   page came back;
 - `elf/elf.bhop`: the ELF loader (`PT_LOAD`, `PT_INTERP`, position-independent
   files) and the initial stack with argv, envp and the auxiliary vector;
-- `os.bhop`: ring 3 through `syscall`/`sysretq` and a TSS, about 80 Linux
-  system calls, a terminal line discipline with echo, backspace, Ctrl-D and
-  Ctrl-C (SIGINT for every process that doesn't ignore it: the shell does,
-  and so do its background jobs, as POSIX has it for a shell without job
-  control), stack pages added on demand, and CPU exceptions that end the
-  program with the signal Linux would send.
+- threads (`clone` with `CLONE_VM`, `CLONE_THREAD`, `CLONE_SETTLS`,
+  `CLONE_CHILD_CLEARTID` and the rest that glibc's `pthread_create` asks
+  for), with futexes that block (`FUTEX_WAIT`, `FUTEX_WAKE`, timeouts);
+  open files and descriptor tables shared and counted as Linux does
+  (`dup`, `dup2`, `O_CLOEXEC`, fork's copy);
+- pipes (`pipe2`, blocking or `O_NONBLOCK`, end of file, `SIGPIPE`), and
+  waiting on many descriptors: `poll`, `ppoll`, `select`, `pselect6`,
+  `epoll` (level-triggered, `EPOLLONESHOT`) and `pidfd_open`. That is what
+  BunnyHopper's std needs for `os.Command`: `user/capture.bhop` runs a
+  program with `Command.output()`, which waits for it on a pidfd from a
+  second thread;
+- signals as Linux has them: actions per process and masks per thread,
+  handlers that run on the program's stack in an `rt_sigframe` with every
+  register and the FPU state, `rt_sigreturn`, `SA_RESTART` (a blocking
+  call starts again) or `EINTR`, `SA_NODEFER`, `SA_RESETHAND`,
+  `sigsuspend`, `SIGCHLD`, and faults that go to a handler if there is
+  one or end the program with the signal Linux would send;
+- process groups and sessions (`setpgid`, `setsid`, `kill` to a group),
+  and a terminal: termios kept and obeyed (canonical lines with erase,
+  kill and word erase, or raw bytes with `VMIN`/`VTIME`; echo; `ISIG`, so
+  Ctrl-C, Ctrl-\ and Ctrl-Z signal the foreground process group, which
+  `TIOCSPGRP` sets), `FIONREAD`, and a console that is readable for poll
+  only when something typed can be read;
+- the screen is a terminal as `TERM=linux` describes: UTF-8 shown in code
+  page 437, and the Linux console's escape sequences (cursor movement,
+  erasing, inserting and deleting characters and lines, scrolling regions,
+  colours). The keyboard is the PS/2 one (IRQ 1) as well as the serial
+  port, with US and Finnish keymaps (`keymap=fi` on the kernel's command
+  line, or `keymap fi` in the monitor), AltGr, dead keys and Caps Lock;
+  arrows and the like send their escape sequences, Alt sends ESC first;
+- `os.bhop`: ring 3 through `syscall`/`sysretq` (and `iretq`, when
+  `rt_sigreturn` must restore every register) and a TSS, 109 Linux system
+  calls, and stack pages added on demand.
+
+### zsh
+
+The file tree has this machine's zsh, with the libraries, modules and
+terminfo entry it needs, and busybox (if this machine has a static one)
+for the usual commands: its applets are links, which the kernel gets as
+more paths of one module. zsh runs interactively, on the serial port or on
+the screen and keyboard: its line editor in raw mode, colours, history,
+Tab completion, job control with Ctrl-C, pipelines of busybox programs.
+Type `zsh` at bsh's prompt, or boot into it with `INIT=/bin/zsh
+./os-run.sh`.
+
+![zsh on BunnyHopper OS, on the VGA screen](docs/os-zsh.png)
 
 ![bsh, the shell in BunnyHopper, on BunnyHopper OS](docs/os-screen.png)
 
@@ -125,8 +165,12 @@ BunnyHopper program, and `fbbunny` on the framebuffer and back.
 KERNEL=os ./build.sh
 BHOPC=... user/build.sh            # the programs, into the file tree build/root
 ./os-run.sh                        # the console on this terminal; exit, then halt, to stop
-./os-test.sh                       # a scripted session, checked
+INIT=/bin/zsh ./os-run.sh          # zsh instead of bsh
+KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
+./os-test.sh                       # a scripted session, checked, then os-keys-test.py
+./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
 ./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
+./os-screenshot.py raw:zsh shot:4:z 'raw:ls /bin' shot:1:zsh   # zsh, as build/zsh.png
 ```
 
 ```
@@ -174,7 +218,7 @@ b 3 (310 rounds)
 ^C
 [spin killed by signal 2]
 /$ job 15 (364 rounds)
-kill 4
+kill %1
 /$ wait
 [1] done: spin (pid 4)
 [spin killed by signal 15]
@@ -207,12 +251,15 @@ waits for the child to `exit`.
 `user/build.sh` builds the musl programs with zig's C compiler
 (`uvx --from ziglang==0.13.0`), the glibc ones with this machine's `cc`,
 copying its `ld.so` and libraries, and the BunnyHopper ones (`bsh`,
-`bhello`, `fbbunny`) with `$BHOPC`. `os-run.sh` gives each file of
-`build/root` to QEMU as a module, with its path after its name.
+`bhello`, `capture`, `fbbunny`) with `$BHOPC`, then zsh and busybox (above).
+`os-run.sh` gives each file of `build/root` to QEMU as a module, with its
+path after its name, and the paths of the links to it after that.
 
 The shell starts programs with `posix_spawnp` and `waitpid` rather than
-std's `os.Command`, which waits for a child with `epoll` on its pidfd, and
-`epoll` isn't here yet.
+std's `os.Command`, which works here too (`capture`), because it needs
+what `os.Command` doesn't offer: signal dispositions for the child and
+descriptors for pipelines (`ls | upper`; builtins in a pipeline run in a
+`fork` of the shell).
 
 To make room for programs in the lower half, `boot.S` maps physical memory
 three times (identity, a direct map at `0xFFFF800000000000`, and the
@@ -233,7 +280,7 @@ since QEMU loads only 32-bit ELF.
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
-| `os-run.sh`, `os-test.sh`, `os-screenshot.py` | run it, test it, picture it |
+| `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`), picture it |
 | `vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
 | `run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success |
 | `screenshot.py`, `record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |
