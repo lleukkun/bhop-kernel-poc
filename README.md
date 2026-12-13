@@ -120,8 +120,9 @@ serial port, mirrored on the VGA text screen):
   freed when it exits; `mem` in the kernel monitor shows that every page
   came back. Anonymous memory (`mmap`, `brk`, `mprotect` over nothing) is
   made a page of zeros at its first touch, and a private mapping of a file
-  maps the file's page-cache pages, copy-on-write when writable, so that
-  processes mapping one library share its pages. RAM above the 1 GiB
+  is read in as it is touched (with the 16 pages around a page that the
+  page cache has already), mapping the cache's pages, copy-on-write when
+  writable, so that processes mapping one library share its pages. RAM above the 1 GiB
   `boot.S` maps joins the direct map (2 MiB pages), up to 4 GiB (IDE's
   DMA addresses have 32 bits); `MEM=2G ./os-run.sh` gives QEMU more than
   its default 512 MiB;
@@ -222,10 +223,17 @@ clean; so does `halt`. `/proc/mounts` says what is mounted where.
 
 How: a file on a disk is a node of the file tree like the others, found
 when a path is looked up and let go when the table is full and nothing
-uses it. While it is open, its pages are in the page cache, as a file in
-memory has them: each is read from the disk when it is first used, so
-`read`, `write`, `mmap` and `execve` work on it as on the others, and
-programs start without being read whole. The changed pages go back to
+uses it. Its pages are in the page cache, as a file in memory has them:
+each is read from the disk when it is first used, up to 32 pages after
+it in the same disk command (read-ahead), so `read`, `write`, `mmap` and
+`execve` work on it as on the others, and programs start without being
+read whole. The pages stay when the file is closed, for the next to open
+it or start it; when free memory falls below a sixteenth of it, whole
+files go, least recently used first, files nothing has open or mapped
+and whose changes are on the disk, until twice that is free (a page a
+process has mapped stays mapped all the same). `Cached` in
+`/proc/meminfo` counts them, and `mem` in the kernel monitor lets them go
+before it counts. The changed pages go back to
 the disk at its last close, at `fsync`, `sync` and `umount`, then its
 size (a file cut short and grown again reads as zeros where it grew, on
 the disk too). Directories change on the disk at once. Metadata goes
@@ -616,7 +624,9 @@ hasn't: the sandbox (seccomp and namespaces), the crash reporter, and
 updates; its `user.js` skips the first-run pages and keeps to one process
 for web content and none for the network. There's no TCP yet, so pages
 come from files. Firefox runs as seven processes, sharing `libxul.so`'s
-126 MiB of code, in about 1.4 GiB.
+126 MiB of code, in about 700 MiB. Headless, it renders the page and
+exits in 6 seconds from a fresh boot, and in 3 the next time, its files
+in the page cache.
 
 What Firefox needed of the kernel:
 
@@ -636,8 +646,11 @@ What Firefox needed of the kernel:
   `pwrite64`, `preadv`, `pwritev`, `sysinfo`, `fadvise64` and the
   scheduling and I/O priority queries;
 - copy-on-write `fork`, pages of zeros made when touched, and libraries'
-  pages shared: before them, its forks copied every page and ran out of
-  memory;
+  pages read in when touched and shared: before them, its forks copied
+  every page and ran out of memory;
+- a page cache that keeps a file's pages after it is closed, and reads
+  ahead: before it, each of its processes read `libxul.so` from the disk
+  again, a page at a time, and starting took a minute;
 - higher limits: 512 tasks, 1024 descriptors a process, 8192 open files,
   4096 file names, 512 sockets, 256 pipes, address spaces and epolls.
 

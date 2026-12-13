@@ -1851,8 +1851,8 @@ fn put_file(f: usize) {
                 if (node_fs[n] != 0) { ext2.release(node_fs[n] as usize - 1, node_ino[n]); }
                 free_node(n);
             } else if (kind == REG && node_fs[n] != 0) {
-                _ = flush(n);
-                unload(n);
+                _ = flush(n);                               // its pages stay cached (reclaim)
+                node_used[n] = nanos();
             }
         }
     }
@@ -2302,7 +2302,7 @@ fn user_ok(addr: usize, len: usize, write: bool) bool {
     var va = addr & ~(mm.PAGE - 1);
     while (va < addr + len) {
         var e = mm.lookup(root(), va);
-        if ((e & mm.PRESENT) == 0 && (mm.fault_in(root(), va) || grow_stack(va))) { e = mm.lookup(root(), va); }
+        if ((e & mm.PRESENT) == 0 && (mm.fault_in(root(), va) || file_fault(va) || grow_stack(va))) { e = mm.lookup(root(), va); }
         if (write && (e & mm.COW) != 0) {                  // shared since a fork: the kernel's write makes it ours
             if (!mm.break_cow(root(), va)) { return false; }
             e = mm.lookup(root(), va);
@@ -2342,7 +2342,6 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
         return l;
     }
     l = load_image(node, text, starts, lens, argc);
-    unload(node);
     return l;
 }
 
@@ -2410,7 +2409,6 @@ fn load_image(node: usize, text: []u8, starts: []usize, lens: []usize, argc: usi
             l.err = ENOENT;
         } else {
             let interp = load_elf(i, space, INTERP_BASE);
-            unload(i);
             base = INTERP_BASE;
             entry = interp.entry;
             err = interp.err;
@@ -7156,7 +7154,7 @@ fn proc_maps(path: []u8, k: usize) {
         let named = mapname_at(space, a);
         unsafe {
             if (named != NONE && mn_end[named] < e) { e = mn_end[named]; }
-            for (j in 0..MAX_MAPNAMES) {
+            for (j in 0..mn_top) {
                 if (mn_space[j] == space && mn_start[j] > a && mn_start[j] < e) { e = mn_start[j]; }
             }
         }
@@ -7227,9 +7225,12 @@ fn proc_system(path: []u8) {
         l = put_dec(mut b[..], l, mm.total_page_count() * 4);
         l = put_s(mut b[..], l, " kB\nMemFree:        ");
         l = put_dec(mut b[..], l, free_kb);
+        let cached_kb = cached_pages() * 4;
         l = put_s(mut b[..], l, " kB\nMemAvailable:   ");
-        l = put_dec(mut b[..], l, free_kb);
-        l = put_s(mut b[..], l, " kB\nBuffers:        0 kB\nCached:         0 kB\nSwapCached:     0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nShmem:          0 kB\nHugePages_Total:       0\nHugepagesize:       2048 kB\n");
+        l = put_dec(mut b[..], l, free_kb + cached_kb);
+        l = put_s(mut b[..], l, " kB\nBuffers:        0 kB\nCached:         ");
+        l = put_dec(mut b[..], l, cached_kb);
+        l = put_s(mut b[..], l, " kB\nSwapCached:     0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nShmem:          0 kB\nHugePages_Total:       0\nHugepagesize:       2048 kB\n");
     } else if (eq_at(path, 0, "/proc/cpuinfo")) {
         l = put_s(mut b[..], 0, "processor\t: 0\nvendor_id\t: BunnyHopper\nmodel name\t: a CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 512 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2 syscall nx lm\n\n");
     } else if (eq_at(path, 0, "/proc/stat")) {
@@ -7591,14 +7592,17 @@ fn max_bytes() usize { return pages.max() * mm.PAGE; }
 // Gives file n a page of its own at idx, with its bytes from the source
 // (zeros past node_valid): its physical address, or 0.
 fn fill_page(n: usize, idx: usize) usize {
+    reclaim_if_low(n);
     unsafe {
         if (node_map[n] == 0) {
             node_map[n] = pages.new();
             if (node_map[n] == 0) { return 0; }
         }
+        node_used[n] = nanos();
+        let pos = idx * mm.PAGE;
+        if (node_fs[n] != 0 && pos < node_valid[n]) { return read_ahead(n, idx); }
         let pa = mm.alloc_page();
         if (pa == 0) { return 0; }
-        let pos = idx * mm.PAGE;
         if (pos < node_valid[n]) {
             let len = min_u(mm.PAGE, node_valid[n] - pos);
             if (node_fs[n] != 0) {
@@ -7617,6 +7621,104 @@ fn fill_page(n: usize, idx: usize) usize {
         }
         return pa;
     }
+}
+
+// Pages of disk file n from idx on, read in one go: as many as follow it
+// that the cache lacks and the disk has, up to READ_AHEAD, into pages
+// next to each other (fewer if memory is in pieces): page idx's address,
+// or 0.
+let READ_AHEAD: usize = 32;
+
+fn read_ahead(n: usize, idx: usize) usize {
+    unsafe {
+        let last = (node_valid[n] + mm.PAGE - 1) / mm.PAGE;  // past the last page the disk has
+        var w: usize = 1;
+        while (w < READ_AHEAD && idx + w < last && pages.get(node_map[n], idx + w) == 0) { w += 1; }
+        var order: usize = 0;
+        while (((1 as usize) << order) < w) { order += 1; }
+        var base: usize = 0;
+        while (true) {
+            base = mm.alloc_run(order);
+            if (base != 0 || order == 0) { break; }
+            order -= 1;
+        }
+        if (base == 0) { return 0; }
+        let got = (1 as usize) << order;
+        if (w > got) { w = got; }
+        let pos = idx * mm.PAGE;
+        let len = min_u(w * mm.PAGE, node_valid[n] - pos);
+        if (ext2.read_range(node_fs[n] as usize - 1, node_ino[n], pos, base, len) < 0) {
+            for (j in 0..got) { mm.put_page(base + j * mm.PAGE); }
+            return 0;
+        }
+        mm.zero(base + len, w * mm.PAGE - len);             // past the end of what the disk has
+        for (j in 0..got) {
+            let pa = base + j * mm.PAGE;
+            if (j >= w || !pages.set(node_map[n], idx + j, pa)) {
+                mm.put_page(pa);
+                if (j == 0) { return 0; }
+            }
+        }
+        return base;
+    }
+}
+
+// ---- the page cache ------------------------------------------------------------
+
+// Disk files' pages stay in the page cache when nothing has them open any
+// more, for the next to open them (each process starting Firefox maps the
+// same 126 MiB of libxul.so). When free memory runs below a sixteenth of
+// it (or 4 MiB), whole files go, least recently read or closed first,
+// until twice that is free: files nothing has open, a mapping included,
+// with no changes the disk lacks. A page a process has mapped stays
+// mapped all the same; only the cache forgets it.
+var node_used: [4096]u64;               // when its pages were last read in, or it was last closed
+var rc_open: [4096]bool;                // reclaim's: whether something has the node open
+
+fn cache_low() usize {
+    let t = mm.total_page_count() / 16;
+    return if (t < 1024) 1024 else t;
+}
+
+fn reclaim_if_low(skip: usize) {
+    if (mm.free_page_count() < cache_low()) { _ = reclaim(2 * cache_low(), skip); }
+}
+
+// Lets cached files go, as above, until want pages are free or none is
+// left to go; never skip's: how many pages came free.
+fn reclaim(want: usize, skip: usize) usize {
+    let before = mm.free_page_count();
+    if (before >= want) { return 0; }
+    unsafe {
+        for (n in 0..node_count) { rc_open[n] = false; }
+        for (f in 0..MAX_FILES) {
+            if (f_refs[f] > 0 && (f_kind[f] == REG || f_kind[f] == DIR) && f_node[f] < MAX_NODES) { rc_open[f_node[f]] = true; }
+        }
+        while (mm.free_page_count() < want) {
+            var best = MAX_NODES;
+            var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
+            for (n in (1 as usize)..node_count) {
+                if (n == skip || rc_open[n] || node_fs[n] == 0 || node_map[n] == 0 || node_dirty[n] || node_kind[n] != REG) { continue; }
+                if (node_used[n] < oldest) {
+                    oldest = node_used[n];
+                    best = n;
+                }
+            }
+            if (best == MAX_NODES) { break; }
+            pages.free_all(node_map[best]);
+            node_map[best] = 0;
+        }
+    }
+    return mm.free_page_count() - before;
+}
+
+// The pages the page cache holds of disk files, its trees too.
+fn cached_pages() usize {
+    var c: usize = 0;
+    for (n in (1 as usize)..unsafe { node_count }) {
+        if (unsafe { node_fs[n] } != 0) { c += pages.count(unsafe { node_map[n] }); }
+    }
+    return c;
 }
 
 // Page idx of file n, to read: the physical address of its bytes; 0 for a
@@ -7733,19 +7835,6 @@ fn load(n: usize) i64 {
         node_loaded[n] = true;
     }
     return 0;
-}
-
-// Lets a disk file's pages go when nothing has it open and they are on
-// the disk.
-fn unload(n: usize) {
-    unsafe {
-        if (node_fs[n] == 0 || !node_loaded[n] || node_dirty[n] || node_open(n)) { return; }
-        pages.free_all(node_map[n]);
-        node_map[n] = 0;
-        node_bytes[n] = 0;
-        node_valid[n] = 0;
-        node_loaded[n] = false;
-    }
 }
 
 // Writes a changed disk file back: its changed pages, the pages past what
@@ -8152,7 +8241,6 @@ fn sys_truncate(dirfd: usize, path: usize, len: usize) i64 {
     if (!node_open(n)) {
         let f = flush(n);
         if (t == 0) { t = f; }
-        unload(n);
     }
     return t;
 }
@@ -9311,16 +9399,26 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
                 p += mm.PAGE;
             }
             shmap_add(file_of(fd), at, size, off);
-            mapname_add(cur.space, at, at + size, off, n);
+            _ = mapname_add(cur.space, at, at + size, off, n, NONE);
             return at as i64;
         }
-        if (kind == REG) {                                  // private: the file's pages until written
-            let r = map_private_file(node_of(fd), at, size, off, pte);
+        if (kind == REG) {                                  // private: the file's pages, read in when touched
+            let n = node_of(fd);
+            let e = load(n);
+            if (e < 0) { return e; }
+            if (mapname_add(cur.space, at, at + size, off, n, file_of(fd))) {
+                if (!mm.map_lazy(root(), at, at + size, pte | mm.FILE)) {
+                    mm.unmap(root(), at, at + size);
+                    mapname_forget(cur.space, at, at + size);
+                    return -ENOMEM;
+                }
+                return at as i64;
+            }
+            let r = map_private_file(n, at, size, off, pte);   // no room to remember it: its pages now
             if (r < 0) {
                 mm.unmap(root(), at, at + size);
                 return r;
             }
-            mapname_add(cur.space, at, at + size, off, node_of(fd));
             return at as i64;
         }
         if (!map_shared) {                                  // private and anonymous: zeros, made when touched
@@ -9399,17 +9497,23 @@ var sm_size: [4096]usize;
 var sm_off: [4096]usize;                 // in the file
 var sm_file: [4096]usize;
 
-// What file each mapping of one came from, private or shared: for
-// /proc/PID/maps and the segfault message. Only the file's node is kept
-// (no reference), so a name can be stale.
-let MAX_MAPNAMES: usize = 8192;
-var mn_space: [8192]usize;               // 0: free
-var mn_start: [8192]usize;
-var mn_end: [8192]usize;
-var mn_off: [8192]usize;
-var mn_node: [8192]usize;
+// The mappings of files, private or shared: which file, and from where
+// in it, for /proc/PID/maps and the segfault message; and for a private
+// one, for its pages still to be read in (LAZY | FILE), so it holds its
+// open file (mn_file), which keeps the file and its cached pages while it
+// is mapped. A shared mapping's open file is held by its shmap entry.
+let MAX_MAPNAMES: usize = 16384;
+var mn_space: [16384]usize;              // 0: free
+var mn_start: [16384]usize;
+var mn_end: [16384]usize;
+var mn_off: [16384]usize;
+var mn_node: [16384]usize;
+var mn_file: [16384]usize;               // the open file held, or NONE
+var mn_top: usize;                       // past the last entry used
+var mn_hint: [256]usize;                 // each space's entry last found
 
-fn mapname_add(space: usize, at: usize, end: usize, off: usize, node: usize) {
+// Whether there was room for it.
+fn mapname_add(space: usize, at: usize, end: usize, off: usize, node: usize, file: usize) bool {
     unsafe {
         for (k in 0..MAX_MAPNAMES) {
             if (mn_space[k] != 0) { continue; }
@@ -9418,38 +9522,63 @@ fn mapname_add(space: usize, at: usize, end: usize, off: usize, node: usize) {
             mn_end[k] = end;
             mn_off[k] = off;
             mn_node[k] = node;
-            return;
+            mn_file[k] = file;
+            if (file != NONE) { f_refs[file] += 1; }
+            if (k >= mn_top) { mn_top = k + 1; }
+            return true;
         }
+    }
+    return false;
+}
+
+fn mapname_drop(k: usize) {
+    unsafe {
+        mn_space[k] = 0;
+        let f = mn_file[k];
+        mn_file[k] = NONE;
+        if (f != NONE) { put_file(f); }
     }
 }
 
-// What of space's named mappings is in [from, to) goes (a hole splits one).
+// What of space's file mappings is in [from, to) goes (a hole splits one;
+// with no room for its second half, that half's pages are read in now).
 fn mapname_forget(space: usize, from: usize, to: usize) {
     unsafe {
-        for (k in 0..MAX_MAPNAMES) {
+        for (k in 0..mn_top) {
             if (mn_space[k] != space) { continue; }
             let (start, end) = (mn_start[k], mn_end[k]);
             if (to <= start || from >= end) { continue; }
             if (from <= start && to >= end) {
-                mn_space[k] = 0;
+                mapname_drop(k);
             } else if (from <= start) {
                 mn_off[k] += to - start;
                 mn_start[k] = to;
             } else if (to >= end) {
                 mn_end[k] = from;
             } else {
-                mapname_add(space, to, end, mn_off[k] + (to - start), mn_node[k]);
+                if (!mapname_add(space, to, end, mn_off[k] + (to - start), mn_node[k], mn_file[k]) && space == cur.space) {
+                    var va = to;
+                    while (va < end) {
+                        _ = file_fault(va);
+                        va += mm.PAGE;
+                    }
+                }
                 mn_end[k] = from;
             }
         }
     }
 }
 
-// The named mapping of space at va, or NONE.
+// The file mapping of space at va, or NONE.
 fn mapname_at(space: usize, va: usize) usize {
     unsafe {
-        for (k in 0..MAX_MAPNAMES) {
-            if (mn_space[k] == space && va >= mn_start[k] && va < mn_end[k]) { return k; }
+        let h = mn_hint[space];
+        if (h < mn_top && mn_space[h] == space && va >= mn_start[h] && va < mn_end[h]) { return h; }
+        for (k in 0..mn_top) {
+            if (mn_space[k] == space && va >= mn_start[k] && va < mn_end[k]) {
+                mn_hint[space] = k;
+                return k;
+            }
         }
     }
     return NONE;
@@ -9457,10 +9586,80 @@ fn mapname_at(space: usize, va: usize) usize {
 
 fn mapname_copy(from: usize, to: usize) {
     unsafe {
-        for (k in 0..MAX_MAPNAMES) {
-            if (mn_space[k] == from) { mapname_add(to, mn_start[k], mn_end[k], mn_off[k], mn_node[k]); }
+        let top = mn_top;
+        for (k in 0..top) {
+            if (mn_space[k] == from) { _ = mapname_add(to, mn_start[k], mn_end[k], mn_off[k], mn_node[k], mn_file[k]); }
         }
     }
+}
+
+// A touch of va, in a private file mapping whose page there is still to
+// be read in (LAZY | FILE): the page mapped, and those around it that the
+// page cache has already (read ahead with it), to save their faults.
+// False if va's page isn't such, or memory ran out, or the disk failed.
+let FAULT_AROUND: usize = 16;
+
+fn file_fault(va: usize) bool {
+    let r = unsafe { root() };
+    let e = mm.lookup(r, va);
+    if ((e & mm.PRESENT) != 0 || (e & (mm.LAZY | mm.FILE)) != (mm.LAZY | mm.FILE)) { return false; }
+    let k = mapname_at(unsafe { cur.space }, va);
+    if (k == NONE || unsafe { mn_file[k] } == NONE) { return false; }
+    if (load(unsafe { mn_node[k] }) < 0 || !file_page_in(r, k, va, e, true)) { return false; }
+    let span = FAULT_AROUND * mm.PAGE;
+    let (start, end) = unsafe { (mn_start[k], mn_end[k]) };
+    var p = max_u(va & ~(span - 1), start);
+    let hi = min_u((va & ~(span - 1)) + span, end);
+    while (p < hi) {
+        if (p != va) {
+            let e2 = mm.lookup(r, p);
+            if ((e2 & mm.PRESENT) == 0 && (e2 & (mm.LAZY | mm.FILE)) == (mm.LAZY | mm.FILE)) { _ = file_page_in(r, k, p, e2, false); }
+        }
+        p += mm.PAGE;
+    }
+    return true;
+}
+
+// Page va of file mapping k (its entry e, still to be read in), mapped:
+// the file's page from the page cache (or its boot module), shared, and
+// copy-on-write if the mapping is writable; a copy of its own for the page
+// the file ends in, zeros past the end. With read false, only a page the
+// cache has now: no disk, no copy. Whether it was mapped.
+fn file_page_in(r: usize, k: usize, va: usize, e: u64, read: bool) bool {
+    let n = unsafe { mn_node[k] };
+    let pos = unsafe { mn_off[k] } + (va - unsafe { mn_start[k] });
+    let bytes = unsafe { node_bytes[n] };
+    let flags = e & ~(mm.LAZY | mm.FILE | mm.ADDR);
+    if (pos + mm.PAGE <= bytes) {
+        var pa: usize = 0;
+        if (read || unsafe { node_fs[n] } == 0) {
+            pa = file_page(n, pos / mm.PAGE);
+            if (pa == NO_PAGE) { return false; }
+        } else {
+            pa = pages.frame(pages.get(unsafe { node_map[n] }, pos / mm.PAGE));
+        }
+        if (pa != 0) {
+            let cow_flags = if ((flags & mm.WRITABLE) != 0) (flags & ~mm.WRITABLE) | mm.COW else flags;
+            if (!unsafe { mm.map(r, va, pa, cow_flags) }) { return false; }
+            mm.get_page(pa);
+            return true;
+        }
+    }
+    if (!read) { return false; }
+    let page = mm.alloc_page();
+    if (page == 0) { return false; }
+    if (pos < bytes) {
+        let got = unsafe { file_read(n, pos, mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + page), min_u(mm.PAGE, bytes - pos))) };
+        if (got < 0) {
+            mm.free_pages(page, 0);
+            return false;
+        }
+    }
+    if (!unsafe { mm.map(r, va, page, flags) }) {
+        mm.free_pages(page, 0);
+        return false;
+    }
+    return true;
 }
 
 // " in FILE+0xOFFSET" for an address in a mapping of a file.
@@ -9543,6 +9742,7 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
         if ((flags & 2) == 0 && size <= old_size) {        // smaller, or the same
             mm.unmap(r, old + size, old + old_size);
             shmap_forget(cur.space, old + size, old + old_size);
+            mapname_forget(cur.space, old + size, old + old_size);
             write_cr3(r);
             return old as i64;
         }
@@ -9561,11 +9761,22 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
                 at = new_addr;
                 mm.unmap(r, at, at + size);
                 shmap_forget(cur.space, at, at + size);
+                mapname_forget(cur.space, at, at + size);
             } else {
                 at = s_mmap_next[cur.space];
                 s_mmap_next[cur.space] += size + P;
             }
             let keep = min_u(old_size, size);
+            // A file mapping's record goes with its pages (or, with no room
+            // for it there, its pages still to be read in are read in now).
+            let nk = mapname_at(cur.space, old);
+            if (nk != NONE && !mapname_add(cur.space, at, at + keep, mn_off[nk] + (old - mn_start[nk]), mn_node[nk], mn_file[nk])) {
+                var va = old;
+                while (va < old + keep) {
+                    _ = file_fault(va);
+                    va += P;
+                }
+            }
             var p: usize = 0;
             while (p < keep) {                              // the pages move: a reference each, taken and dropped
                 let e = mm.lookup(r, old + p);
@@ -9583,6 +9794,7 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
                 p += P;
             }
             mm.unmap(r, old, old + old_size);
+            mapname_forget(cur.space, old, old + old_size);
             if (k != NONE) { sm_start[k] = at; }
         } else if (at + size + P > s_mmap_next[cur.space]) {   // mmap hands out what follows no more
             s_mmap_next[cur.space] = at + size + P;
@@ -10029,10 +10241,22 @@ fn kexception(frame: usize) {
     }
     let addr = unsafe { read_cr2() };
     let error = unsafe { (*f).error };
-    if (vector == 14 && (error & 1) == 0 && addr < mm.USER_END && unsafe { root() } != 0
-        && mm.fault_in(unsafe { root() }, addr & ~(mm.PAGE - 1))) { return; }   // a page of zeros, first touched
-    if (vector == 14 && (error & 3) == 3 && addr < mm.USER_END && unsafe { root() } != 0
-        && mm.break_cow(unsafe { root() }, addr & ~(mm.PAGE - 1))) { return; }   // a write to a page shared since a fork
+    if (vector == 14 && addr < mm.USER_END && unsafe { root() } != 0) {
+        // A page still to be made (zeros, or a file's, read in, the disk
+        // waited for with the kernel lock, as in a system call), or a write
+        // to one shared copy-on-write. A program's fault may first let
+        // cached files go; the kernel's, in the midst of using a cached page,
+        // may not.
+        let va = addr & ~(mm.PAGE - 1);
+        if (from_user) {
+            lock_take();
+            reclaim_if_low(MAX_NODES);
+        }
+        let done = if ((error & 1) == 0) mm.fault_in(unsafe { root() }, va) || file_fault(va)
+                   else (error & 2) != 0 && mm.break_cow(unsafe { root() }, va);
+        if (from_user) { lock_drop(); }
+        if (done) { return; }
+    }
     if (vector == 14 && from_user && unsafe { root() } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
     if (from_user) {
         lock_take();
@@ -10089,7 +10313,10 @@ fn same_bytes(a: []u8, bb: []u8) bool {
     return true;
 }
 
+// What memory is free, the page cache let go first (what it can), so that
+// what isn't free is what programs and open files hold.
 fn say_memory() {
+    _ = reclaim(mm.total_page_count(), MAX_NODES);
     let free = mm.free_page_count();
     say("memory: ");
     say_u64((free * 4) as u64);

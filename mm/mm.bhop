@@ -41,6 +41,8 @@ pub let DEVICE: u64 = 0x200;            // available to software: device memory,
 pub let SHARED: u64 = 0x400;            // available to software: a page with other owners (get_page)
 pub let LAZY: u64 = 0x0010000000000000; // not present, available to software: a page of zeros to be, made when
                                         // first touched (fault_in), the entry's flags those it will have
+pub let FILE: u64 = 0x0020000000000000; // with LAZY: a page of a private file mapping, to be read in when
+                                        // first touched (by the kernel's fault handler: not fault_in)
 pub let COW: u64 = 0x800;               // available to software: writable, but shared since a fork, so
                                         // mapped read-only and copied at the first write (break_cow)
 let UNCACHED: u64 = 0x18;               // PCD and PWT: every access goes to the device
@@ -231,6 +233,17 @@ fn zero_words(words: []mut u64) {
     for (i in 0..words.len()) { words[i] = 0; }
 }
 
+// 2^order contiguous pages (not zeroed), each with an owner of its own,
+// to be put one by one: the first's address, or 0.
+pub fn alloc_run(order: usize) usize {
+    let pa = alloc_pages(order);
+    if (pa == 0) { return 0; }
+    for (k in (1 as usize)..((1 as usize) << order)) {
+        if let (f = frame(pa + k * PAGE)) { unsafe { (*f).refs = 1; } }
+    }
+    return pa;
+}
+
 // One zeroed page, or 0.
 pub fn alloc_page() usize {
     let pa = alloc_pages(0);
@@ -302,7 +315,7 @@ pub fn set_flags(root: usize, va: usize, flags: u64) {
     if let (e = leaf(root, va, false)) {
         unsafe {
             if ((*e & PRESENT) == 0) {
-                if ((*e & LAZY) != 0) { *e = (flags & ~(PRESENT | COW | SHARED | DEVICE)) | LAZY; }
+                if ((*e & LAZY) != 0) { *e = (flags & ~(PRESENT | COW | SHARED | DEVICE)) | LAZY | (*e & FILE); }
                 return;
             }
             var f = flags & ~COW;
@@ -336,7 +349,7 @@ pub fn fault_in(root: usize, va: usize) bool {
     if (va >= USER_END) { return false; }
     if let (e = leaf(root, va, false)) {
         let v = unsafe { *e };
-        if ((v & PRESENT) != 0 || (v & LAZY) == 0) { return false; }
+        if ((v & PRESENT) != 0 || (v & LAZY) == 0 || (v & FILE) != 0) { return false; }
         let pa = alloc_page();
         if (pa == 0) { return false; }
         unsafe { *e = (pa as u64) | (v & ~LAZY) | PRESENT; }   // was not present: nothing to forget
