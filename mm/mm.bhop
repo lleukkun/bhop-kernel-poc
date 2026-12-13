@@ -24,6 +24,7 @@ pub let WRITABLE: u64 = 2;
 pub let USER: u64 = 4;
 pub let NO_EXEC: u64 = 0x8000000000000000;
 pub let DEVICE: u64 = 0x200;            // available to software: device memory, not ours to free
+let UNCACHED: u64 = 0x18;               // PCD and PWT: every access goes to the device
 let ADDR: u64 = 0x000FFFFFFFFFF000;
 
 var heads: [11]usize;                   // first free block of each order, 0 if none
@@ -244,6 +245,20 @@ fn free_level(table: usize, level: usize, entries: usize) {
 }
 
 pub fn kernel_space() usize { return unsafe { kernel_root }; }
+
+// A device's registers, len bytes at physical pa past the memory boot.S
+// maps, mapped uncached where the direct map would have them: their
+// address (DIRECT + pa), or 0. Every address space has them, as the
+// kernel's half is shared.
+pub fn map_device(pa: usize, len: usize) usize {
+    if (pa < MAX_PAGES * PAGE || len == 0) { return 0; }
+    var at = pa & ~(PAGE - 1);
+    while (at < pa + len) {
+        if (!map(unsafe { kernel_root }, DIRECT + at, at, WRITABLE | NO_EXEC | UNCACHED | DEVICE)) { return 0; }
+        at += PAGE;
+    }
+    return DIRECT + pa;
+}
 
 // A copy of an address space, for fork: every page of its lower half
 // copied (device pages shared), or 0 if memory ran out.

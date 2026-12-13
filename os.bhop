@@ -24,6 +24,9 @@ import "vga";
 import "blk";
 import "ext2";
 import "pages";
+import "clock";
+import "pci";
+import "usb";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -1008,11 +1011,57 @@ fn emit(cp: u32) {
 fn is_lower(cp: u32) bool { return (cp >= 97 && cp <= 122) || (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7); }
 
 fn keyboard_interrupt() {
+    let status = unsafe { inb(0x64) };
+    if ((status & 1) == 0) { return; }
+    let code = unsafe { inb(0x60) };
+    if ((status & 0x20) != 0) { return; }                   // the mouse's
+    scancode(code);
+}
+
+// A USB keyboard's key, by its HID usage, as the PS/2 keyboard's scancode
+// (set 1; 0x100: after 0xE0) would have it, so that it goes through the
+// same keymaps. 0: none.
+fn usage_scancode(usage: usize) usize {
+    if (usage >= 4 && usage <= 29) {                        // a to z
+        let az = [26]u8{ 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                         0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C };
+        return az[usage - 4] as usize;
+    }
+    if (usage >= 30 && usage <= 39) { return usage - 30 + 2; }   // 1 to 9, 0
+    if (usage >= 58 && usage <= 67) { return usage - 58 + 0x3B; }   // F1 to F10
+    if (usage >= 89 && usage <= 99) {                       // the keypad's digits and point
+        let kp = [11]u8{ 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53 };
+        return kp[usage - 89] as usize;
+    }
+    return match (usage) {
+        40 => 0x1C, 41 => 0x01, 42 => 0x0E, 43 => 0x0F, 44 => 0x39, 45 => 0x0C, 46 => 0x0D,
+        47 => 0x1A, 48 => 0x1B, 49 => 0x2B, 50 => 0x2B, 51 => 0x27, 52 => 0x28, 53 => 0x29,
+        54 => 0x33, 55 => 0x34, 56 => 0x35, 57 => 0x3A, 68 => 0x57, 69 => 0x58,
+        70 => 0x137, 71 => 0x46, 73 => 0x152, 74 => 0x147, 75 => 0x149, 76 => 0x153,
+        77 => 0x14F, 78 => 0x151, 79 => 0x14D, 80 => 0x14B, 81 => 0x150, 82 => 0x148,
+        83 => 0x45, 84 => 0x135, 85 => 0x37, 86 => 0x4A, 87 => 0x4E, 88 => 0x11C, 100 => 0x56,
+        0xE0 => 0x1D, 0xE1 => 0x2A, 0xE2 => 0x38, 0xE3 => 0x15B,
+        0xE4 => 0x11D, 0xE5 => 0x36, 0xE6 => 0x138, 0xE7 => 0x15C,
+        _ => 0,
+    };
+}
+
+// The USB keyboard's keys since the last tick.
+fn usb_keys() {
+    usb.tick();
+    while (true) {
+        let (usage, down) = usb.next_key();
+        if (usage == 0) { break; }
+        let sc = usage_scancode(usage);
+        if (sc == 0) { continue; }
+        if ((sc & 0x100) != 0) { scancode(0xE0); }
+        scancode(((sc & 0x7F) | (if (down) 0 else 0x80)) as u8);
+    }
+}
+
+// A PS/2 scancode, set 1.
+fn scancode(code: u8) {
     unsafe {
-        let status = inb(0x64);
-        if ((status & 1) == 0) { return; }
-        let code = inb(0x60);
-        if ((status & 0x20) != 0) { return; }               // the mouse's
         if (code == 0xE0) {
             kb_e0 = true;
             return;
@@ -3233,6 +3282,7 @@ fn interrupt(vector: u64, from_user: bool) {
             if (t_state[k] == BLOCKED && t_deadline[k] != 0 && now >= t_deadline[k]) { t_state[k] = READY; }
         }
     }
+    usb_keys();
     poll_keys();
     if (from_user) {
         if (unsafe { ticks } % SLICE_TICKS == 0) { schedule(); }
@@ -5089,7 +5139,37 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
 // The disks blk finds, and their partitions, as /dev/hda, /dev/hda1, ...
 fn disks_init() {
     blk.init();
+    pci.init();
+    if (usb.init()) {
+        for (i in 0..usb.count()) {
+            say("usb: port ");
+            say_u64(usb.port(i) as u64);
+            say(", ");
+            say_hex4(usb.vendor(i));
+            say(":");
+            say_hex4(usb.product(i));
+            say(match (usb.class(i)) {
+                0x030101 => ", a keyboard\n",
+                0x080650 => ", storage\n",
+                _ => "\n",
+            });
+        }
+        for (u in 0..usb.storage_count()) {                 // sda, sdb, ...
+            var label = [3]u8{ 115, 100, 97 + u as u8 };
+            let d = blk.add(blk.USB, u, 0, usb.storage_sectors(u), blk.MAX_DEVS, label[..]);
+            if (d != blk.MAX_DEVS) { blk.find_partitions(d); }
+        }
+    }
     for (d in 0..blk.count()) { blk_node(d); }
+}
+
+fn say_hex4(v: usize) {
+    var t = [4]u8{};
+    for (k in 0..(4 as usize)) {
+        let n = (v >> (12 - 4 * k)) & 15;
+        t[k] = if (n < 10) 48 + n as u8 else 87 + n as u8;
+    }
+    write_bytes(t[..], KERNEL);
 }
 
 fn blk_node(d: usize) {
@@ -5106,6 +5186,12 @@ fn blk_node(d: usize) {
     if (blk.disk(d) == d && blk.driver(d) == blk.ATA) {
         var model = [40]u8{};
         let m = blk.model(blk.unit(d), mut model[..]);
+        write_bytes(model[..m], KERNEL);
+        say(", ");
+    }
+    if (blk.disk(d) == d && blk.driver(d) == blk.USB) {
+        var model = [32]u8{};
+        let m = usb.storage_name(blk.unit(d), mut model[..]);
         write_bytes(model[..m], KERNEL);
         say(", ");
     }
@@ -5477,24 +5563,19 @@ fn sys_uname(buf: usize) i64 {
     return 0;
 }
 
-fn nanos() u64 { return unsafe { ticks_to_nanos(rdtsc() - boot_tsc, tsc_ms) }; }
+fn nanos() u64 { return clock.ns(); }
 
-// TSC ticks, per_ms to the millisecond, in nanoseconds: whole milliseconds
-// and the rest apart, so that nothing overflows for centuries (ticks *
-// 1000000 would, after under two hours at 3 GHz).
-fn ticks_to_nanos(ticks: u64, per_ms: u64) u64 {
-    return (ticks / per_ms) * 1000000 + (ticks % per_ms) * 1000000 / per_ms;
-}
+fn ticks_to_nanos(ticks: u64, per_ms: u64) u64 { return clock.to_nanos(ticks, per_ms); }
 
 // Checked at boot: the conversion on both sides of where the old one
 // overflowed, at 3 GHz.
 fn check_clock() bool {
     let per_ms: u64 = 3000000;
     let edge: u64 = 0xFFFFFFFFFFFFFFFF / 1000000;          // the old overflow point, in ticks
-    let a = ticks_to_nanos(edge - 1, per_ms);
-    let b = ticks_to_nanos(edge + 1, per_ms);
+    let a = ticks_to_nanos(edge - per_ms, per_ms);         // a millisecond either side
+    let b = ticks_to_nanos(edge + per_ms, per_ms);
     let c = ticks_to_nanos(edge * 1000, per_ms);
-    return a < b && b < c && b / 1000000000 == (edge + 1) / per_ms / 1000 && ticks_to_nanos(per_ms, per_ms) == 1000000;
+    return b - a == 2000000 && b < c && b / 1000000000 == (edge + per_ms) / per_ms / 1000 && ticks_to_nanos(per_ms, per_ms) == 1000000;
 }
 
 // The wall clock: the CMOS clock's time at boot, read once, plus nanos().
@@ -5503,7 +5584,7 @@ var boot_epoch: u64;
 fn wall_nanos() u64 { return unsafe { boot_epoch } * 1000000000 + nanos(); }
 fn wall_seconds() u64 { return unsafe { boot_epoch } + nanos() / 1000000000; }
 
-fn is_wall_clock(clock: usize) bool { return clock == 0 || clock == 5 || clock == 8 || clock == 11; }   // REALTIME and kin
+fn is_wall_clock(which: usize) bool { return which == 0 || which == 5 || which == 8 || which == 11; }   // REALTIME and kin
 
 fn cmos(reg: u8) u8 {
     unsafe {
@@ -5564,9 +5645,9 @@ fn rtc_init() {
 
 fn cpu_relax_now() { unsafe { cpu_relax(); } }
 
-fn sys_clock_gettime(clock: usize, ts: usize) i64 {
+fn sys_clock_gettime(which: usize, ts: usize) i64 {
     if (!user_ok(ts, 16, true)) { return -EFAULT; }
-    let ns = if (is_wall_clock(clock)) wall_nanos() else nanos();
+    let ns = if (is_wall_clock(which)) wall_nanos() else nanos();
     unsafe {
         *int_to_ptr[u64](ts) = ns / 1000000000;
         *int_to_ptr[u64](ts + 8) = ns % 1000000000;
@@ -5596,11 +5677,11 @@ fn sys_time(at: usize) i64 {
 
 // clock_nanosleep: TIMER_ABSTIME's time is a deadline on the clock, which
 // counts from boot unless it is the wall clock.
-fn sys_clock_nanosleep(clock: usize, flags: usize, req: usize) i64 {
+fn sys_clock_nanosleep(which: usize, flags: usize, req: usize) i64 {
     if ((flags & 1) == 0) { return sys_nanosleep(req); }
     if (!user_ok(req, 16, false)) { return -EFAULT; }
     var at = unsafe { *int_to_ptr[u64](req) * 1000000000 + *int_to_ptr[u64](req + 8) };
-    if (is_wall_clock(clock)) {
+    if (is_wall_clock(which)) {
         let off = unsafe { boot_epoch } * 1000000000;
         at = if (at > off) at - off else 0;
     }
@@ -6044,6 +6125,7 @@ fn kmain(info_phys: usize) {
         for (i in 0..(25 * 80 as usize)) { set_cell(i, 0x0720); }
         tsc_ms = vga.tsc_per_ms();
         boot_tsc = rdtsc();
+        clock.init(tsc_ms);
         seed = boot_tsc | 1;
         cur = new_proc();
         s_refs[0] = 1;                                      // the kernel's space and the monitor's table: always

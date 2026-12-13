@@ -4,6 +4,7 @@
 // reached here through the direct map.
 
 import "mm";
+import "usb";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -17,7 +18,7 @@ fn words_out(port: u16, at: u64, n: u64) { unsafe { outs16(port, at, n); } }
 
 pub let MAX_DEVS: usize = 32;
 pub let ATA: u8 = 1;
-pub let OTHER: u8 = 2;                  // a driver elsewhere: the caller reads and writes it
+pub let USB: u8 = 2;                    // a USB stick: unit is usb's storage unit
 
 var dev_driver: [32]u8;
 var dev_unit: [32]usize;                // ATA: channel * 2 + drive
@@ -194,11 +195,11 @@ fn ata_flush(u: usize) bool {
 // ---- reading and writing ----------------------------------------------------------
 
 // count sectors from sector lba of device d into (write: from) physical
-// memory at pa: whether it worked. Devices of OTHER drivers are not read
-// here.
+// memory at pa: whether it worked.
 pub fn io(d: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
     unsafe {
         if (d >= dev_count || lba + count as u64 > dev_size[d]) { return false; }
+        if (dev_driver[d] == USB) { return usb.storage_io(dev_unit[d], dev_start[d] + lba, count, pa, write); }
         if (dev_driver[d] != ATA) { return false; }
         var done: usize = 0;
         while (done < count) {
@@ -213,6 +214,7 @@ pub fn io(d: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
 // Makes the disk of device d keep what it was given: whether it did.
 pub fn flush(d: usize) bool {
     if (d >= unsafe { dev_count }) { return false; }
+    if (unsafe { dev_driver[d] } == USB) { return usb.storage_flush(unsafe { dev_unit[d] }); }
     if (unsafe { dev_driver[d] } != ATA) { return true; }
     return ata_flush(unsafe { dev_unit[d] });
 }

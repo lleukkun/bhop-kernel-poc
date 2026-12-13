@@ -6,6 +6,8 @@ command to bsh: AltGr, dead keys, Shift and Caps Lock, Backspace, and
 characters beyond ASCII as UTF-8. Then zsh, if the tree has it: its line
 editor in raw mode, history on the Up arrow (an escape sequence from the
 keyboard), Tab completion, and Ctrl-C for the program in the foreground.
+Then the first again on a USB keyboard (QEMU's usb-kbd on an xHCI
+controller, which takes the keys once it is there).
 Prints ok/FAIL lines like os-test.sh; exits 1 on a failure."""
 import os
 import socket
@@ -61,7 +63,10 @@ def modules():
     return ','.join(' '.join([f'build/root{rel}', rel] + sorted(links.get(rel, []))) for rel in sorted(files))
 
 
-def run(keys, want, label):
+USB = ['-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0']
+
+
+def run(keys, want, label, extra=()):
     with tempfile.TemporaryDirectory() as tmp:
         sock = os.path.join(tmp, 'monitor')
         serial = os.path.join(tmp, 'serial')
@@ -69,7 +74,7 @@ def run(keys, want, label):
                '-kernel', 'build/os.bin', '-initrd', modules(), '-append', 'keymap=fi',
                '-serial', 'file:' + serial, '-display', 'none', '-no-reboot',
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04',
-               '-monitor', f'unix:{sock},server,nowait']
+               '-monitor', f'unix:{sock},server,nowait', *extra]
         q = subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.DEVNULL)
         try:
             deadline = time.time() + 20
@@ -111,6 +116,7 @@ def main():
     status = run(KEYS, WANT, 'keyboard')
     if os.path.exists(os.path.join(HERE, 'build/root/bin/zsh')):
         status |= run(ZSH_KEYS, ZSH_WANT, 'zsh')
+    status |= run(KEYS, ['a keyboard'] + WANT, 'usb keyboard', USB)
     return status
 
 

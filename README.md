@@ -205,6 +205,29 @@ an MBR and one with a GPT, uses them from zsh (with a write that fails on
 purpose, through QEMU's `blkdebug`), and then checks them with `e2fsck`
 and `debugfs`.
 
+### USB
+
+`pci/` finds the PCI devices (through the bridges too) and sizes their
+memory regions; `mm.map_device` maps a device's registers, uncached, where
+the direct map would have them. `usb/` drives an xHCI controller: it is
+reset, given its command ring, event ring and device contexts, and the
+devices on its ports are reset, addressed, their descriptors read, and
+configured, all by polling (the timer takes the events when nothing
+waits for them). Two kinds of device are driven:
+
+- keyboards, in the HID boot protocol: their reports become key presses
+  and releases, which go through the PS/2 keyboard's scancodes and so its
+  keymaps (`keymap=fi`, AltGr, dead keys and all);
+- mass storage (USB sticks), bulk-only transport with SCSI commands
+  (INQUIRY, READ CAPACITY, READ and WRITE (10), SYNCHRONIZE CACHE): each
+  is a block device, `/dev/sda`, with its MBR or GPT partitions, which
+  ext2 mounts like any other.
+
+`USB=1 ./os-run.sh` adds QEMU's xHCI controller and USB keyboard,
+`USBDISK=FILE` a USB stick. `os-usb-test.sh` copies megabytes to a stick
+and back and checks it with `e2fsck`; `os-keys-test.py` types on the USB
+keyboard too.
+
 ![zsh on BunnyHopper OS, on the VGA screen](docs/os-zsh.png)
 
 ![zsh: colours, a script with #!, files in /tmp, a background job](docs/os-zsh-session.png)
@@ -225,6 +248,8 @@ KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
 ./os-test.sh                       # a scripted session, checked, then the two below
 ./os-zsh-test.sh                   # a zsh session over the serial port
 ./os-ext2-test.sh                  # disks and ext2, checked with e2fsck
+./os-usb-test.sh                   # a USB stick, checked with e2fsck
+USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
 DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
 ./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
 ./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
@@ -338,6 +363,7 @@ since QEMU loads only 32-bit ELF.
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks, MBR and GPT partitions) and the ext2 file system on them |
+| `pci/pci.bhop`, `usb/usb.bhop`, `clock/clock.bhop` | the PCI bus; USB (xHCI, keyboards, sticks); the time since boot, for drivers' delays |
 | `pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
 | `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-ext2-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |
