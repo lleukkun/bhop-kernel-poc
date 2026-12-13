@@ -64,6 +64,7 @@ let MMAP_BASE: usize = 0x7F0000000000;
 let STACK_MAX: usize = 8 << 20;
 let BRK_MAX: usize = 1 << 30;
 let FS_BASE: u32 = 0xC0000100;
+let GS_BASE: u32 = 0xC0000101;                          // the user's: the kernel has no use for GS
 let ENV: str = "PATH=/bin\x00HOME=/\x00TERM=linux\x00";
 
 // Linux error numbers, negated in results.
@@ -1176,35 +1177,36 @@ let BLK: u8 = 12;                       // a disk or a partition: node_start is 
 let LNK: u8 = 13;                       // a symbolic link: on a disk, or in memory with its target as its text
 let SPECIAL: u8 = 14;                   // a device or a FIFO on a disk: not opened here
 
-let MAX_NODES: usize = 1024;
+let MAX_NODES: usize = 4096;
 let PATH_MAX: usize = 160;
-var node_path: [163840]u8;              // PATH_MAX bytes each
-var node_len: [1024]usize;
-var node_kind: [1024]u8;
-var node_parent: [1024]usize;
+var node_path: [655360]u8;              // PATH_MAX bytes each
+var node_len: [4096]usize;
+var node_kind: [4096]u8;
+var node_parent: [4096]usize;
 // A regular file's bytes are pages in node_map (the page cache), over a
 // source they come from when first read: the module it was booted with,
 // node_start to node_end, read in place; or its inode on a disk. The
 // first node_valid bytes of the source are the file's where node_map has
 // no page; past them the file reads as zeros. node_start is also a disk's
 // device (BLK) and the frame's address (FB).
-var node_start: [1024]usize;
-var node_end: [1024]usize;
-var node_map: [1024]usize;              // the root of the file's pages (pages/), or 0
-var node_bytes: [1024]usize;            // the file's size
-var node_valid: [1024]usize;
+var node_start: [4096]usize;
+var node_end: [4096]usize;
+var node_map: [4096]usize;              // the root of the file's pages (pages/), or 0
+var node_bytes: [4096]usize;            // the file's size
+var node_valid: [4096]usize;
 var node_count: usize;
-var node_mode: [1024]u32;               // permission bits; 0: as its kind has them
-var node_gone: [1024]bool;              // removed while open: freed at the last close
+var node_mode: [4096]u32;               // permission bits; 0: as its kind has them
+var node_seals: [4096]u16;              // a memfd's seals (F_SEAL_*), with SEALABLE: 0 for other files
+var node_gone: [4096]bool;              // removed while open: freed at the last close
 // Nodes of files on a mounted disk: found when a path is looked up, and
 // let go when the table is full and nothing uses them. While a file is
 // open (node_loaded) its pages are read from the disk as they are first
 // used, and the changed ones written back when it is closed for the last
 // time, synced, or unmounted.
-var node_fs: [1024]u8;                  // the ext2 mount + 1; 0: in memory
-var node_ino: [1024]u32;
-var node_loaded: [1024]bool;
-var node_dirty: [1024]bool;
+var node_fs: [4096]u8;                  // the ext2 mount + 1; 0: in memory
+var node_ino: [4096]u32;
+var node_loaded: [4096]bool;
+var node_dirty: [4096]bool;
 var mods_top: usize;                    // the end of the last module
 var console: usize;
 
@@ -1504,7 +1506,10 @@ fn read_modules(info: usize) {
 
 // Whether a physical page holds something else: the first MiB, the kernel,
 // or a module.
+var reserved_top: usize;                // nothing is reserved from here up
+
 fn reserved(pa: usize) bool {
+    if (pa >= unsafe { reserved_top }) { return false; }
     if (pa < 0x100000 || pa < unsafe { kernel_end() }) { return true; }
     // QEMU keeps the module list and command lines next to the modules.
     if (pa < unsafe { mods_top }) { return true; }
@@ -1534,8 +1539,13 @@ fn read_memory(info: usize) {
         }
         at += rd32(at) + 4;
     }
+    unsafe {
+        var top = if (kernel_end() > mods_top) kernel_end() else mods_top;
+        for (k in 0..node_count) { if (node_kind[k] == REG && node_end[k] > top) { top = node_end[k]; } }
+        reserved_top = top;
+    }
     // The frame table, for every page from the lowest to the highest: in
-    // the first run of free pages it fits in.
+    // the first run of free pages it fits in (in the memory boot.S maps).
     var low = NONE;
     var high: usize = 0;
     for (i in 0..n) {
@@ -1547,7 +1557,7 @@ fn read_memory(info: usize) {
     for (i in 0..n) {
         var run: usize = 0;
         var pa = (bases[i] + mm.PAGE - 1) & ~(mm.PAGE - 1);
-        while (table == NONE && pa + mm.PAGE <= ends[i] && pa + mm.PAGE <= mm.MAX_RAM) {
+        while (table == NONE && pa + mm.PAGE <= ends[i] && pa + mm.PAGE <= mm.BOOT_MAPPED) {
             run = if (reserved(pa)) 0 else run + mm.PAGE;
             if (run == size) { table = pa + mm.PAGE - size; }
             pa += mm.PAGE;
@@ -1558,11 +1568,20 @@ fn read_memory(info: usize) {
         return;
     }
     mm.init_frames(low, high, table);
-    for (i in 0..n) {
-        var pa = (bases[i] + mm.PAGE - 1) & ~(mm.PAGE - 1);
-        while (pa + mm.PAGE <= ends[i]) {
-            if (!reserved(pa) && (pa < table || pa >= table + size)) { mm.add_memory(pa, pa + mm.PAGE); }
-            pa += mm.PAGE;
+    // The memory boot.S maps first; then the rest, mapped with page tables
+    // from that.
+    for (pass in (0 as usize)..2) {
+        for (i in 0..n) {
+            if (pass == 1 && !mm.map_ram(bases[i], ends[i])) {
+                say("no memory for the direct map\n");
+                return;
+            }
+            var pa = (bases[i] + mm.PAGE - 1) & ~(mm.PAGE - 1);
+            while (pa + mm.PAGE <= ends[i]) {
+                let low_half = pa < mm.BOOT_MAPPED;
+                if (low_half == (pass == 0) && !reserved(pa) && (pa < table || pa >= table + size)) { mm.add_memory(pa, pa + mm.PAGE); }
+                pa += mm.PAGE;
+            }
         }
     }
 }
@@ -1646,7 +1665,7 @@ fn text_mode() {
 
 // ---- processes --------------------------------------------------------------
 
-let MAX_FDS: usize = 128;
+let MAX_FDS: usize = 1024;
 
 // A task's view of its process. Threads of one process (tgid) share its
 // address space and descriptor table, which are counted objects below,
@@ -1664,12 +1683,15 @@ struct Proc: Plain {
     sid: usize;                 // and session
     sighand: usize;             // its signal actions (sh_*); 0: none, the kernel monitor's
     clear_tid: usize;           // zeroed, and its futex woken, when the task ends
+    exe: usize;                 // the program's node, for /proc/PID/exe
+    args: [128]u8;              // its arguments, each ended by a NUL, for /proc/PID/cmdline (cut short)
+    args_len: usize;
 }
 
 fn new_proc() Proc {
     return Proc{
         pid = 0, tgid = 0, ppid = NONE, space = 0, fdt = 0, cwd = 0, name = [32]u8{}, name_len = 0,
-        pgid = 0, sid = 0, sighand = 0, clear_tid = 0,
+        pgid = 0, sid = 0, sighand = 0, clear_tid = 0, exe = 0, args = [128]u8{}, args_len = 0,
     };
 }
 
@@ -1697,6 +1719,7 @@ fn say_name() {
 
 fn set_name(p: mut Proc, node: usize) {
     let start = name_start(node);
+    p.exe = node;
     unsafe {
         let n = min_u(node_len[node] - start, 32);
         for (k in 0..n) { p.name[k] = node_path[PATH_MAX * node + start + k]; }
@@ -1711,15 +1734,17 @@ fn bit(sig: usize) u64 { return (1 as u64) << ((sig - 1) as u64); }
 // Page tables with the program break and where mmap puts things next:
 // shared by threads, and by a vfork child until it execs. Space 0 is the
 // kernel's, with no user half.
-let MAX_SPACES: usize = 40;
+let MAX_SPACES: usize = 256;
 
-var s_refs: [40]usize;
-var s_root: [40]usize;
-var s_brk_start: [40]usize;
-var s_brk_now: [40]usize;
-var s_mmap_next: [40]usize;
+var s_refs: [256]usize;
+var s_root: [256]usize;
+var s_brk_start: [256]usize;
+var s_brk_now: [256]usize;
+var s_mmap_next: [256]usize;
 
-fn root() usize { return unsafe { s_root[cur.space] }; }
+// The running task's page tables: those of the program it is loading,
+// while it is (so that a wait for the disk mid-load comes back to them).
+fn root() usize { return unsafe { if (t_loading[current] != 0) t_loading[current] else s_root[cur.space] }; }
 
 // A space for the page tables at r, or NONE.
 fn new_space_slot(r: usize, brk: usize) usize {
@@ -1743,6 +1768,7 @@ fn release_space(s: usize) {
         s_refs[s] -= 1;
         if (s_refs[s] > 0) { return; }
         shmap_forget(s, 0, mm.USER_END);
+        mapname_forget(s, 0, mm.USER_END);
         if (read_cr3() == s_root[s]) { write_cr3(mm.kernel_space()); }
         mm.free_space(s_root[s]);
         s_root[s] = 0;
@@ -1754,7 +1780,7 @@ fn release_space(s: usize) {
 // An open file: what a descriptor refers to, shared by dup and fork, with
 // its position and flags. Pipes and epoll instances are counted
 // separately; a pidfd keeps its process's id.
-let MAX_FILES: usize = 512;
+let MAX_FILES: usize = 8192;
 let O_NONBLOCK: usize = 0x800;
 let O_APPEND: usize = 0x400;
 let O_CREAT: usize = 0x40;
@@ -1762,12 +1788,12 @@ let O_EXCL: usize = 0x80;
 let O_TRUNC: usize = 0x200;
 let O_CLOEXEC: usize = 0x80000;
 
-var f_refs: [512]usize;
-var f_kind: [512]u8;
-var f_node: [512]usize;
-var f_pos: [512]usize;
-var f_obj: [512]usize;          // the pipe, epoll instance, socket, ... or pid
-var f_flags: [512]usize;        // O_ACCMODE and O_NONBLOCK
+var f_refs: [8192]usize;
+var f_kind: [8192]u8;
+var f_node: [8192]usize;
+var f_pos: [8192]usize;
+var f_obj: [8192]usize;          // the pipe, epoll instance, socket, ... or pid
+var f_flags: [8192]usize;        // O_ACCMODE and O_NONBLOCK
 
 // A new open file, or NONE.
 fn new_file(kind: u8, node: usize, obj: usize, flags: usize) usize {
@@ -1835,11 +1861,11 @@ fn put_file(f: usize) {
 
 // Descriptor tables: MAX_FDS slots each, holding file + 1 (0: closed).
 // Table 0 is the kernel monitor's, always empty.
-let MAX_TABLES: usize = 40;
+let MAX_TABLES: usize = 256;
 
-var fdt_refs: [40]usize;
-var fdt_file: [5120]usize;
-var fdt_cloexec: [5120]bool;
+var fdt_refs: [256]usize;
+var fdt_file: [262144]usize;
+var fdt_cloexec: [262144]bool;
 
 fn new_table() usize {
     for (t in (1 as usize)..MAX_TABLES) {
@@ -1890,7 +1916,7 @@ fn release_table(t: usize) {
 // stack, run round-robin, preempted by the timer in user mode only (the
 // kernel runs with interrupts off), and blocked on wait channels, with a
 // deadline if they like.
-let MAX_TASKS: usize = 32;
+let MAX_TASKS: usize = 512;
 let NONE: usize = 0xFFFFFFFF;
 
 let FREE: u8 = 0;
@@ -1912,20 +1938,22 @@ let CH_VFORK: usize = 0x200000000;      // + pid: that vfork child to exec or en
 
 fn futex_chan(space: usize, addr: usize) usize { return 0x8000000000000000 | (space << 48) | addr; }
 
-var t_state: [32]u8;
-var t_proc: [32]Proc;           // each task's process, but the running one's, which is cur
-var t_rsp: [32]usize;           // the kernel stack pointer of a task switched out
-var t_kstack: [32]usize;        // its kernel stack, physical; 0 for the kernel monitor's (task 0)
-var t_fs: [32]u64;              // its thread pointer
-var t_chan: [32]usize;          // what it waits for, if blocked
-var t_iowait: [32]bool;         // blocked for its disk: keeps the kernel lock
-var t_relock: [32]bool;         // gave the kernel lock up to block: takes it back
-var t_kernel: [32]bool;         // a kernel task: no program, no signals
-var t_deadline: [32]u64;        // and until when (nanos), or 0
-var t_status: [32]i64;          // a process's status, at its first thread, once ended
-var t_pending: [32]u64;         // the signals sent to it that will end it
-var t_killed: [32]bool;         // to end quietly, its process ending or calling execve
-var t_vfork_parent: [32]usize;  // the task waiting for this vfork child to exec or end, or NONE
+var t_state: [512]u8;
+var t_proc: [512]Proc;           // each task's process, but the running one's, which is cur
+var t_rsp: [512]usize;           // the kernel stack pointer of a task switched out
+var t_kstack: [512]usize;        // its kernel stack, physical; 0 for the kernel monitor's (task 0)
+var t_fs: [512]u64;              // its thread pointer
+var t_gs: [512]u64;              // its GS base (arch_prctl ARCH_SET_GS)
+var t_loading: [512]usize;       // the page tables of the program it is loading (load_image), or 0
+var t_chan: [512]usize;          // what it waits for, if blocked
+var t_iowait: [512]bool;         // blocked for its disk: keeps the kernel lock
+var t_relock: [512]bool;         // gave the kernel lock up to block: takes it back
+var t_kernel: [512]bool;         // a kernel task: no program, no signals
+var t_deadline: [512]u64;        // and until when (nanos), or 0
+var t_status: [512]i64;          // a process's status, at its first thread, once ended
+var t_pending: [512]u64;         // the signals sent to it that will end it
+var t_killed: [512]bool;         // to end quietly, its process ending or calling execve
+var t_vfork_parent: [512]usize;  // the task waiting for this vfork child to exec or end, or NONE
 var current: usize;
 var ticks: u64;
 
@@ -1966,6 +1994,8 @@ fn new_task() usize {
             t_deadline[k] = 0;
             t_status[k] = 0;
             t_fs[k] = 0;
+            t_gs[k] = 0;
+            t_loading[k] = 0;
             t_kernel[k] = false;
             t_state[k] = DEAD;          // claimed: freed again if it never starts
             return k;
@@ -2030,11 +2060,13 @@ fn switch_to(k: usize) {
         if (t_state[prev] == RUNNING) { t_state[prev] = READY; }
         t_proc[prev] = cur;
         t_fs[prev] = rdmsr(FS_BASE);
+        t_gs[prev] = rdmsr(GS_BASE);
         current = k;
         cur = t_proc[k];
         if (t_kstack[k] != 0) { set_kernel_stack(stack_top(k)); }
         write_cr3(if (root() != 0) root() else mm.kernel_space());
         wrmsr(FS_BASE, t_fs[k]);
+        wrmsr(GS_BASE, t_gs[k]);
         switch_stack(ptr_to_int(ptr_of(mut t_rsp[prev])), t_rsp[k]);
         // Back in prev, which another task switched to.
         for (d in (1 as usize)..MAX_TASKS) {
@@ -2216,6 +2248,7 @@ fn exit_thread() {
                 if (parent != NONE && parent != 0) { _ = send_signal(parent, 17); }   // SIGCHLD
             }
             wake(CH_IO);                                    // its pidfds
+            proc_forget(tgid);
         }
     }
     schedule();
@@ -2269,7 +2302,11 @@ fn user_ok(addr: usize, len: usize, write: bool) bool {
     var va = addr & ~(mm.PAGE - 1);
     while (va < addr + len) {
         var e = mm.lookup(root(), va);
-        if ((e & mm.PRESENT) == 0 && grow_stack(va)) { e = mm.lookup(root(), va); }
+        if ((e & mm.PRESENT) == 0 && (mm.fault_in(root(), va) || grow_stack(va))) { e = mm.lookup(root(), va); }
+        if (write && (e & mm.COW) != 0) {                  // shared since a fork: the kernel's write makes it ours
+            if (!mm.break_cow(root(), va)) { return false; }
+            e = mm.lookup(root(), va);
+        }
         if ((e & mm.PRESENT) == 0 || (e & mm.USER) == 0 || (write && (e & mm.WRITABLE) == 0)) { return false; }
         va += mm.PAGE;
     }
@@ -2313,7 +2350,7 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
 // base: its headers from its first page, its segments' bytes through the
 // page cache.
 fn load_elf(node: usize, space: usize, base: usize) elf.Image {
-    var segs = [48]usize{};
+    var segs = [80]usize{};
     let size = node_size(node);
     let head = mm.alloc_page();
     if (head == 0) {
@@ -2326,12 +2363,22 @@ fn load_elf(node: usize, space: usize, base: usize) elf.Image {
     mm.free_pages(head, 0);
     if (img.err == 0) {
         for (k in 0..img.segments) {
-            let r = unsafe { file_read(node, segs[3 * k], mut raw_slice_mut(int_to_ptr[u8](segs[3 * k + 1]), segs[3 * k + 2])) };
-            if (r < 0 || r as usize != segs[3 * k + 2]) {
+            let r = unsafe { file_read(node, segs[5 * k], mut raw_slice_mut(int_to_ptr[u8](segs[5 * k + 1]), segs[5 * k + 2])) };
+            if (r < 0 || r as usize != segs[5 * k + 2]) {
                 img.err = 3;
                 break;
             }
         }
+    }
+    if (img.err == 0) {                                     // filled: each page its own flags now
+        for (k in 0..img.segments) {
+            var page = segs[5 * k + 1] & ~(mm.PAGE - 1);
+            while (page < segs[5 * k + 1] + segs[5 * k + 3]) {
+                mm.set_flags(space, page, elf.final_flags(segs[..], img.segments, page));
+                page += mm.PAGE;
+            }
+        }
+        unsafe { write_cr3(read_cr3()); }
     }
     return img;
 }
@@ -2344,7 +2391,10 @@ fn load_image(node: usize, text: []u8, starts: []usize, lens: []usize, argc: usi
         return l;
     }
     let before = unsafe { read_cr3() };
-    unsafe { write_cr3(space); }
+    unsafe {
+        t_loading[current] = space;
+        write_cr3(space);
+    }
     let img = load_elf(node, space, PIE_BASE);
     var base: usize = 0;
     var entry = img.entry;
@@ -2370,7 +2420,10 @@ fn load_image(node: usize, text: []u8, starts: []usize, lens: []usize, argc: usi
         err = 5;
     }
     if (l.err != 0 || err != 0) {
-        unsafe { write_cr3(before); }
+        unsafe {
+            t_loading[current] = 0;
+            write_cr3(before);
+        }
         mm.free_space(space);
         if (l.err == 0) {
             if (err != 1) {                                 // not ELF at all: for a shell to run, quietly
@@ -2385,7 +2438,10 @@ fn load_image(node: usize, text: []u8, starts: []usize, lens: []usize, argc: usi
     }
     l.sp = elf.build_stack(text, starts, lens, argc,
                            elf.Start{ image = img, base = base, entry = img.entry, random = random() });
-    unsafe { write_cr3(before); }
+    unsafe {
+        t_loading[current] = 0;
+        write_cr3(before);
+    }
     l.root = space;
     l.entry = entry;
     l.brk = (img.end + mm.PAGE - 1) & ~(mm.PAGE - 1);
@@ -2483,6 +2539,7 @@ fn sys_clone(frame: usize, flags: usize, stack: usize, parent_tid: usize, child_
             }
             s_brk_now[s] = s_brk_now[cur.space];
             s_mmap_next[s] = s_mmap_next[cur.space];
+            mapname_copy(cur.space, s);
             child.space = s;
         }
         if ((flags & CLONE_FILES) != 0) {
@@ -2521,6 +2578,7 @@ fn sys_clone(frame: usize, flags: usize, stack: usize, parent_tid: usize, child_
         (*regs).rax = 0;
         if (stack != 0) { (*regs).rsp = stack as u64; }
         t_fs[k] = if ((flags & CLONE_SETTLS) != 0) tls as u64 else rdmsr(FS_BASE);
+        t_gs[k] = rdmsr(GS_BASE);
         if ((flags & CLONE_PARENT_SETTID) != 0 && user_ok(parent_tid, 4, true)) {
             *int_to_ptr[u32](parent_tid) = child.pid as u32;
         }
@@ -2675,6 +2733,14 @@ fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
         let old = cur.space;
         cur.space = s;
         set_name(mut cur, node);
+        cur.args_len = 0;
+        for (a in 0..argc) {
+            for (j in 0..(lens[a] + 1)) {
+                if (cur.args_len == 128) { break; }
+                cur.args[cur.args_len] = if (j < lens[a]) text[starts[a] + j] else 0;
+                cur.args_len += 1;
+            }
+        }
         if (sh_refs[cur.sighand] > 1) {                    // its own actions from now on
             let h = copy_sighand(cur.sighand);
             if (h != NONE) {
@@ -2691,6 +2757,7 @@ fn sys_execve(frame: usize, path: usize, argv: usize, envp: usize) i64 {
         write_cr3(l.root);
         release_space(old);
         wrmsr(FS_BASE, 0);
+        wrmsr(GS_BASE, 0);
         fresh_frame(frame, l.entry, l.sp);
         if (t_vfork_parent[current] != NONE) {             // the parent can have its memory back
             t_vfork_parent[current] = NONE;
@@ -2836,17 +2903,17 @@ let SA_RESETHAND: u64 = 0x80000000;
 let CLONE_SIGHAND: usize = 0x800;
 let CH_SIGWAIT: usize = 4;              // sigsuspend: woken by a signal only
 
-let MAX_SIGHAND: usize = 40;
-var sh_refs: [40]usize;
-var sh_handler: [2560]u64;              // [table][signal - 1]
-var sh_flags: [2560]u64;
-var sh_restorer: [2560]u64;
-var sh_mask: [2560]u64;
+let MAX_SIGHAND: usize = 256;
+var sh_refs: [256]usize;
+var sh_handler: [16384]u64;              // [table][signal - 1]
+var sh_flags: [16384]u64;
+var sh_restorer: [16384]u64;
+var sh_mask: [16384]u64;
 
-var t_blocked: [32]u64;
-var t_saved_mask: [32]u64;              // the mask to go back to after sigsuspend's handler
-var t_has_saved: [32]bool;
-var t_fault_addr: [32]u64;              // for SIGSEGV's siginfo
+var t_blocked: [512]u64;
+var t_saved_mask: [512]u64;              // the mask to go back to after sigsuspend's handler
+var t_has_saved: [512]bool;
+var t_fault_addr: [512]u64;              // for SIGSEGV's siginfo
 
 fn unblockable() u64 { return bit(9) | bit(19); }
 
@@ -2903,9 +2970,9 @@ fn is_stop(sig: usize) bool { return sig >= 19 && sig <= 22; }
 let REPORT_STOPPED: u8 = 1;
 let REPORT_CONTINUED: u8 = 2;
 let CH_STOP: usize = 0x300000000;       // + tgid: that process to be continued
-var t_stopped: [32]bool;                // at a process's first thread: stopped
-var t_report: [32]u8;                   // and what its parent has yet to hear from wait
-var t_stop_sig: [32]usize;
+var t_stopped: [512]bool;                // at a process's first thread: stopped
+var t_report: [512]u8;                   // and what its parent has yet to hear from wait
+var t_stop_sig: [512]usize;
 var stopped_count: usize;               // processes stopped: none, mostly
 
 fn leader_task(tgid: usize) usize {
@@ -3493,6 +3560,7 @@ fn ksyscall(frame: usize) {
         15 => sys_sigreturn(frame),
         16 => sys_ioctl(a, b, c),
         17 => sys_pread(a, b, c, d),
+        18 => sys_pwrite(a, b, c, d),
         19 => sys_readv(a, b, c),
         20 => sys_writev(a, b, c),
         21 => sys_access(AT_FDCWD, a),
@@ -3591,7 +3659,16 @@ fn ksyscall(frame: usize) {
         95 => sys_umask(a),
         97 => sys_prlimit(0, a, 0, b),                      // getrlimit
         98 => sys_getrusage(b),
+        99 => sys_sysinfo(a),
         100 => sys_times(a),
+        221 => if (kind_of(a) == 0) -EBADF else 0,              // fadvise64: advice, taken as read
+        143 => sys_sched_getparam(b),
+        145 => 0,                                           // sched_getscheduler: SCHED_OTHER, for all
+        146, 147 => if (a == 0) 0 else -EINVAL,             // sched_get_priority_max, _min: SCHED_OTHER has one, 0
+        251 => 0,                                           // ioprio_set: one disk queue, taken as read
+        252 => 0,                                           // ioprio_get: IOPRIO_CLASS_NONE
+        295 => sys_preadv(a, b, c, d, false),
+        296 => sys_preadv(a, b, c, d, true),
         109 => sys_setpgid(a, b),
         115 => 0,                                           // getgroups: none
         116, 117, 119 => 0,                                 // setgroups, setresuid, setresgid
@@ -3861,6 +3938,50 @@ fn sys_pread(fd: usize, buf: usize, len: usize, pos: usize) i64 {
     return unsafe { file_read(n, pos, mut raw_slice_mut(int_to_ptr[u8](buf), len)) };
 }
 
+// pwrite64: at pos, the file's own position left where it is.
+fn sys_pwrite(fd: usize, buf: usize, len: usize, pos: usize) i64 {
+    let kind = kind_of(fd);
+    if (kind == 0) { return -EBADF; }
+    if (kind == DIR) { return -EISDIR; }
+    if ((kind == REG || kind == BLK) && unsafe { f_flags[file_of(fd)] & 3 } == 0) { return -EBADF; }
+    if (!user_ok(buf, len, false)) { return -EFAULT; }
+    if (kind == BLK) { return blk_rw(unsafe { node_start[node_of(fd)] }, pos, buf, len, true); }
+    if (kind != REG) { return -ESPIPE; }
+    return write_node(node_of(fd), pos, buf, len);
+}
+
+// preadv and pwritev: pread and pwrite over each buffer in turn.
+fn sys_preadv(fd: usize, iov: usize, count: usize, pos: usize, writing: bool) i64 {
+    if (count > 1024 || !user_ok(iov, 16 * count, false)) { return -EFAULT; }
+    var total: i64 = 0;
+    for (i in 0..count) {
+        let (buf, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        if (len == 0) { continue; }
+        let at = pos + total as usize;
+        let r = if (writing) sys_pwrite(fd, buf, len, at) else sys_pread(fd, buf, len, at);
+        if (r < 0) { return if (total > 0) total else r; }
+        total += r;
+        if ((r as usize) < len) { break; }
+    }
+    return total;
+}
+
+// sysinfo: uptime, memory (in pages of mem_unit 4096 bytes), processes.
+fn sys_sysinfo(info: usize) i64 {
+    if (!user_ok(info, 112, true)) { return -EFAULT; }
+    var procs: usize = 0;
+    for (k in (1 as usize)..MAX_TASKS) { if (alive(k)) { procs += 1; } }
+    unsafe {
+        for (i in 0..(14 as usize)) { *int_to_ptr[u64](info + 8 * i) = 0; }
+        *int_to_ptr[u64](info) = nanos() / 1000000000;
+        *int_to_ptr[u64](info + 32) = mm.total_page_count() as u64;
+        *int_to_ptr[u64](info + 40) = mm.free_page_count() as u64;
+        *int_to_ptr[u16](info + 80) = procs as u16;
+        *int_to_ptr[u32](info + 104) = mm.PAGE as u32;
+    }
+    return 0;
+}
+
 fn copy_bytes(dst: []mut u8, src: []u8) {
     for (i in 0..src.len()) { dst[i] = src[i]; }
 }
@@ -3946,9 +4067,40 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) i64 {
             0
         },
         6, 7, 36, 37, 38 => 0,                              // F_SETLK(W), F_OFD_*: one machine, as if locked
-        1033, 1034 => 0,                                    // F_ADD_SEALS, F_GET_SEALS: none kept
+        1033 => add_seals(f, arg),                          // F_ADD_SEALS
+        1034 => {                                           // F_GET_SEALS
+            let seals = unsafe { node_seals[f_node[f]] };
+            if (unsafe { f_kind[f] } != REG || (seals & SEALABLE) == 0) { return -EINVAL; }
+            (seals & ~SEALABLE) as i64
+        },
         _ => -EINVAL,
     };
+}
+
+// Seals on a memfd, as Linux has them: what they forbid, write, grow or
+// shrink it (or map it shared and writable), fails with EPERM. Firefox
+// sends its shared memory only once sealed, and checks.
+let SEALABLE: u16 = 0x8000;
+let F_SEAL_SEAL: u16 = 1;
+let F_SEAL_SHRINK: u16 = 2;
+let F_SEAL_GROW: u16 = 4;
+let F_SEAL_WRITE: u16 = 8;
+let F_SEAL_FUTURE_WRITE: u16 = 0x10;
+
+fn add_seals(f: usize, add: usize) i64 {
+    let n = unsafe { f_node[f] };
+    let seals = unsafe { node_seals[n] };
+    if (unsafe { f_kind[f] } != REG || (seals & SEALABLE) == 0) { return -EINVAL; }
+    if ((add & ~(0x3F as usize)) != 0) { return -EINVAL; }
+    if (unsafe { f_flags[f] & 3 } == 0) { return -EPERM; }  // needs a descriptor that writes
+    if ((seals & F_SEAL_SEAL) != 0) { return -EPERM; }
+    unsafe { node_seals[n] = seals | add as u16; }
+    return 0;
+}
+
+// Whether node n's seals forbid writing it.
+fn write_sealed(n: usize) bool {
+    return (unsafe { node_seals[n] } & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0;
 }
 
 // ---- Unix sockets ---------------------------------------------------------------------
@@ -3966,7 +4118,7 @@ let EVENTFD: u8 = 17;                   // not nodes: f_obj their number
 let TIMERFD: u8 = 18;
 let SIGNALFD: u8 = 19;                  // f_obj: the signals it takes
 
-let MAX_SOCKS: usize = 64;
+let MAX_SOCKS: usize = 512;
 let SOCK_ORDER: usize = 3;              // its buffer: 8 pages
 let BACKLOG: usize = 16;
 let MAX_RIGHTS: usize = 64;             // open files in flight to a socket
@@ -3985,20 +4137,20 @@ let MSG_DONTWAIT: usize = 0x40;
 let MSG_NOSIGNAL: usize = 0x4000;
 let MSG_CMSG_CLOEXEC: usize = 0x40000000;
 
-var s_state: [64]u8;                    // 0: free
-var s_peer: [64]usize;                  // the other end, or NONE once it has gone
-var s_buf: [64]usize;                   // physical: what the peer sent, a ring
-var s_head: [64]usize;
-var s_len: [64]usize;
-var s_taken: [64]usize;                 // bytes ever read from it
-var s_hup: [64]bool;                    // nothing more will come
-var s_pid: [64]usize;                   // the process that made it
-var s_node: [64]usize;                  // its name, or NONE
-var s_backlog: [1024]usize;             // BACKLOG each: connections not yet accepted
-var s_blen: [64]usize;
-var r_file: [4096]usize;                // MAX_RIGHTS each: open files sent to it
-var r_at: [4096]usize;                  // and the byte (counted as s_taken) they came with
-var r_len: [64]usize;
+var s_state: [512]u8;                    // 0: free
+var s_peer: [512]usize;                  // the other end, or NONE once it has gone
+var s_buf: [512]usize;                   // physical: what the peer sent, a ring
+var s_head: [512]usize;
+var s_len: [512]usize;
+var s_taken: [512]usize;                 // bytes ever read from it
+var s_hup: [512]bool;                    // nothing more will come
+var s_pid: [512]usize;                   // the process that made it
+var s_node: [512]usize;                  // its name, or NONE
+var s_backlog: [8192]usize;             // BACKLOG each: connections not yet accepted
+var s_blen: [512]usize;
+var r_file: [32768]usize;                // MAX_RIGHTS each: open files sent to it
+var r_at: [32768]usize;                  // and the byte (counted as s_taken) they came with
+var r_len: [512]usize;
 
 fn sock_size() usize { return mm.PAGE << SOCK_ORDER; }
 
@@ -4549,10 +4701,10 @@ fn sock_ready(s: usize) u32 {
 
 // ---- eventfd, timerfd, signalfd -----------------------------------------------------------
 
-let MAX_EVENTS: usize = 64;
-var ev_used: [64]bool;
-var ev_count: [64]u64;
-var ev_semaphore: [64]bool;
+let MAX_EVENTS: usize = 1024;
+var ev_used: [1024]bool;
+var ev_count: [1024]u64;
+var ev_semaphore: [1024]bool;
 
 fn sys_eventfd2(initval: usize, flags: usize) i64 {
     for (e in 0..MAX_EVENTS) {
@@ -4596,12 +4748,12 @@ fn eventfd_write(f: usize, buf: usize, len: usize) i64 {
 }
 
 // Timers: their next expiry in nanos (0: disarmed) and their interval.
-let MAX_TIMERS: usize = 64;
-var tm_used: [64]bool;
-var tm_deadline: [64]u64;
-var tm_interval: [64]u64;
-var tm_wall: [64]bool;                  // CLOCK_REALTIME: absolute times are the wall clock's
-var tm_woken: [64]bool;                 // its expiry has woken the waiters
+let MAX_TIMERS: usize = 256;
+var tm_used: [256]bool;
+var tm_deadline: [256]u64;
+var tm_interval: [256]u64;
+var tm_wall: [256]bool;                  // CLOCK_REALTIME: absolute times are the wall clock's
+var tm_woken: [256]bool;                 // its expiry has woken the waiters
 
 fn sys_timerfd_create(clock_id: usize, flags: usize) i64 {
     for (t in 0..MAX_TIMERS) {
@@ -4807,6 +4959,7 @@ fn sys_memfd_create(name: usize, flags: usize) i64 {
     }
     unsafe {
         node_mode[n] = 0x1180;
+        node_seals[n] = SEALABLE | (if ((flags & 2) != 0) 0 else F_SEAL_SEAL);   // MFD_ALLOW_SEALING
         node_gone[n] = true;                                // no name: freed at the last close
         node_len[n] = 0;
         node_parent[n] = NONE;
@@ -6435,15 +6588,15 @@ fn pty_ioctl(f: usize, master: bool, request: usize, arg: usize) i64 {
 
 // ---- pipes ----------------------------------------------------------------------
 
-let MAX_PIPES: usize = 16;
+let MAX_PIPES: usize = 256;
 let PIPE_SIZE: usize = 4096;
 
-var p_used: [16]bool;
-var p_buf: [65536]u8;
-var p_head: [16]usize;
-var p_len: [16]usize;
-var p_readers: [16]usize;               // open files on each end
-var p_writers: [16]usize;
+var p_used: [256]bool;
+var p_buf: [1048576]u8;
+var p_head: [256]usize;
+var p_len: [256]usize;
+var p_readers: [256]usize;               // open files on each end
+var p_writers: [256]usize;
 
 fn sys_pipe2(fds: usize, flags: usize) i64 {
     if (!user_ok(fds, 8, true)) { return -EFAULT; }
@@ -6654,16 +6807,16 @@ fn sys_pidfd_open(pid: usize, flags: usize) i64 {
 // An epoll instance: an interest list of open files, each with the
 // descriptor it was added by, the events wanted and the caller's data.
 // Level-triggered; EPOLLONESHOT disarms an entry once it is reported.
-let MAX_EPOLLS: usize = 16;
+let MAX_EPOLLS: usize = 256;
 let EP_SIZE: usize = 128;
 let EPOLLONESHOT: u32 = 0x40000000;
 
-var ep_used: [16]bool;
-var ep_file: [2048]usize;               // file + 1, 0: a free entry
-var ep_fd: [2048]usize;
-var ep_events: [2048]u32;
-var ep_data: [2048]u64;
-var ep_armed: [2048]bool;
+var ep_used: [256]bool;
+var ep_file: [32768]usize;               // file + 1, 0: a free entry
+var ep_fd: [32768]usize;
+var ep_events: [32768]u32;
+var ep_data: [32768]u64;
+var ep_armed: [32768]bool;
 
 fn sys_epoll_create(flags: usize) i64 {
     for (e in 0..MAX_EPOLLS) {
@@ -6808,51 +6961,524 @@ fn under(n: usize, dir: str) bool {
     return len == dir.len() || unsafe { node_path[PATH_MAX * n + dir.len()] } == 47;
 }
 
-// /proc/self/fd/N at user address path (len bytes): a link, made now, to
-// what descriptor N has open: its path, or socket:[k] and the like.
-fn proc_fd_link(path: usize, len: usize) {
-    let prefix = "/proc/self/fd/";
-    if (len <= prefix.len() || len > prefix.len() + 6) { return; }
-    var fd: usize = 0;
-    for (k in 0..len) {
-        let c = unsafe { *int_to_ptr[u8](path + k) };
-        if (k < prefix.len()) {
-            if (c != prefix.bytes()[k]) { return; }
-        } else {
-            if (c < 48 || c > 57) { return; }
-            fd = fd * 10 + (c - 48) as usize;
-        }
-    }
-    let f = file_of(fd);
-    if (f == NONE) { return; }
-    var t = [256]u8{};
-    var tl: usize = 0;
+// ---- /proc, made as it is looked up ----------------------------------------------
+
+// /proc/self is a link to /proc/PID, /proc/thread-self to /proc/PID/task/TID,
+// as on Linux. What is under /proc/PID is made when a path to it is looked
+// up, its text afresh each time: exe, cwd and root (links), maps (from the
+// page tables: runs of pages alike, with no file names), stat, statm,
+// status, comm, cmdline, environ (empty), mounts and mountinfo, fd/ (a link
+// for each open descriptor: its path, or socket:[k] and the like) and
+// task/ (a directory for each thread, with its stat, status and comm). It
+// all goes when the process ends (proc_forget). So do meminfo, cpuinfo,
+// stat, uptime, loadavg and version at the top, made on each lookup too.
+
+// What descriptor file f is to /proc/PID/fd: into t, its length.
+fn fd_target(f: usize, t: []mut u8) usize {
     let kind = unsafe { f_kind[f] };
     let named = !(kind == PIPE_R || kind == PIPE_W || kind == SOCK || kind == EPOLL || kind == EVENTFD
                   || kind == TIMERFD || kind == SIGNALFD || kind == PIDFD);
     if (named) {
         let n = unsafe { f_node[f] };
-        tl = unsafe { node_len[n] };
-        if (tl == 0) { tl = put_s(mut t[..], 0, "/"); }
-        for (k in 0..unsafe { node_len[n] }) { t[k] = unsafe { node_path[PATH_MAX * n + k] }; }
-    } else {
-        tl = put_s(mut t[..], 0, if (kind == SOCK) "socket:[" else if (kind == PIPE_R || kind == PIPE_W) "pipe:[" else "anon_inode:[");
-        tl = put_dec(mut t[..], tl, f);
-        tl = put_s(mut t[..], tl, "]");
+        var tl = unsafe { node_len[n] };
+        if (tl == 0) { return put_s(mut t, 0, "/"); }
+        if (tl > t.len()) { tl = t.len(); }
+        for (k in 0..tl) { t[k] = unsafe { node_path[PATH_MAX * n + k] }; }
+        return tl;
     }
-    var p = [32]u8{};
-    for (k in 0..len) { p[k] = unsafe { *int_to_ptr[u8](path + k) }; }
-    let n = add_node(p[..len], LNK, 0, 0);
-    if (n == MAX_NODES) { return; }
+    var tl = put_s(mut t, 0, if (kind == SOCK) "socket:[" else if (kind == PIPE_R || kind == PIPE_W) "pipe:[" else "anon_inode:[");
+    tl = put_dec(mut t, tl, f);
+    return put_s(mut t, tl, "]");
+}
+
+// A file of text at path, made now (or made again): its node.
+fn proc_file(path: []u8, kind: u8) usize {
+    let n = add_node(path, kind, 0, 0);
+    if (n == MAX_NODES) { return n; }
+    if (unsafe { node_kind[n] } != kind) { return MAX_NODES; }
     _ = file_truncate(n, 0);
-    _ = file_write(n, 0, t[..tl]);
+    unsafe { node_mode[n] = if (kind == LNK) 0x1FF else 0x124; }
+    return n;
+}
+
+fn proc_put(n: usize, pos: usize, b: []u8) usize {
+    _ = file_write(n, pos, b);
+    return pos + b.len();
+}
+
+fn proc_link(path: []u8, target: []u8) {
+    let n = proc_file(path, LNK);
+    if (n != MAX_NODES) { _ = file_write(n, 0, target); }
+}
+
+// The live task of process tgid to describe it by (its first thread if it
+// still runs), or NONE.
+fn group_task(tgid: usize) usize {
+    var any = NONE;
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (!alive(k) || proc_of(k).tgid != tgid) { continue; }
+        if (proc_of(k).pid == tgid) { return k; }
+        if (any == NONE) { any = k; }
+    }
+    return any;
+}
+
+fn thread_count(tgid: usize) usize {
+    var n: usize = 0;
+    for (k in (1 as usize)..MAX_TASKS) { if (alive(k) && proc_of(k).tgid == tgid) { n += 1; } }
+    return n;
+}
+
+// The pages process task k has there (its resident set).
+fn resident_pages(k: usize) usize {
+    let space = proc_of(k).space;
+    return if (space == 0) 0 else mm.present_pages(unsafe { s_root[space] });
+}
+
+// The pages process task k has mapped, there or to be made when touched.
+fn mapped_pages(k: usize) usize {
+    let space = proc_of(k).space;
+    if (space == 0) { return 0; }
+    let root = unsafe { s_root[space] };
+    var n: usize = 0;
+    var at: usize = 0;
+    while (true) {
+        let (a, b, _) = mm.next_region(root, at);
+        if (b == 0) { break; }
+        n += (b - a) / mm.PAGE;
+        at = b;
+    }
+    return n;
+}
+
+// Removes the nodes under dir (dir included when itself).
+fn proc_clear(dir: []u8, itself: bool) {
+    let d = find_cached(dir);
+    if (d == MAX_NODES) { return; }
+    var path = [160]u8{};
+    for (k in 0..dir.len()) { path[k] = dir[k]; }
+    for (n in (1 as usize)..unsafe { node_count }) {
+        if (n == d || unsafe { node_kind[n] } == 0 || unsafe { node_len[n] } <= dir.len()) { continue; }
+        if (under_b(n, path[..dir.len()])) { remove_node(n); }
+    }
+    if (itself) { remove_node(d); }
+}
+
+fn under_b(n: usize, dir: []u8) bool {
+    let len = unsafe { node_len[n] };
+    if (len < dir.len()) { return false; }
+    for (k in 0..dir.len()) { if (unsafe { node_path[PATH_MAX * n + k] } != dir[k]) { return false; } }
+    return len == dir.len() || unsafe { node_path[PATH_MAX * n + dir.len()] } == 47;
+}
+
+// /proc/PID and all under it, the process having ended; and the files at
+// the top, made again when next looked up, so that what /proc holds goes
+// with the processes that looked.
+fn proc_forget(tgid: usize) {
+    var p = [32]u8{};
+    var l = put_s(mut p[..], 0, "/proc/");
+    l = put_dec(mut p[..], l, tgid);
+    proc_clear(p[..l], true);
+    for (i in (0 as usize)..8) {
+        let name = match (i) {
+            0 => "/proc/self", 1 => "/proc/thread-self", 2 => "/proc/meminfo", 3 => "/proc/cpuinfo",
+            4 => "/proc/stat", 5 => "/proc/uptime", 6 => "/proc/loadavg", _ => "/proc/version",
+        };
+        let n = find_cached(name.bytes());
+        if (n != MAX_NODES) { remove_node(n); }
+    }
+}
+
+// stat, status or comm of task k (a thread: tid, of process tgid) at path.
+fn proc_task_file(path: []u8, what: usize, k: usize, tid: usize) {
+    let n = proc_file(path, REG);
+    if (n == MAX_NODES) { return; }
+    let p = proc_of(k);
+    var b = [512]u8{};
+    var l: usize = 0;
+    let threads = thread_count(p.tgid);
+    if (what == 0) {                                        // stat
+        let npages = mapped_pages(k);
+        l = put_dec(mut b[..], 0, tid);
+        l = put_s(mut b[..], l, " (");
+        l = put_b(mut b[..], l, p.name[..p.name_len]);
+        l = put_s(mut b[..], l, ") R ");
+        l = put_dec(mut b[..], l, if (p.ppid == NONE) 0 else p.ppid);
+        l = put_s(mut b[..], l, " ");
+        l = put_dec(mut b[..], l, p.pgid);
+        l = put_s(mut b[..], l, " ");
+        l = put_dec(mut b[..], l, p.sid);
+        l = put_s(mut b[..], l, " 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 ");
+        l = put_dec(mut b[..], l, threads);
+        l = put_s(mut b[..], l, " 0 0 ");
+        l = put_dec(mut b[..], l, npages * mm.PAGE);
+        l = put_s(mut b[..], l, " ");
+        l = put_dec(mut b[..], l, resident_pages(k));
+        l = put_s(mut b[..], l, " 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    } else if (what == 1) {                                 // status
+        let npages = mapped_pages(k);
+        l = put_s(mut b[..], 0, "Name:\t");
+        l = put_b(mut b[..], l, p.name[..p.name_len]);
+        l = put_s(mut b[..], l, "\nUmask:\t0022\nState:\tR (running)\nTgid:\t");
+        l = put_dec(mut b[..], l, p.tgid);
+        l = put_s(mut b[..], l, "\nNgid:\t0\nPid:\t");
+        l = put_dec(mut b[..], l, tid);
+        l = put_s(mut b[..], l, "\nPPid:\t");
+        l = put_dec(mut b[..], l, if (p.ppid == NONE) 0 else p.ppid);
+        l = put_s(mut b[..], l, "\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t1024\nGroups:\t\nVmSize:\t");
+        l = put_dec(mut b[..], l, npages * 4);
+        l = put_s(mut b[..], l, " kB\nVmRSS:\t");
+        l = put_dec(mut b[..], l, resident_pages(k) * 4);
+        l = put_s(mut b[..], l, " kB\nThreads:\t");
+        l = put_dec(mut b[..], l, threads);
+        l = put_s(mut b[..], l, "\nSigQ:\t0/0\nSeccomp:\t0\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n");
+    } else {                                                // comm
+        l = put_b(mut b[..], 0, p.name[..p.name_len]);
+        l = put_s(mut b[..], l, "\n");
+    }
+    _ = file_write(n, 0, b[..l]);
+}
+
+// /proc/PID/maps, for task k.
+fn proc_maps(path: []u8, k: usize) {
+    let n = proc_file(path, REG);
+    if (n == MAX_NODES) { return; }
+    let space = proc_of(k).space;
+    if (space == 0) { return; }
+    let root = unsafe { s_root[space] };
+    var at: usize = 0;
+    var pos: usize = 0;
+    while (true) {
+        let (a, e0, kind) = mm.next_region(root, at);
+        if (e0 == 0) { break; }
+        // cut where a named mapping starts or ends
+        var e = e0;
+        let named = mapname_at(space, a);
+        unsafe {
+            if (named != NONE && mn_end[named] < e) { e = mn_end[named]; }
+            for (j in 0..MAX_MAPNAMES) {
+                if (mn_space[j] == space && mn_start[j] > a && mn_start[j] < e) { e = mn_start[j]; }
+            }
+        }
+        var b = [240]u8{};
+        var l = put_hex(mut b[..], 0, a, 12, false);
+        l = put_s(mut b[..], l, "-");
+        l = put_hex(mut b[..], l, e, 12, false);
+        l = put_s(mut b[..], l, if ((kind & mm.WRITABLE) != 0) " rw" else " r-");
+        l = put_s(mut b[..], l, if ((kind & mm.NO_EXEC) != 0) "-p " else "xp ");
+        if (named == NONE) {
+            l = put_s(mut b[..], l, "00000000 00:00 0\n");
+        } else {
+            let (off, node) = unsafe { (mn_off[named] + (a - mn_start[named]), mn_node[named]) };
+            l = put_hex(mut b[..], l, off, 8, false);
+            l = put_s(mut b[..], l, " 08:00 ");
+            l = put_dec(mut b[..], l, unsafe { node_ino[node] } as usize);
+            l = put_s(mut b[..], l, "                         ");
+            let nl = unsafe { node_len[node] };
+            for (j in 0..min_u(nl, 160)) { b[l + j] = unsafe { node_path[PATH_MAX * node + j] }; }
+            l += min_u(nl, 160);
+            l = put_s(mut b[..], l, "\n");
+        }
+        pos = proc_put(n, pos, b[..l]);
+        at = e;
+    }
+}
+
+// The process's text files: statm, cmdline, environ, mounts, mountinfo.
+fn proc_text_of(path: []u8, what: usize, k: usize) {
+    let n = proc_file(path, REG);
+    if (n == MAX_NODES) { return; }
+    let p = proc_of(k);
+    var b = [512]u8{};
+    var l: usize = 0;
+    if (what == 0) {
+        let npages = mapped_pages(k);
+        l = put_dec(mut b[..], 0, npages);
+        l = put_s(mut b[..], l, " ");
+        l = put_dec(mut b[..], l, resident_pages(k));
+        l = put_s(mut b[..], l, " 0 0 0 0 0\n");
+    } else if (what == 1) {
+        l = put_b(mut b[..], 0, p.args[..p.args_len]);
+    } else if (what == 3) {
+        l = put_s(mut b[..], 0, "1 0 0:1 / / rw - rootfs rootfs rw\n");
+        for (m in 0..ext2.MAX_MOUNTS) {
+            if (!unsafe { mnt_used[m] }) { continue; }
+            let mp = unsafe { mnt_node[m] };
+            l = put_dec(mut b[..], l, m + 2);
+            l = put_s(mut b[..], l, " 1 8:");
+            l = put_dec(mut b[..], l, m);
+            l = put_s(mut b[..], l, " / ");
+            for (j in 0..unsafe { node_len[mp] }) { b[l + j] = unsafe { node_path[PATH_MAX * mp + j] }; }
+            l += unsafe { node_len[mp] };
+            l = put_s(mut b[..], l, if (ext2.read_only(m)) " ro - ext2 /dev/disk ro\n" else " rw - ext2 /dev/disk rw\n");
+            if (l > 400) { break; }
+        }
+    }
+    _ = file_write(n, 0, b[..l]);
+}
+
+// The system's files, at the top of /proc.
+fn proc_system(path: []u8) {
+    var b = [512]u8{};
+    var l: usize = 0;
+    let free_kb = mm.free_page_count() * 4;
+    if (eq_at(path, 0, "/proc/meminfo")) {
+        l = put_s(mut b[..], 0, "MemTotal:       ");
+        l = put_dec(mut b[..], l, mm.total_page_count() * 4);
+        l = put_s(mut b[..], l, " kB\nMemFree:        ");
+        l = put_dec(mut b[..], l, free_kb);
+        l = put_s(mut b[..], l, " kB\nMemAvailable:   ");
+        l = put_dec(mut b[..], l, free_kb);
+        l = put_s(mut b[..], l, " kB\nBuffers:        0 kB\nCached:         0 kB\nSwapCached:     0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nShmem:          0 kB\nHugePages_Total:       0\nHugepagesize:       2048 kB\n");
+    } else if (eq_at(path, 0, "/proc/cpuinfo")) {
+        l = put_s(mut b[..], 0, "processor\t: 0\nvendor_id\t: BunnyHopper\nmodel name\t: a CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 512 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2 syscall nx lm\n\n");
+    } else if (eq_at(path, 0, "/proc/stat")) {
+        let t = unsafe { ticks } as usize / 10;
+        l = put_s(mut b[..], 0, "cpu  0 0 0 ");
+        l = put_dec(mut b[..], l, t);
+        l = put_s(mut b[..], l, " 0 0 0 0 0 0\ncpu0 0 0 0 ");
+        l = put_dec(mut b[..], l, t);
+        l = put_s(mut b[..], l, " 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime ");
+        l = put_dec(mut b[..], l, unsafe { boot_epoch } as usize);
+        l = put_s(mut b[..], l, "\nprocesses 0\nprocs_running 1\nprocs_blocked 0\n");
+    } else if (eq_at(path, 0, "/proc/uptime")) {
+        let cs = (nanos() / 10000000) as usize;
+        l = put_dec(mut b[..], 0, cs / 100);
+        l = put_s(mut b[..], l, ".");
+        l = put_dec(mut b[..], l, (cs % 100) / 10);
+        l = put_dec(mut b[..], l, cs % 10);
+        l = put_s(mut b[..], l, " 0.00\n");
+    } else if (eq_at(path, 0, "/proc/loadavg")) {
+        l = put_s(mut b[..], 0, "0.00 0.00 0.00 1/1 1\n");
+    } else if (eq_at(path, 0, "/proc/version")) {
+        l = put_s(mut b[..], 0, "BunnyHopper version 0.2 (bhop) #2 a kernel in BunnyHopper\n");
+    } else {
+        return;
+    }
+    let n = proc_file(path, REG);
+    if (n != MAX_NODES) { _ = file_write(n, 0, b[..l]); }
+}
+
+// Whether s from at on is t, all of it.
+fn eq_at(s: []u8, at: usize, t: str) bool {
+    if (s.len() != at + t.len()) { return false; }
+    for (k in 0..t.len()) { if (s[at + k] != t.bytes()[k]) { return false; } }
+    return true;
+}
+
+// Whether s from at on starts with prefix, followed by its end or a slash.
+fn prefix_at(s: []u8, at: usize, prefix: str) bool {
+    if (s.len() < at + prefix.len()) { return false; }
+    for (k in 0..prefix.len()) { if (s[at + k] != prefix.bytes()[k]) { return false; } }
+    return s.len() == at + prefix.len() || s[at + prefix.len()] == 47;
+}
+
+// Whether s starts with prefix, followed by its end or a slash.
+fn proc_prefix(s: []u8, prefix: str) bool {
+    if (s.len() < prefix.len()) { return false; }
+    for (k in 0..prefix.len()) { if (s[k] != prefix.bytes()[k]) { return false; } }
+    return s.len() == prefix.len() || s[prefix.len()] == 47;
+}
+
+// The path at user address path (len bytes), about to be looked up: what
+// it names under /proc, made now.
+fn proc_synth(path: usize, len: usize) {
+    if (len < 6 || len >= PATH_MAX) { return; }
+    var p = [160]u8{};
+    for (k in 0..len) { p[k] = unsafe { *int_to_ptr[u8](path + k) }; }
+    if (!proc_prefix(p[..len], "/proc")) { return; }
+    var n = len;
+    while (n > 1 && p[n - 1] == 47) { n -= 1; }             // a slash at the end names the same
+    // /proc/self and /proc/thread-self: links, and the path as through them.
+    for (ai in (0 as usize)..2) {
+        let alias = if (ai == 0) "/proc/self" else "/proc/thread-self";
+        if (!proc_prefix(p[..n], alias)) { continue; }
+        var t = [64]u8{};
+        var tl = put_s(mut t[..], 0, "/proc/");
+        tl = put_dec(mut t[..], tl, unsafe { cur.tgid });
+        if (ai == 1) {
+            tl = put_s(mut t[..], tl, "/task/");
+            tl = put_dec(mut t[..], tl, unsafe { cur.pid });
+        }
+        proc_link(alias.bytes(), t[..tl]);
+        let rest = n - alias.len();
+        if (tl + rest >= PATH_MAX) { return; }
+        var q = [160]u8{};
+        for (k in 0..tl) { q[k] = t[k]; }
+        for (k in 0..rest) { q[tl + k] = p[alias.len() + k]; }
+        for (k in 0..(tl + rest)) { p[k] = q[k]; }
+        n = tl + rest;
+    }
+    // /proc/PID...
+    var at: usize = 6;
+    var pid: usize = 0;
+    while (at < n && p[at] >= 48 && p[at] <= 57) {
+        pid = pid * 10 + (p[at] - 48) as usize;
+        at += 1;
+    }
+    if (at == 6 || (at < n && p[at] != 47)) {
+        proc_system(p[..n]);
+        return;
+    }
+    let k = group_task(pid);
+    if (k == NONE) {
+        proc_forget(pid);
+        return;
+    }
+    let base = at;                                          // /proc/PID is p[..base]
+    _ = add_node(p[..base], DIR, 0, 0);
+    if (n == base) {                                        // the directory: its entries, to list
+        var e = [192]u8{};
+        for (j in 0..base) { e[j] = p[j]; }
+        for (i in (0 as usize)..12) {
+            let name = match (i) {
+                0 => "/maps", 1 => "/stat", 2 => "/statm", 3 => "/status", 4 => "/comm", 5 => "/cmdline",
+                6 => "/environ", 7 => "/mounts", 8 => "/mountinfo", 9 => "/exe", 10 => "/fd", _ => "/task",
+            };
+            let l = put_s(mut e[..], base, name);
+            let kind = if (i == 9) LNK else if (i >= 10) DIR else REG;
+            if (l < PATH_MAX && find_cached(e[..l]) == MAX_NODES) { _ = add_node(e[..l], kind, 0, 0); }
+        }
+        return;
+    }
+    let pr = proc_of(k);
+    if (prefix_at(p[..n], base, "/exe") || prefix_at(p[..n], base, "/cwd") || prefix_at(p[..n], base, "/root")) {
+        let which = if (prefix_at(p[..n], base, "/exe")) 0 else if (prefix_at(p[..n], base, "/cwd")) 1 else 2;
+        let node = if (which == 0) pr.exe else pr.cwd;
+        var t = [160]u8{};
+        var tl: usize = 0;
+        if (which == 2 || unsafe { node_kind[node] } == 0 || unsafe { node_len[node] } == 0) {
+            tl = put_s(mut t[..], 0, "/");
+        } else {
+            tl = unsafe { node_len[node] };
+            for (j in 0..tl) { t[j] = unsafe { node_path[PATH_MAX * node + j] }; }
+        }
+        let l = base + (if (which == 0) 4 else if (which == 1) 4 else 5);
+        proc_link(p[..l], t[..tl]);
+        return;
+    }
+    if (eq_at(p[..n], base, "/maps")) { proc_maps(p[..n], k); return; }
+    if (eq_at(p[..n], base, "/stat")) { proc_task_file(p[..n], 0, k, pid); return; }
+    if (eq_at(p[..n], base, "/status")) { proc_task_file(p[..n], 1, k, pid); return; }
+    if (eq_at(p[..n], base, "/comm")) { proc_task_file(p[..n], 2, k, pid); return; }
+    if (eq_at(p[..n], base, "/statm")) { proc_text_of(p[..n], 0, k); return; }
+    if (eq_at(p[..n], base, "/cmdline")) { proc_text_of(p[..n], 1, k); return; }
+    if (eq_at(p[..n], base, "/environ")) { proc_text_of(p[..n], 2, k); return; }
+    if (eq_at(p[..n], base, "/mounts") || eq_at(p[..n], base, "/mountinfo")) { proc_text_of(p[..n], 3, k); return; }
+    if (prefix_at(p[..n], base, "/fd")) {                         // a link for each open descriptor
+        var d = [192]u8{};
+        for (j in 0..(base + 3)) { d[j] = p[j]; }
+        let whole = n == base + 3;                          // the directory: made again; one link: that one
+        if (whole) { proc_clear(d[..(base + 3)], false); }
+        _ = add_node(d[..(base + 3)], DIR, 0, 0);
+        if (pr.fdt == 0) { return; }
+        var only = NONE;
+        if (!whole) {
+            only = 0;
+            for (j in (base + 4)..n) {
+                if (p[j] < 48 || p[j] > 57) { return; }
+                only = only * 10 + (p[j] - 48) as usize;
+            }
+        }
+        for (fd in 0..MAX_FDS) {
+            if (only != NONE && fd != only) { continue; }
+            let slot = unsafe { fdt_file[pr.fdt * MAX_FDS + fd] };
+            if (slot == 0) { continue; }
+            var l = put_s(mut d[..], base + 3, "/");
+            l = put_dec(mut d[..], l, fd);
+            var t = [160]u8{};
+            let tl = fd_target(slot - 1, mut t[..]);
+            proc_link(d[..l], t[..tl]);
+        }
+        return;
+    }
+    if (prefix_at(p[..n], base, "/task")) {                       // a directory for each thread
+        var d = [192]u8{};
+        for (j in 0..(base + 5)) { d[j] = p[j]; }
+        _ = add_node(d[..(base + 5)], DIR, 0, 0);
+        // threads gone go; the live ones are there
+        for (m in (1 as usize)..unsafe { node_count }) {
+            if (unsafe { node_kind[m] } != DIR || unsafe { node_parent[m] } != find_cached(d[..(base + 5)])) { continue; }
+            var tid: usize = 0;
+            for (j in (base + 6)..unsafe { node_len[m] }) { tid = tid * 10 + (unsafe { node_path[PATH_MAX * m + j] } - 48) as usize; }
+            let tk = find_task(tid);
+            if (tk == NONE || !alive(tk) || proc_of(tk).tgid != pid) {
+                var g = [192]u8{};
+                let gl = unsafe { node_len[m] };
+                for (j in 0..gl) { g[j] = unsafe { node_path[PATH_MAX * m + j] }; }
+                proc_clear(g[..gl], true);
+            }
+        }
+        for (t in (1 as usize)..MAX_TASKS) {
+            if (!alive(t) || proc_of(t).tgid != pid) { continue; }
+            var l = put_s(mut d[..], base + 5, "/");
+            l = put_dec(mut d[..], l, proc_of(t).pid);
+            _ = add_node(d[..l], DIR, 0, 0);
+        }
+        // and /task/TID/stat, status or comm
+        var tid: usize = 0;
+        var j = base + 6;
+        while (j < n && p[j] >= 48 && p[j] <= 57) {
+            tid = tid * 10 + (p[j] - 48) as usize;
+            j += 1;
+        }
+        let tk = find_task(tid);
+        if (j == base + 6 || tk == NONE || !alive(tk) || proc_of(tk).tgid != pid) { return; }
+        if (eq_at(p[..n], j, "/stat")) { proc_task_file(p[..n], 0, tk, tid); }
+        if (eq_at(p[..n], j, "/status")) { proc_task_file(p[..n], 1, tk, tid); }
+        if (eq_at(p[..n], j, "/comm")) { proc_task_file(p[..n], 2, tk, tid); }
+        return;
+    }
+}
+
+// /proc/self/fd/N or /proc/PID/fd/N, followed: as on Linux, the file the
+// descriptor has open itself (a memfd with no path, say), not a path to
+// it; MAX_NODES for any other path, or a descriptor that isn't a file.
+fn proc_fd_magic(path: usize, len: usize) usize {
+    if (len < 15 || len >= 64) { return MAX_NODES; }
+    var p = [64]u8{};
+    for (k in 0..len) { p[k] = unsafe { *int_to_ptr[u8](path + k) }; }
+    var at: usize = 0;
+    var fdt = unsafe { cur.fdt };
+    if (prefix_at(p[..len], 0, "/proc/self")) {
+        at = 10;
+    } else if (prefix_at(p[..len], 0, "/proc")) {
+        var pid: usize = 0;
+        at = 6;
+        while (at < len && p[at] >= 48 && p[at] <= 57) {
+            pid = pid * 10 + (p[at] - 48) as usize;
+            at += 1;
+        }
+        if (at == 6) { return MAX_NODES; }
+        let k = group_task(pid);
+        if (k == NONE) { return MAX_NODES; }
+        fdt = proc_of(k).fdt;
+    } else {
+        return MAX_NODES;
+    }
+    if (len < at + 5 || !prefix_at(p[..len], at, "/fd") || p[at + 3] != 47) { return MAX_NODES; }
+    var fd: usize = 0;
+    for (j in (at + 4)..len) {
+        if (p[j] < 48 || p[j] > 57) { return MAX_NODES; }
+        fd = fd * 10 + (p[j] - 48) as usize;
+    }
+    if (fdt == 0 || fd >= MAX_FDS) { return MAX_NODES; }
+    let slot = unsafe { fdt_file[fdt * MAX_FDS + fd] };
+    if (slot == 0) { return MAX_NODES; }
+    let kind = unsafe { f_kind[slot - 1] };
+    if (kind != REG && kind != DIR) { return MAX_NODES; }
+    return unsafe { f_node[slot - 1] };
 }
 
 fn user_path_as(dirfd: usize, path: usize, follow: bool) i64 {
     let n = user_strlen(path);
     if (n < 0) { return -EFAULT; }
     if (n == 0) { return -ENOENT; }
-    proc_fd_link(path, n as usize);
+    if (follow) {
+        let m = proc_fd_magic(path, n as usize);
+        if (m != MAX_NODES) { return m as i64; }
+    }
+    proc_synth(path, n as usize);
     var base = unsafe { cur.cwd };
     if (unsafe { *int_to_ptr[u8](path) } != 47 && (dirfd & 0xFFFFFFFF) != AT_FDCWD) {
         let kind = kind_of(dirfd);
@@ -6948,6 +7574,7 @@ fn free_node(n: usize) {
         node_end[n] = 0;
         node_gone[n] = false;
         node_mode[n] = 0;
+        node_seals[n] = 0;
         node_fs[n] = 0;
         node_ino[n] = 0;
         node_loaded[n] = false;
@@ -7210,6 +7837,7 @@ fn read_only_node(n: usize) bool {
 fn write_node(n: usize, pos: usize, buf: usize, len: usize) i64 {
     if (len == 0) { return 0; }
     if (read_only_node(n)) { return -EROFS; }
+    if (write_sealed(n) || ((unsafe { node_seals[n] } & F_SEAL_GROW) != 0 && pos + len > node_size(n))) { return -EPERM; }
     let e = load(n);
     if (e < 0) { return e; }
     dirty(n);
@@ -7222,6 +7850,7 @@ fn truncate_node(n: usize, len: usize) i64 {
     let e = load(n);
     if (e < 0) { return e; }
     if (len == node_size(n)) { return 0; }
+    if ((unsafe { node_seals[n] } & (if (len < node_size(n)) F_SEAL_SHRINK else F_SEAL_GROW)) != 0) { return -EPERM; }
     dirty(n);
     return file_truncate(n, len);
 }
@@ -7542,7 +8171,7 @@ fn fill_stat(st: usize, n: usize) i64 {
         for (i in 0..(18 as usize)) { *int_to_ptr[u64](st + 8 * i) = 0; }
         *int_to_ptr[u64](st) = 1;                           // the device
         *int_to_ptr[u64](st + 8) = (n + 1) as u64;          // inode
-        *int_to_ptr[u64](st + 16) = 1;                      // links
+        *int_to_ptr[u64](st + 16) = if (n != MAX_NODES && node_gone[n]) 0 else 1;   // links: none once unlinked
         *int_to_ptr[u64](st + 56) = 4096;
         if (n == MAX_NODES) {
             *int_to_ptr[u32](st + 24) = 0x0180;
@@ -8473,6 +9102,13 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) i64 {
     if (kind == DRM) { return drm_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
     if (kind == EVDEV) { return evdev_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
     if (kind == PTM || kind == PTS) { return pty_ioctl(file_of(fd), kind == PTM, request & 0xFFFFFFFF, arg); }
+    if ((request & 0xFFFFFFFF) == 0x541B && (kind == SOCK || kind == PIPE_R)) {   // FIONREAD: bytes waiting
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        let obj = unsafe { f_obj[file_of(fd)] };
+        let waiting = if (kind == PIPE_R) unsafe { p_len[obj] } else if (unsafe { s_buf[obj] } != 0) unsafe { s_len[obj] } else 0;
+        unsafe { *int_to_ptr[u32](arg) = waiting as u32; }
+        return 0;
+    }
     return -ENOTTY;
 }
 
@@ -8611,7 +9247,7 @@ fn sys_brk(want: usize) usize {
         let old_end = (s_brk_now[s] + mm.PAGE - 1) & ~(mm.PAGE - 1);
         let new_end = (want + mm.PAGE - 1) & ~(mm.PAGE - 1);
         if (new_end > old_end) {
-            if (!mm.map_fresh(root(), old_end, new_end, mm.USER | mm.WRITABLE | mm.NO_EXEC)) { return s_brk_now[s]; }
+            if (!mm.map_lazy(root(), old_end, new_end, mm.USER | mm.WRITABLE | mm.NO_EXEC)) { return s_brk_now[s]; }
         } else if (new_end < old_end) {
             mm.unmap(root(), new_end, old_end);
         }
@@ -8620,9 +9256,11 @@ fn sys_brk(want: usize) usize {
     }
 }
 
-// Fresh pages, filled from a file unless MAP_ANONYMOUS: a private copy,
-// which is all a loader needs; or the frame of /dev/fb0. PROT_NONE
-// reserves the addresses only.
+// Pages: of zeros, made when first touched, for MAP_ANONYMOUS (made now
+// if shared, for a fork to share them); a file's, from its page cache,
+// copy-on-write if private and writable, the file's own if shared; or the
+// frame of /dev/fb0, or a dumb buffer. PROT_NONE reserves the addresses
+// only.
 fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: usize) i64 {
     if (len == 0 || len > (1 << 40)) { return -EINVAL; }
     let anonymous = (flags & 0x20) != 0;
@@ -8638,6 +9276,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
             at = addr;
             mm.unmap(root(), at, at + size);
             shmap_forget(cur.space, at, at + size);
+            mapname_forget(cur.space, at, at + size);
         } else {
             at = s_mmap_next[cur.space];
             s_mmap_next[cur.space] += size + mm.PAGE;       // a gap between mappings
@@ -8660,6 +9299,7 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
             // The file's own pages: what one process writes there, the
             // others mapping it, and read and write, see.
             let n = node_of(fd);
+            if ((prot & 2) != 0 && write_sealed(n)) { return -EPERM; }
             var p: usize = 0;
             while (p < size) {
                 let pa = own_page(n, (off + p) / mm.PAGE);
@@ -8671,27 +9311,80 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
                 p += mm.PAGE;
             }
             shmap_add(file_of(fd), at, size, off);
+            mapname_add(cur.space, at, at + size, off, n);
             return at as i64;
         }
-        if (!mm.map_fresh(root(), at, at + size, pte | (if (map_shared) mm.SHARED else 0))) {   // shared: by a fork too
-            mm.unmap(root(), at, at + size);
-            return -ENOMEM;
-        }
-        if (kind == REG) {
-            let r = file_read(node_of(fd), off, mut raw_slice_mut(int_to_ptr[u8](at), len));
+        if (kind == REG) {                                  // private: the file's pages until written
+            let r = map_private_file(node_of(fd), at, size, off, pte);
             if (r < 0) {
                 mm.unmap(root(), at, at + size);
                 return r;
             }
+            mapname_add(cur.space, at, at + size, off, node_of(fd));
+            return at as i64;
+        }
+        if (!map_shared) {                                  // private and anonymous: zeros, made when touched
+            if (!mm.map_lazy(root(), at, at + size, pte)) {
+                mm.unmap(root(), at, at + size);
+                return -ENOMEM;
+            }
+            return at as i64;
+        }
+        if (!mm.map_fresh(root(), at, at + size, pte | mm.SHARED)) {   // shared: by a fork too, so made now
+            mm.unmap(root(), at, at + size);
+            return -ENOMEM;
         }
     }
     return at as i64;
 }
 
+// A private mapping of file n from off, size bytes at at: the pages of
+// its page cache (or of its boot module), shared, and copy-on-write if
+// the mapping is writable, so that each process mapping a library has
+// the one copy of it until it writes. The page the file ends in is a copy
+// of its own, zero past the end, as are pages past the end.
+fn map_private_file(n: usize, at: usize, size: usize, off: usize, pte: u64) i64 {
+    let bytes = unsafe { node_bytes[n] };
+    let shared_pte = if ((pte & mm.WRITABLE) != 0) (pte & ~mm.WRITABLE) | mm.COW else pte;
+    var p: usize = 0;
+    while (p < size) {
+        let pos = off + p;
+        if (pos + mm.PAGE <= bytes) {
+            let pa = file_page(n, pos / mm.PAGE);
+            if (pa == NO_PAGE) { return -EIO; }
+            if (pa != 0) {
+                if (!unsafe { mm.map(root(), at + p, pa, shared_pte) }) { return -ENOMEM; }
+                mm.get_page(pa);
+                p += mm.PAGE;
+                continue;
+            }
+        }
+        let page = mm.alloc_page();
+        if (page == 0) { return -ENOMEM; }
+        if (pos < bytes) {
+            let r = unsafe { file_read(n, pos, mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + page), min_u(mm.PAGE, bytes - pos))) };
+            if (r < 0) {
+                mm.free_pages(page, 0);
+                return r;
+            }
+        }
+        if (!unsafe { mm.map(root(), at + p, page, pte) }) {
+            mm.free_pages(page, 0);
+            return -ENOMEM;
+        }
+        p += mm.PAGE;
+    }
+    unsafe { write_cr3(root()); }
+    return 0;
+}
+
 fn sys_munmap(addr: usize, len: usize) i64 {
     if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || len > mm.USER_END - addr) { return -EINVAL; }
     mm.unmap(root(), addr, addr + len);
-    unsafe { shmap_forget(cur.space, addr, addr + len); }
+    unsafe {
+        shmap_forget(cur.space, addr, addr + len);
+        mapname_forget(cur.space, addr, addr + len);
+    }
     return 0;
 }
 
@@ -8699,12 +9392,89 @@ fn sys_munmap(addr: usize, len: usize) i64 {
 // grows by (mremap) comes from the file too. Each holds its open file, as
 // a descriptor would (a memfd lives on while mapped). The page tables have
 // the rest: no other mapping needs a record.
-let MAX_SHMAPS: usize = 256;
-var sm_space: [256]usize;               // 0: free
-var sm_start: [256]usize;
-var sm_size: [256]usize;
-var sm_off: [256]usize;                 // in the file
-var sm_file: [256]usize;
+let MAX_SHMAPS: usize = 4096;
+var sm_space: [4096]usize;               // 0: free
+var sm_start: [4096]usize;
+var sm_size: [4096]usize;
+var sm_off: [4096]usize;                 // in the file
+var sm_file: [4096]usize;
+
+// What file each mapping of one came from, private or shared: for
+// /proc/PID/maps and the segfault message. Only the file's node is kept
+// (no reference), so a name can be stale.
+let MAX_MAPNAMES: usize = 8192;
+var mn_space: [8192]usize;               // 0: free
+var mn_start: [8192]usize;
+var mn_end: [8192]usize;
+var mn_off: [8192]usize;
+var mn_node: [8192]usize;
+
+fn mapname_add(space: usize, at: usize, end: usize, off: usize, node: usize) {
+    unsafe {
+        for (k in 0..MAX_MAPNAMES) {
+            if (mn_space[k] != 0) { continue; }
+            mn_space[k] = space;
+            mn_start[k] = at;
+            mn_end[k] = end;
+            mn_off[k] = off;
+            mn_node[k] = node;
+            return;
+        }
+    }
+}
+
+// What of space's named mappings is in [from, to) goes (a hole splits one).
+fn mapname_forget(space: usize, from: usize, to: usize) {
+    unsafe {
+        for (k in 0..MAX_MAPNAMES) {
+            if (mn_space[k] != space) { continue; }
+            let (start, end) = (mn_start[k], mn_end[k]);
+            if (to <= start || from >= end) { continue; }
+            if (from <= start && to >= end) {
+                mn_space[k] = 0;
+            } else if (from <= start) {
+                mn_off[k] += to - start;
+                mn_start[k] = to;
+            } else if (to >= end) {
+                mn_end[k] = from;
+            } else {
+                mapname_add(space, to, end, mn_off[k] + (to - start), mn_node[k]);
+                mn_end[k] = from;
+            }
+        }
+    }
+}
+
+// The named mapping of space at va, or NONE.
+fn mapname_at(space: usize, va: usize) usize {
+    unsafe {
+        for (k in 0..MAX_MAPNAMES) {
+            if (mn_space[k] == space && va >= mn_start[k] && va < mn_end[k]) { return k; }
+        }
+    }
+    return NONE;
+}
+
+fn mapname_copy(from: usize, to: usize) {
+    unsafe {
+        for (k in 0..MAX_MAPNAMES) {
+            if (mn_space[k] == from) { mapname_add(to, mn_start[k], mn_end[k], mn_off[k], mn_node[k]); }
+        }
+    }
+}
+
+// " in FILE+0xOFFSET" for an address in a mapping of a file.
+fn say_mapping(va: usize) {
+    let k = mapname_at(unsafe { cur.space }, va);
+    if (k == NONE) { return; }
+    unsafe {
+        let node = mn_node[k];
+        say(" in ");
+        write_bytes(raw_slice(ptr_of(node_path[PATH_MAX * node]), node_len[node]), KERNEL);
+        say("+");
+        say_hex((mn_off[k] + va - mn_start[k]) as u64);
+    }
+}
 
 fn shmap_add(f: usize, at: usize, size: usize, off: usize) {
     unsafe {
@@ -8763,9 +9533,11 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
     let size = (new_len + P - 1) & ~(P - 1);
     if (old_size > mm.USER_END - old || size > (1 << 40)) { return -EINVAL; }
     let r = root();
+    _ = mm.fault_in(r, old);                                // its flags, from a page there
     let first = mm.lookup(r, old);
     if ((first & mm.PRESENT) == 0) { return -EFAULT; }
-    let pte = (first & (mm.USER | mm.WRITABLE | mm.NO_EXEC | mm.SHARED | mm.DEVICE)) | mm.PRESENT;
+    let pte = (first & (mm.USER | mm.WRITABLE | mm.NO_EXEC | mm.SHARED | mm.DEVICE)) | mm.PRESENT
+              | (if ((first & mm.COW) != 0) mm.WRITABLE else 0);
     let k = shmap_at(old);
     unsafe {
         if ((flags & 2) == 0 && size <= old_size) {        // smaller, or the same
@@ -8778,7 +9550,7 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
         var free_after = (flags & 2) == 0 && size <= mm.USER_END - old;
         var va = old + old_size;
         while (free_after && va < old + size) {
-            if ((mm.lookup(r, va) & mm.PRESENT) != 0) { free_after = false; }
+            if (mm.mapped(mm.lookup(r, va))) { free_after = false; }
             va += P;
         }
         if (!free_after) {
@@ -8804,6 +9576,9 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
                         return -ENOMEM;
                     }
                     if ((e & mm.DEVICE) == 0) { mm.get_page(pa); }
+                } else if ((e & mm.LAZY) != 0 && !mm.put_entry(r, at + p, e)) {   // still to be made: made there
+                    mm.unmap(r, at, at + p);
+                    return -ENOMEM;
                 }
                 p += P;
             }
@@ -8826,7 +9601,9 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
                     mm.get_page(pa);
                     p += P;
                 }
-            } else if ((pte & mm.DEVICE) != 0 || !mm.map_fresh(r, at + old_size, at + size, pte)) {
+            } else if ((pte & mm.DEVICE) != 0
+                       || !(if ((pte & mm.SHARED) != 0) mm.map_fresh(r, at + old_size, at + size, pte)
+                            else mm.map_lazy(r, at + old_size, at + size, pte & ~mm.PRESENT))) {
                 mm.unmap(r, at + old_size, at + size);
                 write_cr3(r);
                 return -ENOMEM;
@@ -8838,8 +9615,9 @@ fn sys_mremap(old: usize, old_len: usize, new_len: usize, flags: usize, new_addr
     }
 }
 
-// Pages get the protection asked for; pages not there yet come, fresh,
-// and PROT_NONE takes them away (a guard page has nothing in it).
+// Pages get the protection asked for; pages not there yet come, zeros
+// made when first touched, and PROT_NONE takes them away (a guard page
+// has nothing in it).
 fn sys_mprotect(addr: usize, len: usize, prot: usize) i64 {
     if ((addr & (mm.PAGE - 1)) != 0 || addr >= mm.USER_END || len > mm.USER_END - addr) { return -EINVAL; }
     let end = (addr + len + mm.PAGE - 1) & ~(mm.PAGE - 1);
@@ -8853,15 +9631,22 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) i64 {
         var va = addr;
         while (va < end) {
             let e = mm.lookup(r, va);
-            if ((e & mm.PRESENT) != 0) {
+            if (mm.mapped(e)) {
                 mm.set_flags(r, va, flags | (e & (mm.DEVICE | mm.SHARED)));
-            } else if (!mm.map_fresh(r, va, va + mm.PAGE, flags)) {
+            } else if (!mm.map_lazy(r, va, va + mm.PAGE, flags)) {
                 return -ENOMEM;
             }
             va += mm.PAGE;
         }
     }
     unsafe { write_cr3(r); }                                // the TLB forgets the old protection
+    return 0;
+}
+
+// The scheduling priority: 0, as SCHED_OTHER has.
+fn sys_sched_getparam(param: usize) i64 {
+    if (!user_ok(param, 4, true)) { return -EFAULT; }
+    unsafe { *int_to_ptr[u32](param) = 0; }
     return 0;
 }
 
@@ -8882,6 +9667,16 @@ fn sys_arch_prctl(code: usize, addr: usize) i64 {
     if (code == 0x1003) {                                   // ARCH_GET_FS
         if (!user_ok(addr, 8, true)) { return -EFAULT; }
         unsafe { *int_to_ptr[u64](addr) = rdmsr(FS_BASE); }
+        return 0;
+    }
+    if (code == 0x1001) {                                   // ARCH_SET_GS: wasm2c's sandboxes keep their memory there
+        if (addr >= mm.USER_END) { return -EPERM; }
+        unsafe { wrmsr(GS_BASE, addr as u64); }
+        return 0;
+    }
+    if (code == 0x1004) {                                   // ARCH_GET_GS
+        if (!user_ok(addr, 8, true)) { return -EFAULT; }
+        unsafe { *int_to_ptr[u64](addr) = rdmsr(GS_BASE); }
         return 0;
     }
     return -EINVAL;
@@ -9233,6 +10028,11 @@ fn kexception(frame: usize) {
         return;
     }
     let addr = unsafe { read_cr2() };
+    let error = unsafe { (*f).error };
+    if (vector == 14 && (error & 1) == 0 && addr < mm.USER_END && unsafe { root() } != 0
+        && mm.fault_in(unsafe { root() }, addr & ~(mm.PAGE - 1))) { return; }   // a page of zeros, first touched
+    if (vector == 14 && (error & 3) == 3 && addr < mm.USER_END && unsafe { root() } != 0
+        && mm.break_cow(unsafe { root() }, addr & ~(mm.PAGE - 1))) { return; }   // a write to a page shared since a fork
     if (vector == 14 && from_user && unsafe { root() } != 0 && grow_stack(addr & ~(mm.PAGE - 1))) { return; }
     if (from_user) {
         lock_take();
@@ -9245,6 +10045,7 @@ fn kexception(frame: usize) {
         }
         say(" (rip ");
         say_hex(rip);
+        say_mapping(rip as usize);
         say(")\n");
         let signal: i64 = match (vector) { 0 => 8, 3 => 5, 6 => 4, _ => 11 };
         let sig = signal as usize;
@@ -9527,8 +10328,8 @@ fn kmain(info_phys: usize) {
         proc_mounts = add_node("/proc/mounts".bytes(), REG, 0, 0);
         proc_filesystems = add_node("/proc/filesystems".bytes(), REG, 0, 0);
     }
+    mm.init();                          // first: read_memory maps RAM past the first GiB into its tables
     read_memory(info_phys);
-    mm.init();
     cpu_init();
     save_text_mode();
     unsafe {

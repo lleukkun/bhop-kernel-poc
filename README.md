@@ -82,8 +82,9 @@ serial port, mirrored on the VGA text screen):
   (`clone`, then `execve` in the child) and waits for them with `waitpid`,
   or leaves them running in the background (`prog &`, then `jobs`, `wait`
   and `kill PID` or `kill %N`), and pipelines (`ls /bin | upper`);
-- processes, running at once: `fork` (the child gets a copy of every
-  page), `vfork` and `clone` (the parent waits until the child calls
+- processes, running at once: `fork` (the child shares every private
+  page with its parent, copy-on-write: whichever writes first gets its own
+  copy), `vfork` and `clone` (the parent waits until the child calls
   `execve` or ends, as for `vfork`, since the two share a stack), `execve`,
   `wait4`, `waitid`, `kill`. Each task has its own kernel stack, and tasks
   switch inside the kernel, round-robin, after the scheduler of
@@ -117,7 +118,13 @@ serial port, mirrored on the VGA text screen):
   how many own it. A page shared by mappings, or by a file and a mapping,
   is freed with its last owner. Each process gets its own address space,
   freed when it exits; `mem` in the kernel monitor shows that every page
-  came back;
+  came back. Anonymous memory (`mmap`, `brk`, `mprotect` over nothing) is
+  made a page of zeros at its first touch, and a private mapping of a file
+  maps the file's page-cache pages, copy-on-write when writable, so that
+  processes mapping one library share its pages. RAM above the 1 GiB
+  `boot.S` maps joins the direct map (2 MiB pages), up to 4 GiB (IDE's
+  DMA addresses have 32 bits); `MEM=2G ./os-run.sh` gives QEMU more than
+  its default 512 MiB;
 - `elf/elf.bhop`: the ELF loader (`PT_LOAD`, `PT_INTERP`, position-independent
   files) and the initial stack with argv, envp and the auxiliary vector;
 - threads (`clone` with `CLONE_VM`, `CLONE_THREAD`, `CLONE_SETTLS`,
@@ -341,6 +348,8 @@ KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
 SATA=disk.img ./os-run.sh          # disk.img on an AHCI controller, as /dev/sda
 USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
 DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
+user/firefox.sh                    # Firefox on a disk of its own, build/firefox.img (below)
+DISK=build/firefox.img MEM=2G ./os-run.sh   # then mount it, start Weston, /mnt/run-firefox
 ./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
 ./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
 ./os-screenshot.py raw:zsh shot:4:z 'raw:ls /bin' shot:1:zsh   # zsh, as build/zsh.png
@@ -579,6 +588,65 @@ Last the desktop shell: a click on its panel's launcher starts
 `weston-terminal` (`ash` in a pseudo-terminal, DejaVu Sans Mono through
 fontconfig), and a command typed into it runs. It is skipped when the
 tree has no Weston.
+
+### Firefox
+
+Mozilla's Firefox 161 (the release tarball, unmodified) runs on Weston,
+and headless. `user/firefox.sh` makes `build/firefox.img`, an ext2 disk
+of 408 MiB: the tarball (pinned and checked), the libraries it needs that
+the boot tree lacks (GTK 3 and the rest, 37 of them, from this machine,
+Ubuntu 24.04 as the tree), and what GTK reads at run time (compiled
+GSettings schemas, cursors, gdk-pixbuf's loaders, the MIME database),
+with `run-firefox` and a test page. It needs 2 GiB:
+
+```
+DISK=build/firefox.img MEM=2G ./os-run.sh
+/$ ash
+~ # mount -t ext2 -o ro /dev/hda /mnt
+~ # weston-desktop &
+~ # /mnt/run-firefox file:///mnt/test.html < /dev/null &
+```
+
+![Firefox 161 under Weston's desktop shell, a page with JavaScript](docs/os-firefox.png)
+
+`/mnt/run-firefox --headless --screenshot /tmp/shot.png file:///mnt/test.html`
+renders without a compositor ([its picture](docs/os-firefox-headless.png)).
+`run-firefox` switches off what a desktop would have and this kernel
+hasn't: the sandbox (seccomp and namespaces), the crash reporter, and
+updates; its `user.js` skips the first-run pages and keeps to one process
+for web content and none for the network. There's no TCP yet, so pages
+come from files. Firefox runs as seven processes, sharing `libxul.so`'s
+126 MiB of code, in about 1.4 GiB.
+
+What Firefox needed of the kernel:
+
+- a `/proc` of processes, made as it is looked up: `/proc/self` and
+  `/proc/thread-self` links, and under `/proc/PID` the links `exe`, `cwd`
+  and `root`, `maps` (with the files mapped), `stat`, `statm`, `status`,
+  `comm`, `cmdline`, `mounts` and `mountinfo`, `fd/` and `task/`; and
+  `meminfo`, `cpuinfo`, `stat`, `uptime`, `loadavg` and `version`.
+  Opening `/proc/self/fd/N` opens what descriptor N has, a memfd too, as
+  Linux does;
+- memfd seals (`F_ADD_SEALS`, `F_GET_SEALS`), kept and enforced: Firefox
+  seals its shared memory before it sends it, and its children check;
+- `arch_prctl(ARCH_SET_GS)`, the GS base of each thread kept as its FS
+  base is: the libraries Firefox compiles to WebAssembly and back to x86
+  (RLBox, wasm2c) reach their memory through it;
+- `FIONREAD` on sockets and pipes (Firefox's Wayland proxy),
+  `pwrite64`, `preadv`, `pwritev`, `sysinfo`, `fadvise64` and the
+  scheduling and I/O priority queries;
+- copy-on-write `fork`, pages of zeros made when touched, and libraries'
+  pages shared: before them, its forks copied every page and ran out of
+  memory;
+- higher limits: 512 tasks, 1024 descriptors a process, 8192 open files,
+  4096 file names, 512 sockets, 256 pipes, address spaces and epolls.
+
+On the way it turned up a kernel bug: loading a program from a disk waits
+for the disk, and the task came back from the wait to the old program's
+page tables, so the rest of the program went into the old address space.
+Now `CR0.WP` is on (a kernel write to a read-only page faults too, which
+copy-on-write needs) and the page tables being loaded are the task's own
+until it's done.
 
 ## What it relies on, and what's missing
 

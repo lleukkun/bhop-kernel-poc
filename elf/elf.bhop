@@ -58,8 +58,10 @@ fn zero_out(dst: []mut u8) {
 // Maps the PT_LOAD segments of a file of size bytes that starts with f
 // (its program headers among them) into root, the loaded page tables, a
 // position-independent file at base, and zeroes what of each lies past its
-// bytes in the file. Segment k's bytes in the file, from segs[3k] on,
-// segs[3k + 2] of them, go to segs[3k + 1].
+// bytes in the file. Segment k's bytes in the file, from segs[5k] on,
+// segs[5k + 2] of them, go to segs[5k + 1]; it takes segs[5k + 3] bytes
+// there, its pages mapped writable until they are filled, and then given
+// the flags segs[5k + 4] (see final_flags).
 pub fn load(f: []u8, size: usize, root: usize, base: usize, segs: []mut usize) Image {
     if (f.len() < 64 || f[0] != 0x7F || f[1] != 0x45 || f[2] != 0x4C || f[3] != 0x46) { return failed(1); }
     let kind = rd(f, 16, 2);
@@ -87,11 +89,13 @@ pub fn load(f: []u8, size: usize, root: usize, base: usize, segs: []mut usize) I
             img.phdr = va;
         } else if (kind == 1) {                             // PT_LOAD
             if (off > size || filesz > size - off || filesz > memsz) { return failed(3); }
-            if (img.segments == segs.len() / 3) { return failed(3); }
+            if (img.segments == segs.len() / 5) { return failed(3); }
             if (va >= mm.USER_END || memsz > mm.USER_END - va || va < mm.PAGE) { return failed(4); }
             var pte = mm.USER;
             if ((flags & 2) != 0) { pte |= mm.WRITABLE; }
             if ((flags & 1) == 0) { pte |= mm.NO_EXEC; }
+            let final = pte;
+            pte |= mm.WRITABLE;                             // to be filled: final_flags gives it its own
             var page = va & ~(mm.PAGE - 1);
             while (page < va + memsz) {
                 let old = mm.lookup(root, page);
@@ -112,9 +116,11 @@ pub fn load(f: []u8, size: usize, root: usize, base: usize, segs: []mut usize) I
                 let stop = min_u(va + memsz, (tail + mm.PAGE - 1) & ~(mm.PAGE - 1));
                 zero_out(mut raw_slice_mut(int_to_ptr[u8](tail), stop - tail));
             }
-            segs[3 * img.segments] = off;
-            segs[3 * img.segments + 1] = va;
-            segs[3 * img.segments + 2] = filesz;
+            segs[5 * img.segments] = off;
+            segs[5 * img.segments + 1] = va;
+            segs[5 * img.segments + 2] = filesz;
+            segs[5 * img.segments + 3] = memsz;
+            segs[5 * img.segments + 4] = final as usize;
             img.segments += 1;
             if (img.phdr == 0 && phoff >= off && phoff + phnum * phent <= off + filesz) {
                 img.phdr = va + (phoff - off);
@@ -123,6 +129,22 @@ pub fn load(f: []u8, size: usize, root: usize, base: usize, segs: []mut usize) I
         }
     }
     return img;
+}
+
+// The flags of the page at page once its segments (count of them, in segs
+// as load left them) are filled: writable if any of them is, executable
+// if any is.
+pub fn final_flags(segs: []usize, count: usize, page: usize) u64 {
+    var flags = mm.USER | mm.NO_EXEC;
+    var exec = false;
+    for (k in 0..count) {
+        let (va, memsz, pte) = (segs[5 * k + 1], segs[5 * k + 3], segs[5 * k + 4] as u64);
+        if (page + mm.PAGE <= va || page >= va + memsz) { continue; }
+        flags |= pte & mm.WRITABLE;
+        if ((pte & mm.NO_EXEC) == 0) { exec = true; }
+    }
+    if (exec) { flags &= ~mm.NO_EXEC; }
+    return flags;
 }
 
 // ---- the initial stack --------------------------------------------------

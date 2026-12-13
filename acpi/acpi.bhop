@@ -8,10 +8,7 @@ import "mm";
 var rsdt: usize;                        // physical: the XSDT or RSDT
 var wide: bool;                         // an XSDT: 8-byte entries
 
-fn at(pa: usize, len: usize) usize {
-    if (pa + len <= 0x40000000) { return mm.DIRECT + pa; }   // in the direct map
-    return mm.map_device(pa, len);
-}
+fn at(pa: usize, len: usize) usize { return mm.reach(pa, len); }
 
 pub fn u8_at(pa: usize) usize {
     let a = at(pa, 1);

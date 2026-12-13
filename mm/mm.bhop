@@ -15,8 +15,9 @@
 // freeing it with the last. Pages that are not RAM (a device's, the boot
 // modules) have no owners to count, and putting one does nothing.
 //
-// The kernel reaches physical memory through the direct map that boot.S
-// sets up at DIRECT, so this works whichever page tables are loaded.
+// The kernel reaches physical memory through the direct map at DIRECT, so
+// this works whichever page tables are loaded: boot.S maps the first GiB,
+// map_ram the RAM above it (2 MiB pages where it can).
 
 extern fn read_cr3() usize;
 extern fn write_cr3(root: usize);
@@ -26,7 +27,10 @@ pub let PAGE: usize = 4096;
 pub let USER_END: usize = 0x0000800000000000;
 
 let MAX_ORDER: usize = 10;
-pub let MAX_RAM: usize = 0x40000000;    // 1 GiB, all that boot.S maps
+pub let BOOT_MAPPED: usize = 0x40000000;   // what boot.S maps: 1 GiB
+pub let RAM_LIMIT: usize = 0x100000000; // RAM used: below 4 GiB, where devices with 32-bit DMA addresses (IDE's) reach it
+let LARGE: u64 = 0x80;                  // a 2 MiB page, in the table above the last
+let LARGE_PAGE: usize = 0x200000;
 
 // Page table entry bits.
 pub let PRESENT: u64 = 1;
@@ -35,6 +39,10 @@ pub let USER: u64 = 4;
 pub let NO_EXEC: u64 = 0x8000000000000000;
 pub let DEVICE: u64 = 0x200;            // available to software: device memory, not ours to free
 pub let SHARED: u64 = 0x400;            // available to software: a page with other owners (get_page)
+pub let LAZY: u64 = 0x0010000000000000; // not present, available to software: a page of zeros to be, made when
+                                        // first touched (fault_in), the entry's flags those it will have
+pub let COW: u64 = 0x800;               // available to software: writable, but shared since a fork, so
+                                        // mapped read-only and copied at the first write (break_cow)
 let UNCACHED: u64 = 0x18;               // PCD and PWT: every access goes to the device
 pub let ADDR: u64 = 0x000FFFFFFFFFF000;
 
@@ -58,6 +66,9 @@ var heads: [11]usize;                   // first free block of each order, 0 if 
 var free_count: usize;
 var total_count: usize;
 var kernel_root: usize;
+var high_start: [32]usize;              // the RAM map_ram has mapped
+var high_end: [32]usize;
+var high_count: usize;
 
 fn link_next(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa) }; }
 fn link_prev(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa + 8) }; }
@@ -69,10 +80,10 @@ fn frame(pa: usize) ?*Frame {
     return unsafe { int_to_ptr[Frame](frames + FRAME_SIZE * ((pa - base) / PAGE)) };
 }
 
-// The table for RAM from low to high (at most MAX_RAM): how many bytes it
+// The table for RAM from low to high (below RAM_LIMIT): how many bytes it
 // takes, for the caller to find room for.
 pub fn frames_size(low: usize, high: usize) usize {
-    let top = if (high > MAX_RAM) MAX_RAM else high;
+    let top = if (high > RAM_LIMIT) RAM_LIMIT else high;
     if (top <= low) { return 0; }
     return FRAME_SIZE * ((top - (low & ~(PAGE - 1)) + PAGE - 1) / PAGE);
 }
@@ -162,7 +173,7 @@ pub fn free_pages(pa: usize, order: usize) {
 // the table from now on.
 pub fn add_memory(start: usize, end: usize) {
     var pa = (start + PAGE - 1) & ~(PAGE - 1);
-    while (pa + PAGE <= end && pa + PAGE <= MAX_RAM) {
+    while (pa + PAGE <= end && pa + PAGE <= RAM_LIMIT) {
         if let (f = frame(pa)) {
             unsafe { (*f).flags |= RAM; }
             free_pages(pa, 0);
@@ -282,15 +293,154 @@ pub fn lookup(root: usize, va: usize) u64 {
     return 0;
 }
 
+// Whether a page table entry maps a page, there or to be (LAZY).
+pub fn mapped(entry: u64) bool { return (entry & (PRESENT | LAZY)) != 0; }
+
+// New flags for va's page. A private page others still have (since a
+// fork) is made copy-on-write, not writable.
 pub fn set_flags(root: usize, va: usize, flags: u64) {
     if let (e = leaf(root, va, false)) {
         unsafe {
-            if ((*e & PRESENT) != 0) { *e = (*e & ADDR) | flags | PRESENT; }
+            if ((*e & PRESENT) == 0) {
+                if ((*e & LAZY) != 0) { *e = (flags & ~(PRESENT | COW | SHARED | DEVICE)) | LAZY; }
+                return;
+            }
+            var f = flags & ~COW;
+            if ((f & WRITABLE) != 0 && (f & (SHARED | DEVICE)) == 0 && ((*e & COW) != 0 || page_refs(frame_of(*e)) != 1)) {   // others' too (or a boot module's)
+                f = (f & ~WRITABLE) | COW;
+            }
+            *e = (*e & ADDR) | f | PRESENT;
         }
     }
 }
 
+// Pages of zeros over [start, end) where nothing is mapped yet, made when
+// first touched (fault_in): only the page tables to hold them now. False
+// if memory for those ran out.
+pub fn map_lazy(root: usize, start: usize, end: usize, flags: u64) bool {
+    var va = start & ~(PAGE - 1);
+    while (va < end) {
+        if let (e = leaf(root, va, true)) {
+            unsafe { if (*e == 0) { *e = (flags & ~(PRESENT | COW)) | LAZY; } }
+        } else {
+            return false;
+        }
+        va += PAGE;
+    }
+    return true;
+}
+
+// A touch of va, whose page is still to be made (LAZY): a page of zeros
+// there now. False if it isn't such a page, or memory ran out.
+pub fn fault_in(root: usize, va: usize) bool {
+    if (va >= USER_END) { return false; }
+    if let (e = leaf(root, va, false)) {
+        let v = unsafe { *e };
+        if ((v & PRESENT) != 0 || (v & LAZY) == 0) { return false; }
+        let pa = alloc_page();
+        if (pa == 0) { return false; }
+        unsafe { *e = (pa as u64) | (v & ~LAZY) | PRESENT; }   // was not present: nothing to forget
+        return true;
+    }
+    return false;
+}
+
+// Entry v, as it is, for va (a page moved by mremap, say): false if memory
+// for the page tables ran out.
+pub fn put_entry(root: usize, va: usize, v: u64) bool {
+    if let (e = leaf(root, va, true)) {
+        unsafe { *e = v; }
+        return true;
+    }
+    return false;
+}
+
+// A write to va, whose page is shared copy-on-write (since a fork, or
+// with a file's page cache): the page made the writer's own, a copy
+// unless nobody else has it any more. False if it isn't such a page, or
+// memory ran out.
+pub fn break_cow(root: usize, va: usize) bool {
+    if (va >= USER_END) { return false; }
+    if let (e = leaf(root, va, false)) {
+        let v = unsafe { *e };
+        if ((v & PRESENT) == 0 || (v & COW) == 0) { return false; }
+        let pa = frame_of(v);
+        let flags = (v & ~(ADDR | COW)) | WRITABLE;
+        if (page_refs(pa) == 1) {
+            unsafe { *e = (pa as u64) | flags; }
+        } else {
+            let page = alloc_pages(0);
+            if (page == 0) { return false; }
+            unsafe {
+                copy_words(mut raw_slice_mut(int_to_ptr[u64](DIRECT + page), 512),
+                           raw_slice(int_to_ptr[u64](DIRECT + pa), 512));
+                *e = (page as u64) | flags;
+            }
+            put_page(pa);
+        }
+        unsafe { if (read_cr3() == root) { write_cr3(root); } }
+        return true;
+    }
+    return false;
+}
+
 pub fn frame_of(entry: u64) usize { return (entry & ADDR) as usize; }
+
+// The first run of mapped pages of the lower half at or after from, all of
+// one kind (WRITABLE and NO_EXEC alike): its start, end and those flags;
+// (0, 0, 0) if there is none. Absent tables are skipped whole.
+pub fn next_region(root: usize, from: usize) (usize, usize, u64) {
+    var va = from & ~(PAGE - 1);
+    var start: usize = 0;
+    var kind: u64 = 0;
+    var found = false;
+    while (va < USER_END) {
+        var table = root;
+        var gap: usize = 0;                 // the size of the absent table met, or 0
+        for (shift in [3]usize{ 39, 30, 21 }) {
+            if (gap == 0) {
+                let v = unsafe { *slot(table, (va >> shift) & 511) };
+                if ((v & PRESENT) == 0) { gap = (1 as usize) << shift; } else { table = frame_of(v); }
+            }
+        }
+        var e: u64 = 0;
+        if (gap == 0) {
+            e = unsafe { *slot(table, (va >> 12) & 511) };
+            if (!mapped(e)) { gap = PAGE; }
+        }
+        if (gap != 0) {
+            if (found) { break; }
+            va = (va & ~(gap - 1)) + gap;
+            continue;
+        }
+        var k = e & (WRITABLE | NO_EXEC);
+        if ((e & COW) != 0) { k |= WRITABLE; }
+        if (!found) {
+            found = true;
+            start = va;
+            kind = k;
+        } else if (k != kind) {
+            break;
+        }
+        va += PAGE;
+    }
+    if (!found) { return (0, 0, 0); }
+    return (start, va, kind);
+}
+
+// How many pages root's lower half has there, not counting those still to
+// be made (LAZY): its resident set.
+pub fn present_pages(root: usize) usize { return present_level(root, 3, 256); }
+
+fn present_level(table: usize, level: usize, entries: usize) usize {
+    var n: usize = 0;
+    for (i in 0..entries) {
+        let v = unsafe { *slot(table, i) };
+        if ((v & PRESENT) == 0) { continue; }
+        n += if (level == 0) 1 else present_level(frame_of(v), level - 1, 512);
+    }
+    return n;
+}
 
 // Maps fresh zeroed pages over [start, end) where nothing is mapped yet;
 // false if memory ran out.
@@ -314,6 +464,8 @@ pub fn unmap(root: usize, start: usize, end: usize) {
             unsafe {
                 if ((*e & PRESENT) != 0) {
                     if ((*e & DEVICE) == 0) { put_page(frame_of(*e)); }
+                    *e = 0;
+                } else if ((*e & LAZY) != 0) {
                     *e = 0;
                 }
             }
@@ -344,12 +496,76 @@ fn free_level(table: usize, level: usize, entries: usize) {
 
 pub fn kernel_space() usize { return unsafe { kernel_root }; }
 
-// A device's registers, len bytes at physical pa past the memory boot.S
-// maps, mapped uncached where the direct map would have them: their
+// Whether physical pa is in the direct map.
+pub fn direct_mapped(pa: usize) bool {
+    if (pa < BOOT_MAPPED) { return true; }
+    for (i in 0..unsafe { high_count }) {
+        if (unsafe { pa >= high_start[i] && pa < high_end[i] }) { return true; }
+    }
+    return false;
+}
+
+// The entry for va in the table above the last, creating tables on the way.
+fn upper_leaf(root: usize, va: usize) ?*u64 {
+    var table = root;
+    for (shift in [2]usize{ 39, 30 }) {
+        let e = slot(table, (va >> shift) & 511);
+        let v = unsafe { *e };
+        if ((v & PRESENT) == 0) {
+            let t = alloc_page();
+            if (t == 0) { return null; }
+            unsafe { *e = (t as u64) | PRESENT | WRITABLE; }
+            table = t;
+        } else {
+            table = (v & ADDR) as usize;
+        }
+    }
+    return slot(table, (va >> 21) & 511);
+}
+
+// RAM from start to end, past what boot.S maps (and below RAM_LIMIT), into
+// the direct map: 2 MiB pages for whole ones, 4 KiB pages at the ends. Its
+// tables come from the memory the allocator has already; false if it ran out.
+pub fn map_ram(start: usize, end: usize) bool {
+    var pa = (if (start < BOOT_MAPPED) BOOT_MAPPED else start + PAGE - 1) & ~(PAGE - 1);
+    let top = (if (end > RAM_LIMIT) RAM_LIMIT else end) & ~(PAGE - 1);
+    if (pa >= top) { return true; }
+    unsafe {
+        if (high_count == 32) { return false; }
+        high_start[high_count] = pa;
+        high_end[high_count] = top;
+        high_count += 1;
+    }
+    while (pa < top) {
+        if ((pa & (LARGE_PAGE - 1)) == 0 && pa + LARGE_PAGE <= top) {
+            if let (e = upper_leaf(unsafe { kernel_root }, DIRECT + pa)) {
+                unsafe { *e = (pa as u64) | PRESENT | WRITABLE | LARGE | NO_EXEC; }
+            } else {
+                return false;
+            }
+            pa += LARGE_PAGE;
+        } else {
+            if (!map(unsafe { kernel_root }, DIRECT + pa, pa, WRITABLE | NO_EXEC)) { return false; }
+            pa += PAGE;
+        }
+    }
+    unsafe { write_cr3(read_cr3()); }
+    return true;
+}
+
+// Where the kernel reaches len bytes at physical pa: the direct map, or
+// (a device's, or firmware's tables) mapped uncached; 0 if it can't.
+pub fn reach(pa: usize, len: usize) usize {
+    if (len > 0 && direct_mapped(pa) && direct_mapped(pa + len - 1)) { return DIRECT + pa; }
+    return map_device(pa, len);
+}
+
+// A device's registers, len bytes at physical pa outside the direct map's
+// RAM, mapped uncached where the direct map would have them: their
 // address (DIRECT + pa), or 0. Every address space has them, as the
 // kernel's half is shared.
 pub fn map_device(pa: usize, len: usize) usize {
-    if (pa < MAX_RAM || len == 0) { return 0; }
+    if (len == 0 || direct_mapped(pa)) { return 0; }
     var at = pa & ~(PAGE - 1);
     while (at < pa + len) {
         if (!map(unsafe { kernel_root }, DIRECT + at, at, WRITABLE | NO_EXEC | UNCACHED | DEVICE)) { return 0; }
@@ -360,10 +576,14 @@ pub fn map_device(pa: usize, len: usize) usize {
 
 // A copy of an address space, for fork: every page of its lower half
 // copied (device pages shared), or 0 if memory ran out.
+// A copy of an address space, for fork: its private pages shared by both
+// until one writes (COW), its shared and device pages the same pages.
 pub fn copy_space(root: usize) usize {
     let copy = new_space();
     if (copy == 0) { return 0; }
-    if (!copy_level(root, copy, 3, 256)) {
+    let ok = copy_level(root, copy, 3, 256);
+    unsafe { if (read_cr3() == root) { write_cr3(root); } }    // its pages read-only now: forget the writable translations
+    if (!ok) {
         free_space(copy);
         return 0;
     }
@@ -373,22 +593,29 @@ pub fn copy_space(root: usize) usize {
 fn copy_level(from: usize, to: usize, level: usize, entries: usize) bool {
     for (i in 0..entries) {
         let v = unsafe { *slot(from, i) };
-        if ((v & PRESENT) == 0) { continue; }
+        if ((v & PRESENT) == 0) {
+            if (level == 0 && (v & LAZY) != 0) { unsafe { *slot(to, i) = v; } }   // each its own zeros, when touched
+            continue;
+        }
         if (level == 0 && (v & (DEVICE | SHARED)) != 0) {   // the same page, not a copy
             if ((v & SHARED) != 0) { get_page(frame_of(v)); }
             unsafe { *slot(to, i) = v; }
             continue;
         }
-        let page = alloc_pages(0);
+        if (level == 0) {                                   // both have it, copied when written (a boot module's page counts no owners)
+            let w = if ((v & (WRITABLE | COW)) != 0) (v & ~WRITABLE) | COW else v;
+            unsafe {
+                *slot(from, i) = w;
+                *slot(to, i) = w;
+            }
+            get_page(frame_of(v));
+            continue;
+        }
+        let page = alloc_pages(0);                          // a table of its own
         if (page == 0) { return false; }
         unsafe { *slot(to, i) = (page as u64) | (v & ~ADDR); }
-        if (level == 0) {
-            unsafe { copy_words(mut raw_slice_mut(int_to_ptr[u64](DIRECT + page), 512),
-                                raw_slice(int_to_ptr[u64](DIRECT + frame_of(v)), 512)); }
-        } else {
-            zero(page, PAGE);
-            if (!copy_level(frame_of(v), page, level - 1, 512)) { return false; }
-        }
+        zero(page, PAGE);
+        if (!copy_level(frame_of(v), page, level - 1, 512)) { return false; }
     }
     return true;
 }

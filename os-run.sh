@@ -10,6 +10,7 @@
 # disks have only 512-byte ones).
 # USB=1 adds an xHCI controller with a USB keyboard (which then takes the
 # keys QEMU is given); USBDISK=FILE a USB stick (sda) on it, USB or not.
+# MEM=2G gives it more memory than 512 MiB.
 # Extra arguments go to QEMU: -display gtk shows the screen, to type on.
 cd "$(dirname "$0")"
 # A symbolic link in the tree (to a file in its directory) is one more
@@ -36,5 +37,5 @@ fi
 if [ -n "${USB:-}" ] || [ -n "${USBDISK:-}" ]; then
     set -- -device qemu-xhci,id=xhci ${USB:+-device usb-kbd,bus=xhci.0} "$@"
 fi
-exec qemu-system-x86_64 -accel kvm -accel tcg -cpu max -m 512 -kernel build/os.bin -initrd "$mods" \
+exec qemu-system-x86_64 -accel kvm -accel tcg -cpu max -m "${MEM:-512}" -kernel build/os.bin -initrd "$mods" \
     -serial stdio -display none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 "$@"

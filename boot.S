@@ -84,7 +84,7 @@ _start:
     wrmsr
     mov %cr0, %eax
     and $~(1 << 2), %eax               /* EM off: allow SSE */
-    or $((1 << 31) | (1 << 1)), %eax   /* PG, MP */
+    or $((1 << 31) | (1 << 16) | (1 << 1)), %eax   /* PG, WP (the kernel too faults writing a read-only page: copy-on-write), MP */
     mov %eax, %cr0
 
     lgdt gdt_ptr32
