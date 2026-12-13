@@ -95,10 +95,11 @@ serial port, mirrored on the VGA text screen):
   its path (and more paths, as links), with directories (`getdents64`,
   `chdir`, `getcwd`, `openat` relative to a directory, `..`), `/tmp`,
   `/root` and `/dev/console`, `/dev/null`, `/dev/zero`, `/dev/urandom` and
-  `/dev/fb0`. It lives in memory and can be written: a file written to
-  gets a block of its own from the page allocator (the first write copies
-  a module's bytes into it), twice as big each time it runs out, up to
-  4 MiB; files and directories can be created, truncated, appended to,
+  `/dev/fb0`. It lives in memory and can be written: a file's bytes are
+  pages of a page cache (`pages/`, a tree of two levels: up to 1 GiB a
+  file with 4 KiB pages), holes take none, and a module's bytes are read
+  where they were loaded until a page of them is written to, which copies
+  that page; files and directories can be created, truncated, appended to,
   renamed and removed, and one removed while open lives until it is
   closed. `execve` runs a script with the interpreter its `#!` line names;
   bsh runs `sh -c LINE` and `sh FILE`, which is what zsh does with a script
@@ -184,16 +185,17 @@ clean; so does `halt`. `/proc/mounts` says what is mounted where.
 
 How: a file on a disk is a node of the file tree like the others, found
 when a path is looked up and let go when the table is full and nothing
-uses it. While it is open its bytes are in memory, in one block of the
-page allocator, as a file written to in memory is; that is what lets
-`read`, `write`, `mmap` and `execve` work on it as before, and it is why
-a file on a disk can be at most 4 MiB here. It goes back to the disk at
-its last close, at `fsync`, `sync` and `umount`. Directories change on the
-disk at once. Metadata goes through a cache of 64 blocks, written back
-after every system call; file data moves between the disk and the file's
-memory directly. If writing a file fails, it keeps its old length and
-blocks (but not what was already overwritten in place), and `fsync`
-says so; if writing metadata fails, the file system is not marked clean at
+uses it. While it is open, its pages are in the page cache, as a file in
+memory has them: each is read from the disk when it is first used, so
+`read`, `write`, `mmap` and `execve` work on it as on the others, and
+programs start without being read whole. The changed pages go back to
+the disk at its last close, at `fsync`, `sync` and `umount`, then its
+size (a file cut short and grown again reads as zeros where it grew, on
+the disk too). Directories change on the disk at once. Metadata goes
+through a cache of 64 blocks, written back after every system call; file
+data moves between the disk and the pages directly. If writing a file
+fails, it keeps its old length and blocks (but not what was already
+overwritten in place), its pages stay changed, and `fsync` says so; if writing metadata fails, the file system is not marked clean at
 `umount`. The kernel reads the CMOS clock at boot for the files' times
 (and `date`).
 
@@ -336,6 +338,7 @@ since QEMU loads only 32-bit ELF.
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks, MBR and GPT partitions) and the ext2 file system on them |
+| `pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
 | `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-ext2-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |
 | `vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |

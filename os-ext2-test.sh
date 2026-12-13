@@ -4,7 +4,9 @@
 # hdb (an MBR partition, 4 KiB blocks), hdc (a GPT with two partitions)
 # and hdd (behind QEMU's blkdebug, which fails every write to one file's
 # data), and over the serial port reads them, runs programs and a script
-# from one, writes, copies, renames, links and removes, mounts a disk
+# from one, writes (files of megabytes, and a file cut short and grown,
+# which must read as zeros where it grew), copies, renames, links and
+# removes, mounts a disk
 # twice, unmounts and mounts again, and rewrites the file whose writes
 # fail. Then e2fsck must find every file system clean, debugfs must find
 # what was written, and the file whose rewrite failed must be as it was.
@@ -62,6 +64,9 @@ for line in \
     'chmod 600 new.txt; touch -d "2020-01-02 03:04:05" new.txt; ls -l new.txt | cut -c1-10,44-' \
     'seq 1 200000 > big.txt; wc -l < big.txt; truncate -s 1000 big.txt; wc -c < big.txt' \
     'echo from memory > /tmp/m; mv /tmp/m moved/m; cat moved/m; ls /tmp | grep -c "^m$"' \
+    'seq 1 1500000 > large.txt; wc -l < large.txt; md5sum large.txt | cut -c1-32' \
+    'seq 1 2500000 > /tmp/huge; tail -1 /tmp/huge; rm /tmp/huge' \
+    'seq 1 3000 > t; truncate -s 100 t; truncate -s 9000 t; tail -c 100 t | od -An -c | head -1' \
     'df . | tail -1 | cut -c1-20; grep /mnt /proc/mounts' \
     'cd /; umount /mnt; echo unmounted $?' \
     'mount -t ext2 /dev/hda /tmp/q && ls /tmp/q | grep -c new.txt; umount /tmp/q' \
@@ -110,6 +115,10 @@ check '-rw------- Jan  2  2020 new.txt'
 check '200000'
 check '1000'
 check 'from memory'
+check '1500000'
+check "$(seq 1 1500000 | md5sum | cut -c1-32)"
+check '2500000'
+check '\0  \0  \0  \0'
 check '/dev/hda /mnt ext2 rw 0 0'
 check 'unmounted 0'
 check 'read-only file system'
@@ -130,6 +139,8 @@ dd if="$work/hdb.img" of="$work/part.img" bs=1M skip=1 2>/dev/null
 fsck "$work/part.img"
 check_host 'new.txt' "$(debugfs -R 'cat /new.txt' "$work/hda.img" 2>/dev/null | tr '\n' ' ')" 'first second '
 check_host 'bb' "$(debugfs -R 'cat /bb' "$work/hda.img" 2>/dev/null | md5sum)" "$(md5sum < build/root/bin/busybox)"
+check_host 'large.txt' "$(debugfs -R 'cat /large.txt' "$work/hda.img" 2>/dev/null | md5sum)" "$(seq 1 1500000 | md5sum)"
+check_host 't' "$(debugfs -R 'cat /t' "$work/hda.img" 2>/dev/null | md5sum)" "$({ seq 1 3000 | head -c 100; head -c 8900 /dev/zero; } | md5sum)"
 check_host 'link' "$(debugfs -R 'stat /link' "$work/hda.img" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"/\1/p')" 'sub/hi.txt'
 check_host 'w.txt' "$(debugfs -R 'cat /w.txt' "$work/part.img" 2>/dev/null)" 'written'
 dd if="$work/hdc.img" of="$work/gpt1.img" bs=1M skip=1 count=4 2>/dev/null

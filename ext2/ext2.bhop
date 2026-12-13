@@ -671,19 +671,21 @@ fn fast_symlink(m: usize, at: usize) bool {
 
 // ---- file data ----------------------------------------------------------------------
 
-// The first len bytes of file ino into physical memory at pa (holes read
-// as zeros): len, or -errno.
-pub fn read_file(m: usize, ino: u32, pa: usize, len: usize) i64 {
+// len bytes of file ino from byte pos (a multiple of the block size) into
+// physical memory at pa, holes read as zeros: len, or -errno.
+pub fn read_range(m: usize, ino: u32, pos: usize, pa: usize, len: usize) i64 {
     let at = iget(m, ino as usize);
     if (at == 0) { return -EIO; }
     var ib = [15]u32{};
     load_map(at, mut ib[..]);
     let (bs, spb, dev) = unsafe { (m_bs[m], m_spb[m], m_dev[m]) };
+    if (pos % bs != 0) { return -EINVAL; }
+    let first = pos / bs;
     let nb = (len + bs - 1) / bs;
     var unused = [1]usize{};
     var i: usize = 0;
     while (i < nb) {
-        let b = bmap(m, mut ib[..], i, false, 0, mut unused[..]);
+        let b = bmap(m, mut ib[..], first + i, false, 0, mut unused[..]);
         if (b == NONE) { return -EIO; }
         if (b == 0) {
             zero(mm.DIRECT + pa + i * bs, min_u(bs, len - i * bs));
@@ -693,7 +695,7 @@ pub fn read_file(m: usize, ino: u32, pa: usize, len: usize) i64 {
         // A run of consecutive blocks, whole ones, in one go.
         var run: usize = 1;
         while (i + run < nb && (i + run + 1) * bs <= len && run < 32) {
-            if (bmap(m, mut ib[..], i + run, false, 0, mut unused[..]) != b + run) { break; }
+            if (bmap(m, mut ib[..], first + i + run, false, 0, mut unused[..]) != b + run) { break; }
             run += 1;
         }
         if ((i + run) * bs <= len) {
@@ -711,79 +713,78 @@ pub fn read_file(m: usize, ino: u32, pa: usize, len: usize) i64 {
     return len as i64;
 }
 
-// Makes file ino's contents the len bytes at physical pa: blocks are
-// allocated as needed and the ones past the end freed. len, or -errno.
-// When a write fails, the file keeps its old length (or what was written,
-// if that is more) and its old blocks: only blocks newly taken past that
-// are given back. Blocks already overwritten in place stay overwritten.
-pub fn write_file(m: usize, ino: u32, pa: usize, len: usize) i64 {
+// Writes len bytes from physical memory at pa to file ino at byte pos (a
+// multiple of the block size), whole blocks: the last one's bytes past len
+// come from pa too. Blocks are allocated as needed, and counted in the
+// inode, whose size stays as it is: set_size, after, makes it right, and
+// frees what lies past it. len, or -errno.
+pub fn write_range(m: usize, ino: u32, pos: usize, pa: usize, len: usize) i64 {
     if (unsafe { m_ro[m] }) { return -EROFS; }
     let at = iget(m, ino as usize);
     if (at == 0) { return -EIO; }
-    if (fast_symlink(m, at)) { return -EINVAL; }
     var ib = [15]u32{};
     load_map(at, mut ib[..]);
-    let old_size = r32(at + 4) | (r32(at + 108) << 32);
     let (bs, spb, dev) = unsafe { (m_bs[m], m_spb[m], m_dev[m]) };
+    if (pos % bs != 0) { return -EINVAL; }
+    let first = pos / bs;
     let nb = (len + bs - 1) / bs;
     var added = [1]usize{};
-    var goal = ib[0] as usize;
+    var goal: usize = 0;
+    if (first > 0) { goal = bmap(m, mut ib[..], first - 1, false, 0, mut added[..]); }
+    if (goal == NONE) { goal = 0; }
+    if (goal != 0) { goal += 1; }
+    if (goal == 0) { goal = ib[0] as usize; }
     if (goal == 0) {                                        // the inode's group
         let d = gd(m, (ino as usize - 1) / unsafe { m_ipg[m] });
         if (d != 0) { goal = r32(d + 8); }
     }
     var err: i64 = 0;
-    var done: usize = 0;
     var i: usize = 0;
     while (i < nb) {
-        let b = bmap(m, mut ib[..], i, true, goal, mut added[..]);
+        let b = bmap(m, mut ib[..], first + i, true, goal, mut added[..]);
         if (b == NONE || b == 0) {
             err = -ENOSPC;
             break;
         }
         goal = b + 1;
         var run: usize = 1;
-        while (i + run < nb && (i + run + 1) * bs <= len && run < 32) {
-            let c = bmap(m, mut ib[..], i + run, true, goal, mut added[..]);
+        while (i + run < nb && run < 32) {
+            let c = bmap(m, mut ib[..], first + i + run, true, goal, mut added[..]);
             if (c == NONE || c == 0) { break; }
             goal = c + 1;
-            if (c != b + run) {                             // not next to it: its own run
-                break;
-            }
+            if (c != b + run) { break; }                    // not next to it: its own run
             run += 1;
         }
-        if ((i + run) * bs <= len) {
-            if (!blk.io(dev, (b * spb) as u64, run * spb, pa + i * bs, true)) {
-                err = -EIO;
-                break;
-            }
-        } else {
-            let page = mm.alloc_page();
-            if (page == 0) {
-                err = -ENOSPC;
-                break;
-            }
-            zero(mm.DIRECT + page, bs);
-            copy(mm.DIRECT + page, mm.DIRECT + pa + i * bs, len - i * bs);
-            let ok = blk.io(dev, (b * spb) as u64, spb, page, true);
-            mm.free_pages(page, 0);
-            if (!ok) {
-                err = -EIO;
-                break;
-            }
+        if (!blk.io(dev, (b * spb) as u64, run * spb, pa + i * bs, true)) {
+            err = -EIO;
+            break;
         }
         i += run;
-        done = min_u(i * bs, len);
     }
-    let size = if (err == 0) len else if (done > old_size) done else old_size;
-    let keep = (size + bs - 1) / bs;
-    let freed = truncate_blocks(m, mut ib[..], keep);
+    let at2 = iget(m, ino as usize);
+    if (at2 == 0) { return -EIO; }
+    store_map(at2, ib[..]);
+    w32(at2 + 28, r32(at2 + 28) + added[0] * spb);
+    if (!iput(m, ino as usize)) { return -EIO; }
+    return if (err != 0) err else len as i64;
+}
+
+// Makes file ino size bytes long, freeing its blocks past that (what lies
+// between its old end and size is a hole), and changed now: 0, or -errno.
+pub fn set_size(m: usize, ino: u32, size: usize) i64 {
+    if (unsafe { m_ro[m] }) { return -EROFS; }
+    let at = iget(m, ino as usize);
+    if (at == 0) { return -EIO; }
+    var ib = [15]u32{};
+    load_map(at, mut ib[..]);
+    let (bs, spb) = unsafe { (m_bs[m], m_spb[m]) };
+    let freed = truncate_blocks(m, mut ib[..], (size + bs - 1) / bs);
     let at2 = iget(m, ino as usize);
     if (at2 == 0) { return -EIO; }
     store_map(at2, ib[..]);
     w32(at2 + 4, size & 0xFFFFFFFF);
     w32(at2 + 108, size >> 32);
-    w32(at2 + 28, r32(at2 + 28) + (added[0] * spb) - (freed * spb));
+    w32(at2 + 28, r32(at2 + 28) - freed * spb);
     w32(at2 + 16, unsafe { now } as usize);
     w32(at2 + 12, unsafe { now } as usize);
     if (!iput(m, ino as usize)) { return -EIO; }
@@ -794,7 +795,7 @@ pub fn write_file(m: usize, ino: u32, pa: usize, len: usize) i64 {
             _ = sb_put(m);
         }
     }
-    return if (err != 0) err else len as i64;
+    return 0;
 }
 
 // A symbolic link's target into buf: its length, or -errno.
@@ -1084,7 +1085,8 @@ pub fn symlink(m: usize, dir: u32, name: []u8, target: []u8) i64 {
     let page = mm.alloc_page();
     if (page == 0) { return -ENOSPC; }
     for (k in 0..target.len()) { w8(mm.DIRECT + page + k, target[k] as usize); }
-    let w = write_file(m, ino as u32, page, target.len());
+    var w = write_range(m, ino as u32, 0, page, target.len());
+    if (w >= 0) { w = set_size(m, ino as u32, target.len()); }
     mm.free_pages(page, 0);
     return if (w < 0) w else r;
 }

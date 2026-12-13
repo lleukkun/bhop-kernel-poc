@@ -23,6 +23,7 @@ import "elf";
 import "vga";
 import "blk";
 import "ext2";
+import "pages";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -1111,16 +1112,25 @@ var node_path: [163840]u8;              // PATH_MAX bytes each
 var node_len: [1024]usize;
 var node_kind: [1024]u8;
 var node_parent: [1024]usize;
-var node_start: [1024]usize;            // a file's bytes, physical
+// A regular file's bytes are pages in node_map (the page cache), over a
+// source they come from when first read: the module it was booted with,
+// node_start to node_end, read in place; or its inode on a disk. The
+// first node_valid bytes of the source are the file's where node_map has
+// no page; past them the file reads as zeros. node_start is also a disk's
+// device (BLK) and the frame's address (FB).
+var node_start: [1024]usize;
 var node_end: [1024]usize;
+var node_map: [1024]usize;              // the root of the file's pages (pages/), or 0
+var node_bytes: [1024]usize;            // the file's size
+var node_valid: [1024]usize;
 var node_count: usize;
 var node_mode: [1024]u32;               // permission bits; 0: as its kind has them
-var node_block: [1024]usize;            // the order + 1 of the block a file written to owns; 0: none
 var node_gone: [1024]bool;              // removed while open: freed at the last close
 // Nodes of files on a mounted disk: found when a path is looked up, and
-// let go when the table is full and nothing uses them. A file's bytes are
-// in memory while it is open (node_loaded), and written back to the disk
-// when it is closed for the last time, synced, or unmounted.
+// let go when the table is full and nothing uses them. While a file is
+// open (node_loaded) its pages are read from the disk as they are first
+// used, and the changed ones written back when it is closed for the last
+// time, synced, or unmounted.
 var node_fs: [1024]u8;                  // the ext2 mount + 1; 0: in memory
 var node_ino: [1024]u32;
 var node_loaded: [1024]bool;
@@ -1285,7 +1295,9 @@ fn add_node(path: []u8, kind: u8, start: usize, end: usize) usize {
         node_parent[n] = parent;
         node_start[n] = start;
         node_end[n] = end;
-        node_block[n] = 0;
+        node_map[n] = 0;
+        node_bytes[n] = if (kind == REG) end - start else 0;
+        node_valid[n] = node_bytes[n];
         node_mode[n] = 0;
         node_gone[n] = false;
         node_fs[n] = 0;
@@ -1301,7 +1313,8 @@ fn node_size(n: usize) usize {
     let kind = unsafe { node_kind[n] };
     if (kind == BLK) { return (blk.size(unsafe { node_start[n] }) * 512) as usize; }
     if (unsafe { node_fs[n] != 0 } && (kind != REG || !unsafe { node_loaded[n] })) { return ext2.size(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }) as usize; }
-    return unsafe { if (kind == REG || kind == FB) node_end[n] - node_start[n] else 0 };
+    if (kind == REG) { return unsafe { node_bytes[n] }; }
+    return unsafe { if (kind == FB) node_end[n] - node_start[n] else 0 };
 }
 
 // Where the last part of a node's path begins.
@@ -2117,6 +2130,33 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
     return l;
 }
 
+// The ELF file at node into space (loaded), a position-independent one at
+// base: its headers from its first page, its segments' bytes through the
+// page cache.
+fn load_elf(node: usize, space: usize, base: usize) elf.Image {
+    var segs = [48]usize{};
+    let size = node_size(node);
+    let head = mm.alloc_page();
+    if (head == 0) {
+        let none = [1]u8{ 0 };
+        return elf.load(none[..0], 0, space, base, mut segs[..]);   // "not an ELF file"
+    }
+    let got = unsafe { file_read(node, 0, mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + head), mm.PAGE)) };
+    let have = if (got < 0) 0 else got as usize;
+    var img = unsafe { elf.load(raw_slice(int_to_ptr[u8](mm.DIRECT + head), have), size, space, base, mut segs[..]) };
+    mm.free_pages(head, 0);
+    if (img.err == 0) {
+        for (k in 0..img.segments) {
+            let r = unsafe { file_read(node, segs[3 * k], mut raw_slice_mut(int_to_ptr[u8](segs[3 * k + 1]), segs[3 * k + 2])) };
+            if (r < 0 || r as usize != segs[3 * k + 2]) {
+                img.err = 3;
+                break;
+            }
+        }
+    }
+    return img;
+}
+
 fn load_image(node: usize, text: []u8, starts: []usize, lens: []usize, argc: usize) Loaded {
     var l = Loaded{ err = 0, root = 0, entry = 0, sp = 0, brk = 0 };
     let space = mm.new_space();
@@ -2126,20 +2166,21 @@ fn load_image(node: usize, text: []u8, starts: []usize, lens: []usize, argc: usi
     }
     let before = unsafe { read_cr3() };
     unsafe { write_cr3(space); }
-    let (start, size) = unsafe { (node_start[node], node_end[node] - node_start[node]) };
-    let img = unsafe { elf.load(raw_slice(int_to_ptr[u8](mm.DIRECT + start), size), space, PIE_BASE) };
+    let img = load_elf(node, space, PIE_BASE);
     var base: usize = 0;
     var entry = img.entry;
     var err = img.err;
     if (err == 0 && img.interp_len > 0) {
-        let i = unsafe { find_node(raw_slice(int_to_ptr[u8](mm.DIRECT + start + img.interp_off), img.interp_len)) };
+        var path = [160]u8{};
+        let got = file_read(node, img.interp_off, mut path[..min_u(img.interp_len, 159)]);
+        let plen = if (got < 0) 0 else got as usize;
+        let i = find_node(path[..plen]);
         if (i == MAX_NODES || unsafe { node_kind[i] } != REG || load(i) < 0) {
-            unsafe { write_bytes(raw_slice(int_to_ptr[u8](mm.DIRECT + start + img.interp_off), img.interp_len), KERNEL); }
+            write_bytes(path[..plen], KERNEL);
             say(": no such interpreter\n");
             l.err = ENOENT;
         } else {
-            let interp = unsafe { elf.load(raw_slice(int_to_ptr[u8](mm.DIRECT + node_start[i]), node_end[i] - node_start[i]),
-                                           space, INTERP_BASE) };
+            let interp = load_elf(i, space, INTERP_BASE);
             unload(i);
             base = INTERP_BASE;
             entry = interp.entry;
@@ -2357,24 +2398,26 @@ fn interpreter(node: usize, text: []mut u8, starts: []mut usize, lens: []mut usi
     if (unsafe { node_kind[node] } != REG) { return 0; }
     let loaded = load(node);
     if (loaded < 0) { return loaded; }
-    let size = min_u(node_size(node), 255);
-    let at = unsafe { node_start[node] };
-    if (size < 3 || byte_at(at + 0) != 35 || byte_at(at + 1) != 33) { return 0; }
+    var head = [256]u8{};
+    let got = file_read(node, 0, mut head[..255]);
+    if (got < 0) { return got; }
+    let size = got as usize;
+    if (size < 3 || head[0] != 35 || head[1] != 33) { return 0; }
     var i: usize = 2;
-    while (i < size && (byte_at(at + i) == 32 || byte_at(at + i) == 9)) { i += 1; }
+    while (i < size && (head[i] == 32 || head[i] == 9)) { i += 1; }
     let a = i;
-    while (i < size && byte_at(at + i) != 32 && byte_at(at + i) != 9 && byte_at(at + i) != 10) { i += 1; }
+    while (i < size && head[i] != 32 && head[i] != 9 && head[i] != 10) { i += 1; }
     if (i == a) { return -ENOEXEC; }
-    for (k in a..i) { text[k - a] = byte_at(at + k); }
+    for (k in a..i) { text[k - a] = head[k]; }
     starts[0] = 0;
     lens[0] = i - a;
-    while (i < size && (byte_at(at + i) == 32 || byte_at(at + i) == 9)) { i += 1; }
+    while (i < size && (head[i] == 32 || head[i] == 9)) { i += 1; }
     let b = i;
-    while (i < size && byte_at(at + i) != 10) { i += 1; }
+    while (i < size && head[i] != 10) { i += 1; }
     var e = i;
-    while (e > b && (byte_at(at + e - 1) == 32 || byte_at(at + e - 1) == 9 || byte_at(at + e - 1) == 13)) { e -= 1; }
+    while (e > b && (head[e - 1] == 32 || head[e - 1] == 9 || head[e - 1] == 13)) { e -= 1; }
     if (e == b) { return 1; }
-    for (k in b..e) { text[lens[0] + k - b] = byte_at(at + k); }
+    for (k in b..e) { text[lens[0] + k - b] = head[k]; }
     starts[1] = lens[0];
     lens[1] = e - b;
     return 2;
@@ -3567,13 +3610,9 @@ fn sys_pread(fd: usize, buf: usize, len: usize, pos: usize) i64 {
     if (kind != REG) { return -ESPIPE; }
     if (!user_ok(buf, len, true)) { return -EFAULT; }
     let n = node_of(fd);
-    let size = node_size(n);
-    if (pos >= size) { return 0; }
-    let count = min_u(len, size - pos);
-    unsafe {
-        copy_bytes(mut raw_slice_mut(int_to_ptr[u8](buf), count), raw_slice(int_to_ptr[u8](mm.DIRECT + node_start[n] + pos), count));
-    }
-    return count as i64;
+    let e = load(n);
+    if (e < 0) { return e; }
+    return unsafe { file_read(n, pos, mut raw_slice_mut(int_to_ptr[u8](buf), len)) };
 }
 
 fn copy_bytes(dst: []mut u8, src: []u8) {
@@ -4028,15 +4067,8 @@ fn sys_openat(dirfd: usize, path: usize, flags: usize, mode: usize) i64 {
     if (kind == REG && unsafe { node_fs[node] } != 0) {
         let m = unsafe { node_fs[node] } as usize - 1;
         if (writing && ext2.read_only(m)) { return -EROFS; }
-        if (writing && (flags & O_TRUNC) != 0 && !unsafe { node_loaded[node] }) {
-            unsafe {                                        // what it had doesn't matter
-                node_dirty[node] = ext2.size(m, node_ino[node]) > 0;
-                node_loaded[node] = true;
-            }
-        } else {
-            let e = load(node);
-            if (e < 0) { return e; }
-        }
+        let e = load(node);
+        if (e < 0) { return e; }
     }
     if (writing && kind == REG && (flags & O_TRUNC) != 0) {
         let t = truncate_node(node, 0);
@@ -4049,12 +4081,9 @@ fn sys_openat(dirfd: usize, path: usize, flags: usize, mode: usize) i64 {
 
 // ---- files in memory ----------------------------------------------------------------
 
-// Every file can be written, created, renamed and removed, in memory: a
-// file written to gets a block of its own from the page allocator (the
-// first write copies a module's bytes into it), twice as big each time it
-// runs out, up to 4 MiB. A file removed while open lives on until it is
-// closed, as on Linux.
-let MAX_FILE_ORDER: usize = 10;
+// Every file can be written, created, renamed and removed, in memory, in
+// pages of the page cache (below). A file removed while open lives on until
+// it is closed, as on Linux.
 let AT_REMOVEDIR: usize = 0x200;
 let ENOTEMPTY: i64 = 39;
 let EFBIG: i64 = 27;
@@ -4069,8 +4098,10 @@ fn node_open(n: usize) bool {
 
 fn free_node(n: usize) {
     unsafe {
-        if (node_block[n] != 0) { mm.free_pages(node_start[n], node_block[n] - 1); }
-        node_block[n] = 0;
+        pages.free_all(node_map[n]);
+        node_map[n] = 0;
+        node_bytes[n] = 0;
+        node_valid[n] = 0;
         node_kind[n] = 0;
         node_len[n] = 0;
         node_parent[n] = NONE;
@@ -4085,52 +4116,217 @@ fn free_node(n: usize) {
     }
 }
 
+// ---- the page cache ------------------------------------------------------------------
+
+let NO_PAGE: usize = 1;                 // file_page: it could not be read
+
+fn max_bytes() usize { return pages.max() * mm.PAGE; }
+
+// Gives file n a page of its own at idx, with its bytes from the source
+// (zeros past node_valid): its physical address, or 0.
+fn fill_page(n: usize, idx: usize) usize {
+    unsafe {
+        if (node_map[n] == 0) {
+            node_map[n] = pages.new();
+            if (node_map[n] == 0) { return 0; }
+        }
+        let pa = mm.alloc_page();
+        if (pa == 0) { return 0; }
+        let pos = idx * mm.PAGE;
+        if (pos < node_valid[n]) {
+            let len = min_u(mm.PAGE, node_valid[n] - pos);
+            if (node_fs[n] != 0) {
+                if (ext2.read_range(node_fs[n] as usize - 1, node_ino[n], pos, pa, len) < 0) {
+                    mm.free_pages(pa, 0);
+                    return 0;
+                }
+            } else {
+                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + pa), len),
+                           raw_slice(int_to_ptr[u8](mm.DIRECT + node_start[n] + pos), len));
+            }
+        }
+        if (!pages.set(node_map[n], idx, pa)) {
+            mm.free_pages(pa, 0);
+            return 0;
+        }
+        return pa;
+    }
+}
+
+// Page idx of file n, to read: the physical address of its bytes; 0 for a
+// page of zeros, or NO_PAGE. A module's page is read in place, unless the
+// file now ends past what it has of the module there.
+fn file_page(n: usize, idx: usize) usize {
+    unsafe {
+        let e = pages.get(node_map[n], idx);
+        if (e != 0) { return pages.frame(e); }
+        let pos = idx * mm.PAGE;
+        if (pos >= node_valid[n]) { return 0; }
+        if (node_fs[n] == 0 && (pos + mm.PAGE <= node_valid[n] || node_bytes[n] <= node_valid[n])) {
+            return node_start[n] + pos;
+        }
+        let pa = fill_page(n, idx);
+        return if (pa == 0) NO_PAGE else pa;
+    }
+}
+
+// Page idx of file n, to write: its own page, marked changed: its
+// physical address, or 0.
+fn own_page(n: usize, idx: usize) usize {
+    unsafe {
+        let e = pages.get(node_map[n], idx);
+        var pa = pages.frame(e);
+        if (e == 0) {
+            pa = fill_page(n, idx);
+            if (pa == 0) { return 0; }
+        }
+        _ = pages.set(node_map[n], idx, pa | pages.DIRTY);
+        return pa;
+    }
+}
+
+// count bytes of file n from pos into dst: how many, or -errno.
+fn file_read(n: usize, pos: usize, dst: []mut u8) i64 {
+    let size = unsafe { node_bytes[n] };
+    if (pos >= size) { return 0; }
+    let count = min_u(dst.len(), size - pos);
+    var done: usize = 0;
+    while (done < count) {
+        let at = pos + done;
+        let off = at % mm.PAGE;
+        let len = min_u(mm.PAGE - off, count - done);
+        let pa = file_page(n, at / mm.PAGE);
+        if (pa == NO_PAGE) { return if (done > 0) done as i64 else -EIO; }
+        if (pa == 0) {
+            for (k in 0..len) { dst[done + k] = 0; }
+        } else {
+            unsafe { copy_bytes(mut dst[done..done + len], raw_slice(int_to_ptr[u8](mm.DIRECT + pa + off), len)); }
+        }
+        done += len;
+    }
+    return count as i64;
+}
+
+// src into file n at pos, the file growing as needed: how many bytes, or
+// -errno.
+fn file_write(n: usize, pos: usize, src: []u8) i64 {
+    if (src.len() == 0) { return 0; }
+    if (pos >= max_bytes()) { return -EFBIG; }
+    let count = min_u(src.len(), max_bytes() - pos);
+    var done: usize = 0;
+    while (done < count) {
+        let at = pos + done;
+        let off = at % mm.PAGE;
+        let len = min_u(mm.PAGE - off, count - done);
+        let pa = own_page(n, at / mm.PAGE);
+        if (pa == 0) { break; }
+        unsafe { copy_bytes(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + pa + off), len), src[done..done + len]); }
+        done += len;
+        unsafe { if (at + len > node_bytes[n]) { node_bytes[n] = at + len; } }
+    }
+    if (done == 0) { return -ENOSPC; }
+    return done as i64;
+}
+
+// Makes file n len bytes long: 0, or -errno. Past its end, the last page
+// is kept zero, and the source no longer counts.
+fn file_truncate(n: usize, len: usize) i64 {
+    if (len > max_bytes()) { return -EFBIG; }
+    unsafe {
+        if (len < node_bytes[n]) {
+            node_valid[n] = min_u(node_valid[n], len);
+            let off = len % mm.PAGE;
+            if (off != 0) {
+                let e = pages.get(node_map[n], len / mm.PAGE);
+                // A disk file's last page goes back whole: the block past
+                // the end must not keep what it had.
+                let pa = if (e == 0 && node_fs[n] != 0) own_page(n, len / mm.PAGE) else pages.frame(e);
+                if (pa != 0) {
+                    mm.zero(pa + off, mm.PAGE - off);
+                    if (node_fs[n] != 0) { _ = pages.set(node_map[n], len / mm.PAGE, pa | pages.DIRTY); }
+                }
+            }
+            pages.free_from(node_map[n], (len + mm.PAGE - 1) / mm.PAGE);
+        }
+        node_bytes[n] = len;
+    }
+    return 0;
+}
+
 // ---- files on disks --------------------------------------------------------------
 
-// A disk file's bytes into memory, unless they are there: 0, or -errno.
+// Makes a disk file ready to be used: its size known, its pages to be read
+// as they are needed. 0, or -errno.
 fn load(n: usize) i64 {
     unsafe {
         if (node_fs[n] == 0 || node_kind[n] != REG || node_loaded[n]) { return 0; }
-        let m = node_fs[n] as usize - 1;
-        let size = ext2.size(m, node_ino[n]) as usize;
-        if (size > (mm.PAGE << MAX_FILE_ORDER)) { return -EFBIG; }
-        if (size > 0) {
-            if (!make_room(n, size)) { return -ENOMEM; }
-            let r = ext2.read_file(m, node_ino[n], node_start[n], size);
-            if (r < 0) {
-                mm.free_pages(node_start[n], node_block[n] - 1);
-                node_block[n] = 0;
-                node_start[n] = 0;
-                node_end[n] = 0;
-                return r;
-            }
-        }
-        node_end[n] = node_start[n] + size;
+        let size = ext2.size(node_fs[n] as usize - 1, node_ino[n]) as usize;
+        if (size > max_bytes()) { return -EFBIG; }
+        node_bytes[n] = size;
+        node_valid[n] = size;
         node_loaded[n] = true;
     }
     return 0;
 }
 
-// Lets a disk file's bytes go from memory when nothing has it open and
-// they are on the disk.
+// Lets a disk file's pages go when nothing has it open and they are on
+// the disk.
 fn unload(n: usize) {
     unsafe {
         if (node_fs[n] == 0 || !node_loaded[n] || node_dirty[n] || node_open(n)) { return; }
-        if (node_block[n] != 0) { mm.free_pages(node_start[n], node_block[n] - 1); }
-        node_block[n] = 0;
-        node_start[n] = 0;
-        node_end[n] = 0;
+        pages.free_all(node_map[n]);
+        node_map[n] = 0;
+        node_bytes[n] = 0;
+        node_valid[n] = 0;
         node_loaded[n] = false;
     }
 }
 
-// Writes a changed disk file back: 0, or -errno.
+// Writes a changed disk file back: its changed pages, the pages past what
+// is left of the disk's bytes as zeros where the disk has blocks, then its
+// size. When a write fails the file keeps its size on the disk, and its
+// pages stay changed. 0, or -errno.
 fn flush(n: usize) i64 {
     unsafe {
-        if (node_fs[n] == 0 || !node_dirty[n] || node_gone[n]) { return 0; }
+        if (node_fs[n] == 0 || !node_dirty[n] || node_gone[n] || !node_loaded[n]) { return 0; }
+        let (m, ino, map, size) = (node_fs[n] as usize - 1, node_ino[n], node_map[n], node_bytes[n]);
+        let old = ext2.size(m, ino) as usize;
+        let kept = (node_valid[n] + mm.PAGE - 1) / mm.PAGE;  // pages whose disk bytes still count
+        var zeros: usize = 0;
+        var err: i64 = 0;
+        for (idx in 0..(size + mm.PAGE - 1) / mm.PAGE) {
+            let pos = idx * mm.PAGE;
+            let e = pages.get(map, idx);
+            var pa: usize = 0;
+            if (e != 0 && (e & pages.DIRTY) != 0) {
+                pa = pages.frame(e);
+            } else if (e == 0 && idx >= kept && pos < old) {
+                if (zeros == 0) { zeros = mm.alloc_page(); }
+                pa = zeros;
+                if (pa == 0) {
+                    err = -ENOMEM;
+                    break;
+                }
+            }
+            if (pa == 0) { continue; }
+            let r = ext2.write_range(m, ino, pos, pa, min_u(mm.PAGE, size - pos));
+            if (r < 0) {
+                err = r;
+                break;
+            }
+        }
+        if (zeros != 0) { mm.free_pages(zeros, 0); }
+        let r = ext2.set_size(m, ino, if (err == 0) size else old);
+        if (err != 0) { return err; }
+        if (r < 0) { return r; }
+        var idx = pages.next(map, 0, true);
+        while (idx < pages.max()) {
+            _ = pages.set(map, idx, pages.frame(pages.get(map, idx)));
+            idx = pages.next(map, idx + 1, true);
+        }
+        node_valid[n] = size;
         node_dirty[n] = false;
-        let r = ext2.write_file(node_fs[n] as usize - 1, node_ino[n], node_start[n], node_end[n] - node_start[n]);
-        return if (r < 0) r else 0;
+        return 0;
     }
 }
 
@@ -4170,44 +4366,15 @@ fn read_only_node(n: usize) bool {
     return unsafe { node_fs[n] != 0 } && ext2.read_only(unsafe { node_fs[n] } as usize - 1);
 }
 
-// Room in node n's own block for size bytes, keeping what it has up to
-// that size: whether there is.
-fn make_room(n: usize, size: usize) bool {
-    var order: usize = 0;
-    while ((mm.PAGE << order) < size) { order += 1; }
-    unsafe {
-        if (node_block[n] != 0 && order <= node_block[n] - 1) { return true; }
-        if (order > MAX_FILE_ORDER) { return false; }
-        if (node_block[n] != 0) { order = max_u(order, node_block[n]); }   // twice as big at least
-        let pa = mm.alloc_pages(order);
-        if (pa == 0) { return false; }
-        let old = min_u(node_end[n] - node_start[n], size);  // truncating: no more than fits
-        let (to, from) = (mm.DIRECT + pa, mm.DIRECT + node_start[n]);
-        for (k in 0..old) { *int_to_ptr[u8](to + k) = *int_to_ptr[u8](from + k); }
-        if (node_block[n] != 0) { mm.free_pages(node_start[n], node_block[n] - 1); }
-        node_start[n] = pa;
-        node_end[n] = pa + old;
-        node_block[n] = order + 1;
-    }
-    return true;
-}
-
 // Writes len bytes from the program's buf at pos in file n: how many, or
 // -errno.
 fn write_node(n: usize, pos: usize, buf: usize, len: usize) i64 {
     if (len == 0) { return 0; }
     if (read_only_node(n)) { return -EROFS; }
+    let e = load(n);
+    if (e < 0) { return e; }
     dirty(n);
-    let size = node_size(n);
-    let end = pos + len;
-    if (!make_room(n, max_u(end, size))) { return if (end > (mm.PAGE << MAX_FILE_ORDER)) -EFBIG else -ENOSPC; }
-    unsafe {
-        let at = mm.DIRECT + node_start[n];
-        for (k in size..pos) { *int_to_ptr[u8](at + k) = 0; }   // a hole: zeros
-        copy_bytes(mut raw_slice_mut(int_to_ptr[u8](at + pos), len), raw_slice(int_to_ptr[u8](buf), len));
-        if (end > size) { node_end[n] = node_start[n] + end; }
-    }
-    return len as i64;
+    return unsafe { file_write(n, pos, raw_slice(int_to_ptr[u8](buf), len)) };
 }
 
 fn truncate_node(n: usize, len: usize) i64 {
@@ -4215,16 +4382,9 @@ fn truncate_node(n: usize, len: usize) i64 {
     if (read_only_node(n)) { return -EROFS; }
     let e = load(n);
     if (e < 0) { return e; }
-    let size = node_size(n);
-    if (len != size) { dirty(n); }
-    if (len == size) { return 0; }
-    if (!make_room(n, len)) { return -EFBIG; }
-    unsafe {
-        let at = mm.DIRECT + node_start[n];
-        for (k in size..len) { *int_to_ptr[u8](at + k) = 0; }
-        node_end[n] = node_start[n] + len;
-    }
-    return 0;
+    if (len == node_size(n)) { return 0; }
+    dirty(n);
+    return file_truncate(n, len);
 }
 
 // The path a program names, absolute, into buf: its length, or -errno.
@@ -4841,11 +5001,8 @@ fn proc_text(n: usize) {
             }
         }
     }
-    if (!make_room(n, len)) { return; }
-    unsafe {
-        for (k in 0..len) { *int_to_ptr[u8](mm.DIRECT + node_start[n] + k) = text[k]; }
-        node_end[n] = node_start[n] + len;
-    }
+    _ = file_truncate(n, 0);
+    _ = file_write(n, 0, text[..len]);
 }
 
 fn sys_chdir(path: usize) i64 {
@@ -5231,12 +5388,10 @@ fn sys_mmap(addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: 
             return -ENOMEM;
         }
         if (kind == REG) {
-            let n = node_of(fd);
-            let file_len = node_size(n);
-            if (off < file_len) {
-                let count = min_u(len, file_len - off);
-                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](at), count),
-                           raw_slice(int_to_ptr[u8](mm.DIRECT + node_start[n] + off), count));
+            let r = file_read(node_of(fd), off, mut raw_slice_mut(int_to_ptr[u8](at), len));
+            if (r < 0) {
+                mm.unmap(root(), at, at + size);
+                return r;
             }
         }
     }

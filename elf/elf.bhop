@@ -2,7 +2,9 @@
 // with: argc, argv, envp and the auxiliary vector.
 //
 // Both run with the new program's page tables loaded (write_cr3(root)), so
-// they write straight to its addresses once the pages are mapped.
+// they write straight to its addresses once the pages are mapped. load
+// reads only the headers, from the start of the file; the caller copies
+// the segments' bytes from the file to where load says they go.
 
 import "mm";
 
@@ -16,7 +18,10 @@ pub struct Image {
     pub end: usize;             // the end of the highest segment
     pub interp_off: usize;      // PT_INTERP: the interpreter's path in the file
     pub interp_len: usize;
+    pub segments: usize;        // PT_LOAD segments, in load's segs
 }
+
+pub let MAX_SEGMENTS: usize = 16;
 
 pub fn error_text(err: usize) str {
     return match (err) {
@@ -39,7 +44,7 @@ fn rd(f: []u8, off: usize, n: usize) usize {
 }
 
 fn failed(err: usize) Image {
-    return Image{ err = err, entry = 0, phdr = 0, phnum = 0, phent = 0, bias = 0, end = 0, interp_off = 0, interp_len = 0 };
+    return Image{ err = err, entry = 0, phdr = 0, phnum = 0, phent = 0, bias = 0, end = 0, interp_off = 0, interp_len = 0, segments = 0 };
 }
 
 fn copy_out(dst: []mut u8, src: []u8) {
@@ -50,9 +55,12 @@ fn zero_out(dst: []mut u8) {
     for (i in 0..dst.len()) { dst[i] = 0; }
 }
 
-// Maps and fills the PT_LOAD segments of f into root (the loaded page
-// tables), a position-independent file at base.
-pub fn load(f: []u8, root: usize, base: usize) Image {
+// Maps the PT_LOAD segments of a file of size bytes that starts with f
+// (its program headers among them) into root, the loaded page tables, a
+// position-independent file at base, and zeroes what of each lies past its
+// bytes in the file. Segment k's bytes in the file, from segs[3k] on,
+// segs[3k + 2] of them, go to segs[3k + 1].
+pub fn load(f: []u8, size: usize, root: usize, base: usize, segs: []mut usize) Image {
     if (f.len() < 64 || f[0] != 0x7F || f[1] != 0x45 || f[2] != 0x4C || f[3] != 0x46) { return failed(1); }
     let kind = rd(f, 16, 2);
     if (f[4] != 2 || f[5] != 1 || rd(f, 18, 2) != 62 || (kind != 2 && kind != 3)) { return failed(2); }
@@ -62,7 +70,7 @@ pub fn load(f: []u8, root: usize, base: usize) Image {
     if (phent < 56 || phnum > 64 || phoff > f.len() || phnum * phent > f.len() - phoff) { return failed(3); }
     let bias = if (kind == 3) base else 0;
     var img = Image{ err = 0, entry = rd(f, 24, 8) + bias, phdr = 0, phnum = phnum, phent = phent,
-                     bias = bias, end = 0, interp_off = 0, interp_len = 0 };
+                     bias = bias, end = 0, interp_off = 0, interp_len = 0, segments = 0 };
     for (i in 0..phnum) {
         let h = phoff + i * phent;
         let kind = rd(f, h, 4);
@@ -72,13 +80,14 @@ pub fn load(f: []u8, root: usize, base: usize) Image {
         let filesz = rd(f, h + 32, 8);
         let memsz = rd(f, h + 40, 8);
         if (kind == 3) {                                    // PT_INTERP
-            if (off > f.len() || filesz > f.len() - off || filesz == 0) { return failed(3); }
+            if (off > size || filesz > size - off || filesz == 0) { return failed(3); }
             img.interp_off = off;
             img.interp_len = filesz - 1;                    // without its NUL
         } else if (kind == 6) {                             // PT_PHDR
             img.phdr = va;
         } else if (kind == 1) {                             // PT_LOAD
-            if (off > f.len() || filesz > f.len() - off || filesz > memsz) { return failed(3); }
+            if (off > size || filesz > size - off || filesz > memsz) { return failed(3); }
+            if (img.segments == segs.len() / 3) { return failed(3); }
             if (va >= mm.USER_END || memsz > mm.USER_END - va || va < mm.PAGE) { return failed(4); }
             var pte = mm.USER;
             if ((flags & 2) != 0) { pte |= mm.WRITABLE; }
@@ -97,12 +106,16 @@ pub fn load(f: []u8, root: usize, base: usize) Image {
                 page += mm.PAGE;
             }
             unsafe {
-                copy_out(mut raw_slice_mut(int_to_ptr[u8](va), filesz), f[off..off + filesz]);
-                // The rest is zero; the page it ends in may hold another segment's data before it.
+                // The rest is zero; the page it ends in may hold another
+                // segment's bytes before it, copied after this.
                 let tail = va + filesz;
                 let stop = min_u(va + memsz, (tail + mm.PAGE - 1) & ~(mm.PAGE - 1));
                 zero_out(mut raw_slice_mut(int_to_ptr[u8](tail), stop - tail));
             }
+            segs[3 * img.segments] = off;
+            segs[3 * img.segments + 1] = va;
+            segs[3 * img.segments + 2] = filesz;
+            img.segments += 1;
             if (img.phdr == 0 && phoff >= off && phoff + phnum * phent <= off + filesz) {
                 img.phdr = va + (phoff - off);
             }
