@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory() as tmp:
     qemu = subprocess.Popen([
         'qemu-system-x86_64', '-accel', 'kvm', '-accel', 'tcg', '-cpu', 'max', '-m', '512',
         '-kernel', os.path.join(here, 'build', 'os.bin'), '-initrd', modules,
-        '-display', 'none', '-no-reboot',
+        '-display', 'none', '-no-reboot', '-nic', 'none',
         '-chardev', f'socket,id=ser,path={serial_path},server=on,wait=off', '-serial', 'chardev:ser',
         '-monitor', f'unix:{monitor_path},server=on,wait=off'])
     try:

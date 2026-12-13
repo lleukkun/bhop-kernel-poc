@@ -1,0 +1,1749 @@
+// The network: IPv4 over Ethernet and over the loopback, with ARP, ICMP
+// echo, UDP and TCP, and a DHCP client that configures the Ethernet
+// interface. Sockets here are numbered 0..MAX; the kernel makes them the
+// files programs have, and moves frames between this and the card: it
+// gives each frame received to input, sends what this hands it through
+// net_transmit, and calls poll often (after a system call on a socket,
+// and at each tick of the clock), for the loopback's packets and the
+// timers. Nothing here knows the machine or the card.
+//
+// Addresses and ports are kept as numbers in the host's order (10.0.2.15
+// is 0x0A00020F); packets are built and read big-endian byte by byte.
+//
+// TCP here: the handshake both ways, data both ways in rings of 64 KiB,
+// the window the receiver has room for (no window scaling), segments of
+// the path's MSS, retransmission from the first unacknowledged byte when
+// the timer (RTT-measured, doubling) runs out or at three duplicate
+// ACKs, window probes, both ways of closing, TIME_WAIT (short, at 2
+// seconds), and resets. Segments out of order are dropped and sent again
+// by the peer. There is no congestion control: the links here are a
+// QEMU's user network and the loopback.
+
+import "mm";
+import "clock";
+
+extern fn net_transmit(frame: u64, len: u64) bool;  // the kernel's: a frame to the card
+extern fn net_wake();                               // the kernel's: something a program waits for happened
+extern fn net_configured();                         // the kernel's: DHCP gave the interface its address
+
+pub let MAX: usize = 256;               // sockets
+pub let TCP: u8 = 1;
+pub let UDP: u8 = 2;
+
+// Linux's numbers, as the system calls return them (negated).
+pub let EAGAIN: i64 = 11;
+pub let ENOMEM: i64 = 12;
+pub let EINVAL: i64 = 22;
+pub let EPIPE: i64 = 32;
+pub let EOPNOTSUPP: i64 = 95;
+pub let EDESTADDRREQ: i64 = 89;
+pub let EMSGSIZE: i64 = 90;
+pub let EADDRINUSE: i64 = 98;
+pub let EADDRNOTAVAIL: i64 = 99;
+pub let ENETUNREACH: i64 = 101;
+pub let ECONNRESET: i64 = 104;
+pub let EISCONN: i64 = 106;
+pub let ENOTCONN: i64 = 107;
+pub let ETIMEDOUT: i64 = 110;
+pub let ECONNREFUSED: i64 = 111;
+pub let EALREADY: i64 = 114;
+pub let EINPROGRESS: i64 = 115;
+
+pub let POLLIN: u32 = 1;
+pub let POLLOUT: u32 = 4;
+pub let POLLERR: u32 = 8;
+pub let POLLHUP: u32 = 16;
+pub let POLLRDHUP: u32 = 0x2000;
+
+pub let LOOPBACK: usize = 0x7F000001;   // 127.0.0.1
+
+let NONE: usize = 0xFFFFFFFFFFFFFFFF;
+let MASK32: usize = 0xFFFFFFFF;
+let MS: u64 = 1000000;
+
+// TCP's states.
+let CLOSED: u8 = 0;
+let LISTEN: u8 = 1;
+let SYN_SENT: u8 = 2;
+let SYN_RCVD: u8 = 3;
+let ESTABLISHED: u8 = 4;
+let FIN_WAIT1: u8 = 5;
+let FIN_WAIT2: u8 = 6;
+let CLOSING: u8 = 7;
+let TIME_WAIT: u8 = 8;
+let CLOSE_WAIT: u8 = 9;
+let LAST_ACK: u8 = 10;
+
+let F_FIN: usize = 0x01;
+let F_SYN: usize = 0x02;
+let F_RST: usize = 0x04;
+let F_PSH: usize = 0x08;
+let F_ACK: usize = 0x10;
+
+let RING: usize = 65536;                // each socket's buffers
+let ETH_MTU: usize = 1500;
+let LO_MTU: usize = 16424;              // the loopback's: segments of 16 KiB
+let OUT_SIZE: usize = 32768;            // where packets are built: the longest with its headers
+let LOQ_SIZE: usize = 262144;           // the loopback's packets in flight, a ring
+let PENDING: usize = 8;                 // frames waiting for ARP's answer
+let ARP_SIZE: usize = 32;
+let TIME_WAIT_NS: u64 = 2000000000;
+let FIN_WAIT2_NS: u64 = 30000000000;
+let RTO_MIN: u64 = 200000000;
+let RTO_MAX: u64 = 60000000000;
+let RTO_FIRST: u64 = 1000000000;
+
+fn min_u(a: usize, b: usize) usize { return if (a < b) a else b; }
+fn max_u(a: usize, b: usize) usize { return if (a > b) a else b; }
+
+// ---- bytes ------------------------------------------------------------------------
+
+fn g8(a: usize) usize { unsafe { return *int_to_ptr[u8](a) as usize; } }
+fn g16(a: usize) usize { return (g8(a) << 8) | g8(a + 1); }
+fn g32(a: usize) usize { return (g16(a) << 16) | g16(a + 2); }
+fn p8(a: usize, v: usize) { unsafe { *int_to_ptr[u8](a) = (v & 0xFF) as u8; } }
+fn p16(a: usize, v: usize) {
+    p8(a, v >> 8);
+    p8(a + 1, v);
+}
+fn p32(a: usize, v: usize) {
+    p16(a, (v >> 16) & 0xFFFF);
+    p16(a + 2, v & 0xFFFF);
+}
+fn copy(dst: usize, src: usize, n: usize) {
+    unsafe { for (k in 0..n) { *int_to_ptr[u8](dst + k) = *int_to_ptr[u8](src + k); } }
+}
+fn fill(dst: usize, v: usize, n: usize) { for (k in 0..n) { p8(dst + k, v); } }
+
+// The ones' complement sum of n bytes at a, added to s.
+fn sum(a: usize, n: usize, s: usize) usize {
+    var t = s;
+    var k: usize = 0;
+    while (k + 1 < n) {
+        t += g16(a + k);
+        k += 2;
+    }
+    if (k < n) { t += g8(a + k) << 8; }
+    return t;
+}
+
+fn fold(s: usize) usize {
+    var t = s;
+    while ((t >> 16) != 0) { t = (t & 0xFFFF) + (t >> 16); }
+    return (~t) & 0xFFFF;
+}
+
+// The sum of TCP's and UDP's pseudo-header.
+fn pseudo(src: usize, dst: usize, proto: usize, len: usize) usize {
+    return (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + proto + len;
+}
+
+// Sequence numbers, modulo 2^32.
+fn seq_add(a: usize, n: usize) usize { return (a + n) & MASK32; }
+fn seq_sub(a: usize, b: usize) usize { return (a + 0x100000000 - b) & MASK32; }
+fn seq_lt(a: usize, b: usize) bool { return a != b && seq_sub(a, b) >= 0x80000000; }
+fn seq_le(a: usize, b: usize) bool { return a == b || seq_lt(a, b); }
+fn seq_gt(a: usize, b: usize) bool { return seq_lt(b, a); }
+
+// ---- the interfaces ---------------------------------------------------------------
+
+var started: bool;
+var eth: bool;                          // there is a card
+var my_mac: [6]u8;
+var my_ip: usize;                       // 0 until DHCP gives it
+var my_mask: usize;
+var my_gw: usize;
+var my_dns: usize;
+var out: usize;                         // kernel address: packets are built here, IP's header at out + 14
+var inbuf: usize;                       // a loopback packet, taken out of the ring to be read
+var loq: usize;                         // the loopback's ring of packets: 4 bytes of length, the packet, to 4 bytes
+var loq_head: usize;
+var loq_len: usize;
+var pq: usize;                          // PENDING frames of 2 KiB waiting for ARP
+var pq_ip: [8]usize;                    // the address they wait for: 0 a free slot
+var pq_len: [8]usize;
+var pq_at: [8]u64;
+var arp_ip: [32]usize;
+var arp_mac: [192]u8;
+var arp_at: [32]u64;
+var arp_asked: [32]u64;                 // when a request for arp_ip[k] was last sent, for one at a time
+var now_ns: u64;
+var ticked: u64;                        // when the timers last ran
+var woke: bool;                         // something a program may wait for happened
+var counter: usize;                     // for the initial sequence numbers and the order of connections
+var next_port: usize;
+var ip_id: usize;
+var packets_in: u64;
+var packets_out: u64;
+
+fn order_of(bytes: usize) usize {
+    var o: usize = 0;
+    while ((mm.PAGE << o) < bytes) { o += 1; }
+    return o;
+}
+
+fn alloc(bytes: usize) usize {
+    let pa = mm.alloc_pages(order_of(bytes));
+    return if (pa == 0) 0 else mm.DIRECT + pa;
+}
+
+// Starts the network, with the card's address if there is a card (mac
+// 0 if not): whether there was memory for it.
+pub fn init(has_card: bool, m0: u8, m1: u8, m2: u8, m3: u8, m4: u8, m5: u8) bool {
+    let o = alloc(OUT_SIZE);
+    let ib = alloc(OUT_SIZE);
+    let q = alloc(LOQ_SIZE);
+    let p = alloc(2048 * PENDING);
+    if (o == 0 || ib == 0 || q == 0 || p == 0) { return false; }
+    unsafe {
+        out = o;
+        inbuf = ib;
+        loq = q;
+        pq = p;
+        eth = has_card;
+        my_mac = [6]u8{ m0, m1, m2, m3, m4, m5 };
+        now_ns = clock.ns();
+        counter = (clock.ticks() as usize) & 0xFFFFFF;
+        next_port = 49152 + (counter % 16000);
+        started = true;
+    }
+    if (has_card) { dhcp_start(); }
+    return true;
+}
+
+pub fn address() (usize, usize, usize, usize) { return unsafe { (my_ip, my_mask, my_gw, my_dns) }; }
+pub fn counts() (u64, u64) { return unsafe { (packets_in, packets_out) }; }
+
+fn is_local(ip: usize) bool {
+    return (ip >> 24) == 127 || (ip == unsafe { my_ip } && ip != 0);
+}
+
+// Whether ip is an address of this machine to bind to (0: any).
+pub fn bindable(ip: usize) bool { return ip == 0 || is_local(ip); }
+
+// The address packets to dst go from, or 0 if there's no way there.
+fn source_for(dst: usize) usize {
+    if ((dst >> 24) == 127) { return LOOPBACK; }
+    if (unsafe { my_ip } == 0) { return 0; }
+    return unsafe { my_ip };
+}
+
+fn mtu_for(dst: usize) usize { return if (is_local(dst)) LO_MTU else ETH_MTU; }
+
+// ---- sending ----------------------------------------------------------------------
+
+// Sends the IP packet whose payload, len bytes of protocol proto, is at
+// out + 34: its header put before it, and the Ethernet header before
+// that (or into the loopback's ring). False if it couldn't go.
+fn ip_send(src: usize, dst: usize, proto: usize, len: usize) bool {
+    let h = unsafe { out } + 14;
+    let total = 20 + len;
+    p8(h, 0x45);
+    p8(h + 1, 0);
+    p16(h + 2, total);
+    unsafe { ip_id = (ip_id + 1) & 0xFFFF; }
+    p16(h + 4, unsafe { ip_id });
+    p16(h + 6, 0x4000);                                     // don't fragment
+    p8(h + 8, 64);
+    p8(h + 9, proto);
+    p16(h + 10, 0);
+    p32(h + 12, src);
+    p32(h + 16, dst);
+    p16(h + 10, fold(sum(h, 20, 0)));
+    unsafe { packets_out += 1; }
+    if (is_local(dst)) { return loq_put(h, total); }
+    if (!unsafe { eth }) { return false; }
+    let f = unsafe { out };
+    p16(f + 12, 0x0800);
+    for (k in 0..(6 as usize)) { p8(f + 6 + k, unsafe { my_mac[k] } as usize); }
+    if (dst == 0xFFFFFFFF) {
+        fill(f, 0xFF, 6);
+        return transmit(f, 14 + total);
+    }
+    let mask = unsafe { my_mask };
+    let hop = if (mask != 0 && (dst & mask) == (unsafe { my_ip } & mask)) dst else unsafe { my_gw };
+    if (hop == 0) { return false; }
+    let a = arp_find(hop);
+    if (a != NONE) {
+        for (k in 0..(6 as usize)) { p8(f + k, unsafe { arp_mac[6 * a + k] } as usize); }
+        return transmit(f, 14 + total);
+    }
+    pend(hop, f, 14 + total);
+    arp_ask(hop);
+    return true;
+}
+
+fn transmit(f: usize, len: usize) bool {
+    return unsafe { net_transmit(f as u64, len as u64) };
+}
+
+fn loq_put(p: usize, len: usize) bool {
+    let need = 4 + ((len + 3) & ~(3 as usize));
+    unsafe {
+        if (loq_len + need > LOQ_SIZE) { return false; }
+        var lw = [4]u8{};
+        let a = ptr_to_int(ptr_of(lw));
+        p32(a, len);
+        let tail = (loq_head + loq_len) % LOQ_SIZE;
+        ring_in(loq, LOQ_SIZE, tail, a, 4);
+        ring_in(loq, LOQ_SIZE, (tail + 4) % LOQ_SIZE, p, len);
+        loq_len += need;
+    }
+    return true;
+}
+
+// Rings: n bytes into the ring at r (size bytes) from at on, and out.
+fn ring_in(r: usize, size: usize, at: usize, src: usize, n: usize) {
+    let first = min_u(n, size - at);
+    copy(r + at, src, first);
+    if (first < n) { copy(r, src + first, n - first); }
+}
+
+fn ring_out(r: usize, size: usize, at: usize, dst: usize, n: usize) {
+    let first = min_u(n, size - at);
+    copy(dst, r + at, first);
+    if (first < n) { copy(dst + first, r, n - first); }
+}
+
+// ---- ARP --------------------------------------------------------------------------
+
+fn arp_find(ip: usize) usize {
+    for (k in 0..ARP_SIZE) {
+        if (unsafe { arp_ip[k] } == ip && unsafe { arp_at[k] } != 0) { return k; }
+    }
+    return NONE;
+}
+
+fn arp_learn(ip: usize, m: usize) {
+    var k = arp_find(ip);
+    if (k == NONE) {
+        var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
+        for (j in 0..ARP_SIZE) {
+            if (unsafe { arp_at[j] } < oldest) {
+                oldest = unsafe { arp_at[j] };
+                k = j;
+            }
+        }
+    }
+    unsafe {
+        arp_ip[k] = ip;
+        for (j in 0..(6 as usize)) { arp_mac[6 * k + j] = g8(m + j) as u8; }
+        arp_at[k] = if (now_ns == 0) 1 else now_ns;
+    }
+    // The frames that waited for it.
+    for (s in 0..PENDING) {
+        if (unsafe { pq_ip[s] } != ip) { continue; }
+        let f = unsafe { pq } + 2048 * s;
+        copy(f, m, 6);
+        _ = transmit(f, unsafe { pq_len[s] });
+        unsafe { pq_ip[s] = 0; }
+    }
+}
+
+fn pend(hop: usize, f: usize, len: usize) {
+    var slot = NONE;
+    var oldest: u64 = 0xFFFFFFFFFFFFFFFF;
+    for (s in 0..PENDING) {
+        if (unsafe { pq_ip[s] } == 0) {
+            slot = s;
+            break;
+        }
+        if (unsafe { pq_at[s] } < oldest) {
+            oldest = unsafe { pq_at[s] };
+            slot = s;
+        }
+    }
+    if (len > 2048) { return; }
+    copy(unsafe { pq } + 2048 * slot, f, len);
+    unsafe {
+        pq_ip[slot] = hop;
+        pq_len[slot] = len;
+        pq_at[slot] = now_ns;
+    }
+}
+
+var asked_ip: [8]usize;
+var asked_at: [8]u64;
+
+// A request for ip's address, unless one went in the last half second.
+fn arp_ask(ip: usize) {
+    var slot: usize = 0;
+    for (k in 0..(8 as usize)) {
+        if (unsafe { asked_ip[k] } == ip) {
+            if (unsafe { now_ns } < unsafe { asked_at[k] } + 500 * MS) { return; }
+            slot = k;
+            break;
+        }
+        if (unsafe { asked_at[k] } < unsafe { asked_at[slot] }) { slot = k; }
+    }
+    unsafe {
+        asked_ip[slot] = ip;
+        asked_at[slot] = now_ns;
+    }
+    arp_send(1, ip, 0);
+}
+
+// An ARP packet of op (1 request, 2 reply) for ip; a reply to the
+// hardware address at m.
+fn arp_send(op: usize, ip: usize, m: usize) {
+    var buf = [64]u8{};
+    let a = unsafe { ptr_to_int(ptr_of(buf)) };
+    if (op == 1) { fill(a, 0xFF, 6); } else { copy(a, m, 6); }
+    for (k in 0..(6 as usize)) { p8(a + 6 + k, unsafe { my_mac[k] } as usize); }
+    p16(a + 12, 0x0806);
+    p16(a + 14, 1);                                         // Ethernet
+    p16(a + 16, 0x0800);                                    // IPv4
+    p8(a + 18, 6);
+    p8(a + 19, 4);
+    p16(a + 20, op);
+    for (k in 0..(6 as usize)) { p8(a + 22 + k, unsafe { my_mac[k] } as usize); }
+    p32(a + 28, unsafe { my_ip });
+    if (op == 1) { fill(a + 32, 0, 6); } else { copy(a + 32, m, 6); }
+    p32(a + 38, ip);
+    _ = transmit(a, 60);
+}
+
+fn arp_input(a: usize, len: usize) {
+    if (len < 28 || g16(a) != 1 || g16(a + 2) != 0x0800 || g8(a + 4) != 6 || g8(a + 5) != 4) { return; }
+    let op = g16(a + 6);
+    let sender = g32(a + 14);
+    let target = g32(a + 24);
+    let me = unsafe { my_ip };
+    if (sender != 0 && (target == me || arp_find(sender) != NONE)) { arp_learn(sender, a + 8); }
+    if (op == 1 && me != 0 && target == me) { arp_send(2, sender, a + 8); }
+}
+
+// ---- receiving --------------------------------------------------------------------
+
+// A frame from the card, len bytes at the kernel address f.
+pub fn input(f: usize, len: usize) {
+    if (!unsafe { started } || len < 14) { return; }
+    unsafe { now_ns = clock.ns(); }
+    let kind = g16(f + 12);
+    if (kind == 0x0806) { arp_input(f + 14, len - 14); }
+    if (kind == 0x0800) { ip_input(f + 14, len - 14, false); }
+    done();
+}
+
+fn done() {
+    if (unsafe { woke }) {
+        unsafe { woke = false; }
+        unsafe { net_wake(); }
+    }
+}
+
+fn wake() { unsafe { woke = true; } }
+
+fn ip_input(h: usize, len: usize, local: bool) {
+    if (len < 20 || (g8(h) >> 4) != 4) { return; }
+    let hl = (g8(h) & 15) * 4;
+    let total = g16(h + 2);
+    if (hl < 20 || total < hl || total > len) { return; }
+    if (fold(sum(h, hl, 0)) != 0) { return; }
+    if ((g16(h + 6) & 0x3FFF) != 0) { return; }             // a fragment: not put together here
+    let proto = g8(h + 9);
+    let src = g32(h + 12);
+    let dst = g32(h + 16);
+    let me = unsafe { my_ip };
+    let mask = unsafe { my_mask };
+    let broadcast = dst == 0xFFFFFFFF || (mask != 0 && dst == (me | (~mask & MASK32)));
+    let ours = local || (dst == me && me != 0) || broadcast || (dst >> 24) == 127;
+    if (!ours && !(me == 0 && proto == 17)) { return; }     // before DHCP: its answers, to whatever address
+    unsafe { packets_in += 1; }
+    let p = h + hl;
+    let n = total - hl;
+    if (proto == 1) { icmp_input(src, dst, p, n, broadcast); }
+    if (proto == 6 && !broadcast) { tcp_input(src, dst, p, n); }
+    if (proto == 17) { udp_input(src, dst, p, n, h, broadcast); }
+}
+
+// The loopback's packets, and the timers (every 10 ms): to be called
+// often. now is the clock's time in nanoseconds.
+pub fn poll(now: u64) {
+    if (!unsafe { started }) { return; }
+    unsafe { now_ns = now; }
+    var budget: usize = 4096;
+    while (unsafe { loq_len } > 0 && budget > 0) {
+        let ib = unsafe { inbuf };
+        var lw = [4]u8{};
+        let lwa = unsafe { ptr_to_int(ptr_of(lw)) };
+        unsafe { ring_out(loq, LOQ_SIZE, loq_head, lwa, 4); }
+        let len = g32(lwa);
+        let need = 4 + ((len + 3) & ~(3 as usize));
+        unsafe {
+            ring_out(loq, LOQ_SIZE, (loq_head + 4) % LOQ_SIZE, ib, len);
+            loq_head = (loq_head + need) % LOQ_SIZE;
+            loq_len -= need;
+        }
+        ip_input(ib, len, true);
+        budget -= 1;
+    }
+    if (now >= unsafe { ticked } + 10 * MS) {
+        unsafe { ticked = now; }
+        timers(now);
+    }
+    done();
+}
+
+// Whether poll has work: loopback packets waiting.
+pub fn busy() bool { return unsafe { loq_len } > 0; }
+
+// ---- ICMP -------------------------------------------------------------------------
+
+fn icmp_input(src: usize, dst: usize, p: usize, n: usize, broadcast: bool) {
+    if (n < 8 || fold(sum(p, n, 0)) != 0) { return; }
+    let kind = g8(p);
+    if (kind == 8 && !broadcast && n + 34 <= OUT_SIZE) {     // echo request: the reply
+        let o = unsafe { out } + 34;
+        copy(o, p, n);
+        p8(o, 0);
+        p16(o + 2, 0);
+        p16(o + 2, fold(sum(o, n, 0)));
+        _ = ip_send(dst, src, 1, n);
+    }
+    if (kind == 3 && g8(p + 1) == 3 && n >= 8 + 28) {      // port unreachable: to the UDP socket that sent it
+        let inner = p + 8;
+        let ihl = (g8(inner) & 15) * 4;
+        if (g8(inner + 9) != 17 || n < 8 + ihl + 8) { return; }
+        let sport = g16(inner + ihl);
+        let dport = g16(inner + ihl + 2);
+        let to = g32(inner + 16);
+        for (s in 0..MAX) {
+            unsafe {
+                if (k_kind[s] == UDP && k_lport[s] == sport && k_rport[s] == dport && k_rip[s] == to) {
+                    k_err[s] = ECONNREFUSED;
+                    wake();
+                }
+            }
+        }
+    }
+}
+
+// Port unreachable, for a UDP packet (its IP header at h) nothing takes.
+fn unreachable(h: usize) {
+    let hl = (g8(h) & 15) * 4;
+    let src = g32(h + 12);
+    let dst = g32(h + 16);
+    let o = unsafe { out } + 34;
+    p8(o, 3);
+    p8(o + 1, 3);
+    p16(o + 2, 0);
+    p32(o + 4, 0);
+    copy(o + 8, h, hl + 8);
+    let n = 8 + hl + 8;
+    p16(o + 2, fold(sum(o, n, 0)));
+    _ = ip_send(dst, src, 1, n);
+}
+
+// ---- sockets ----------------------------------------------------------------------
+
+var k_kind: [256]u8;                     // 0: free
+var k_state: [256]u8;                    // TCP's
+var k_user: [256]bool;                   // a program has it (an open file); else it goes when done
+var k_lip: [256]usize;
+var k_lport: [256]usize;
+var k_rip: [256]usize;
+var k_rport: [256]usize;
+var k_err: [256]i64;                     // an error to report (SO_ERROR), positive
+var k_parent: [256]usize;                // a connection to a listening socket: that socket, until accepted
+var k_order: [256]usize;                 // when it was made: the oldest is accepted first
+var k_backlog: [256]usize;
+var k_rb: [256]usize;                    // kernel addresses: the rings received into and sent from
+var k_rhead: [256]usize;
+var k_rlen: [256]usize;
+var k_sb: [256]usize;
+var k_shead: [256]usize;                 // the first byte not acknowledged
+var k_slen: [256]usize;                  // bytes in it, sent or not
+var k_iss: [256]usize;
+var k_una: [256]usize;                   // snd.una: the first sequence number not acknowledged
+var k_nxt: [256]usize;                   // snd.nxt
+var k_wnd: [256]usize;                   // the peer's window
+var k_rcv: [256]usize;                   // rcv.nxt
+var k_mss: [256]usize;
+var k_fin_queued: [256]bool;             // to send a FIN after the data
+var k_fin_sent: [256]bool;
+var k_fin_acked: [256]bool;
+var k_peer_fin: [256]bool;               // the peer will send no more
+var k_shut_rd: [256]bool;
+var k_ack_now: [256]bool;
+var k_rtx_at: [256]u64;                  // the retransmission timer: 0 when not running
+var k_rto: [256]u64;
+var k_retries: [256]usize;
+var k_dup: [256]usize;
+var k_rtt_seq: [256]usize;               // timing this sequence number's ACK, if k_rtt_at isn't 0
+var k_rtt_at: [256]u64;
+var k_srtt: [256]u64;
+var k_rttvar: [256]u64;
+var k_wait_at: [256]u64;                 // TIME_WAIT's end, or an orphan's in FIN_WAIT2
+var k_connected: [256]bool;              // TCP: it got as far as ESTABLISHED
+
+fn ring_bytes() usize { return mm.PAGE << order_of(RING); }
+
+fn take_socket(kind: u8) usize {
+    for (s in 0..MAX) {
+        if (unsafe { k_kind[s] } != 0) { continue; }
+        unsafe {
+            k_kind[s] = kind;
+            k_state[s] = CLOSED;
+            k_user[s] = true;
+            k_lip[s] = 0;
+            k_lport[s] = 0;
+            k_rip[s] = 0;
+            k_rport[s] = 0;
+            k_err[s] = 0;
+            k_parent[s] = NONE;
+            counter += 1;
+            k_order[s] = counter;
+            k_backlog[s] = 0;
+            k_rb[s] = 0;
+            k_sb[s] = 0;
+            k_rhead[s] = 0;
+            k_rlen[s] = 0;
+            k_shead[s] = 0;
+            k_slen[s] = 0;
+            k_fin_queued[s] = false;
+            k_fin_sent[s] = false;
+            k_fin_acked[s] = false;
+            k_peer_fin[s] = false;
+            k_shut_rd[s] = false;
+            k_ack_now[s] = false;
+            k_rtx_at[s] = 0;
+            k_rto[s] = RTO_FIRST;
+            k_retries[s] = 0;
+            k_dup[s] = 0;
+            k_rtt_at[s] = 0;
+            k_srtt[s] = 0;
+            k_rttvar[s] = 0;
+            k_wait_at[s] = 0;
+            k_connected[s] = false;
+            k_mss[s] = 536;
+            k_wnd[s] = 0;
+        }
+        return s;
+    }
+    return NONE;
+}
+
+// A socket's receive and send rings given back.
+fn free_rings(s: usize) {
+    unsafe {
+        if (k_rb[s] != 0) { mm.free_pages(k_rb[s] - mm.DIRECT, order_of(RING)); }
+        if (k_sb[s] != 0) { mm.free_pages(k_sb[s] - mm.DIRECT, order_of(RING)); }
+        k_rb[s] = 0;
+        k_sb[s] = 0;
+    }
+}
+
+fn free_socket(s: usize) {
+    free_rings(s);
+    unsafe {
+        k_kind[s] = 0;
+        k_state[s] = CLOSED;
+        k_rtx_at[s] = 0;
+    }
+    wake();
+}
+
+// The rings a connection needs: whether there was memory for them.
+fn buffers(s: usize, send: bool) bool {
+    unsafe {
+        if (k_rb[s] == 0) { k_rb[s] = alloc(RING); }
+        if (send && k_sb[s] == 0) { k_sb[s] = alloc(RING); }
+        return k_rb[s] != 0 && (!send || k_sb[s] != 0);
+    }
+}
+
+// A new socket of kind (TCP or UDP): its number, or MAX.
+pub fn socket(kind: u8) usize {
+    let s = take_socket(kind);
+    if (s == NONE) { return MAX; }
+    if (kind == UDP && !buffers(s, false)) {
+        free_socket(s);
+        return MAX;
+    }
+    return s;
+}
+
+pub fn kind(s: usize) u8 { return unsafe { k_kind[s] }; }
+// For the kernel monitor: (TCP's state, bytes received waiting, bytes to
+// send or unacknowledged, the listening socket it waits on or NONE,
+// whether a program has it).
+pub fn info(s: usize) (usize, usize, usize, usize, bool) {
+    return unsafe { (k_state[s] as usize, k_rlen[s], k_slen[s], k_parent[s], k_user[s]) };
+}
+pub fn local(s: usize) (usize, usize) { return unsafe { (k_lip[s], k_lport[s]) }; }
+pub fn remote(s: usize) (usize, usize) { return unsafe { (k_rip[s], k_rport[s]) }; }
+pub fn listening(s: usize) bool { return unsafe { k_state[s] } == LISTEN; }
+pub fn connecting(s: usize) bool { return unsafe { k_state[s] } == SYN_SENT || unsafe { k_state[s] } == SYN_RCVD; }
+
+pub fn connected(s: usize) bool {
+    unsafe {
+        if (k_kind[s] == UDP) { return k_rport[s] != 0; }
+        return k_state[s] >= ESTABLISHED;
+    }
+}
+
+// The error to report, cleared (SO_ERROR): negative, or 0.
+pub fn take_error(s: usize) i64 {
+    let e = unsafe { k_err[s] };
+    unsafe { k_err[s] = 0; }
+    return -e;
+}
+
+// Bytes waiting to be read (FIONREAD): for UDP, the next datagram's.
+pub fn waiting(s: usize) usize {
+    unsafe {
+        if (k_kind[s] == UDP) {
+            if (k_rlen[s] == 0) { return 0; }
+            var h = [8]u8{};
+            let a = ptr_to_int(ptr_of(h));
+            ring_out(k_rb[s], ring_bytes(), k_rhead[s], a, 8);
+            return g16(a + 6);
+        }
+        return k_rlen[s];
+    }
+}
+
+fn port_used(kind: u8, port: usize, skip: usize) bool {
+    for (s in 0..MAX) {
+        if (s != skip && unsafe { k_kind[s] } == kind && unsafe { k_lport[s] } == port) { return true; }
+    }
+    return false;
+}
+
+fn ephemeral(kind: u8) usize {
+    for (_ in 0..(16384 as usize)) {
+        unsafe {
+            next_port += 1;
+            if (next_port > 65535) { next_port = 49152; }
+            if (!port_used(kind, next_port, NONE)) { return next_port; }
+        }
+    }
+    return 0;
+}
+
+// Binds s to ip (0: any) and port (0: one of the kernel's choosing).
+pub fn bind(s: usize, ip: usize, port: usize) i64 {
+    unsafe {
+        if (k_lport[s] != 0 || k_state[s] != CLOSED) { return -EINVAL; }
+        if (!bindable(ip)) { return -EADDRNOTAVAIL; }
+        var p = port;
+        if (p == 0) {
+            p = ephemeral(k_kind[s]);
+            if (p == 0) { return -EADDRINUSE; }
+        } else {
+            for (t in 0..MAX) {
+                if (t == s || k_kind[t] != k_kind[s] || k_lport[t] != p) { continue; }
+                if (k_lip[t] != 0 && ip != 0 && k_lip[t] != ip) { continue; }
+                // A connection that only shares the port (accepted from
+                // a listener, or closing) doesn't stop it (SO_REUSEADDR,
+                // as servers set it, is taken as given).
+                if (k_kind[t] == TCP && k_state[t] != LISTEN && (k_parent[t] != NONE || k_state[t] >= ESTABLISHED || !k_user[t])) { continue; }
+                return -EADDRINUSE;
+            }
+        }
+        k_lip[s] = ip;
+        k_lport[s] = p;
+    }
+    return 0;
+}
+
+pub fn listen(s: usize, backlog: usize) i64 {
+    unsafe {
+        if (k_kind[s] != TCP) { return -EOPNOTSUPP; }
+        if (k_state[s] == LISTEN) {
+            k_backlog[s] = clamp_backlog(backlog);
+            return 0;
+        }
+        if (k_state[s] != CLOSED || k_connected[s]) { return -EINVAL; }
+        if (k_lport[s] == 0) {
+            let r = bind(s, 0, 0);
+            if (r < 0) { return r; }
+        }
+        k_state[s] = LISTEN;
+        k_backlog[s] = clamp_backlog(backlog);
+    }
+    return 0;
+}
+
+fn clamp_backlog(b: usize) usize { return if (b < 1) 1 else if (b > 128) 128 else b; }
+
+// A connection waiting on listening socket s, now the program's: its
+// number, or MAX if none is waiting.
+pub fn accept(s: usize) usize {
+    var best = NONE;
+    for (c in 0..MAX) {
+        unsafe {
+            if (k_kind[c] != TCP || k_parent[c] != s || k_state[c] == SYN_RCVD) { continue; }
+            if (best == NONE || k_order[c] < k_order[best]) { best = c; }
+        }
+    }
+    if (best != NONE) {
+        unsafe {
+            k_parent[best] = NONE;
+            k_user[best] = true;
+        }
+        return best;
+    }
+    return MAX;
+}
+
+fn accept_ready(s: usize) bool {
+    for (c in 0..MAX) {
+        unsafe { if (k_kind[c] == TCP && k_parent[c] == s && k_state[c] != SYN_RCVD) { return true; } }
+    }
+    return false;
+}
+
+fn initial_seq() usize {
+    unsafe {
+        counter += 1;
+        return ((clock.ns() / 4000) as usize + counter * 0x9E3779B9) & MASK32;
+    }
+}
+
+// Connects s to ip:port: TCP starts its handshake (-EINPROGRESS, then
+// connecting(s) until it ends, and take_error tells how); UDP takes the
+// address as its peer (ip:port 0 drops it).
+pub fn connect(s: usize, ip: usize, port: usize) i64 {
+    let dst = if (ip == 0) LOOPBACK else ip;
+    unsafe {
+        if (k_kind[s] == UDP) {
+            if (port == 0 && ip == 0) {
+                k_rip[s] = 0;
+                k_rport[s] = 0;
+                return 0;
+            }
+            let src = source_for(dst);
+            if (src == 0) { return -ENETUNREACH; }
+            if (k_lport[s] == 0) {
+                let r = bind(s, 0, 0);
+                if (r < 0) { return r; }
+            }
+            if (k_lip[s] == 0) { k_lip[s] = src; }
+            k_rip[s] = dst;
+            k_rport[s] = port;
+            k_err[s] = 0;
+            return 0;
+        }
+        let st = k_state[s];
+        if (st == LISTEN) { return -EINVAL; }
+        if (st == SYN_SENT || st == SYN_RCVD) { return -EALREADY; }
+        if (st != CLOSED || k_connected[s]) { return -EISCONN; }
+        if (port == 0) { return -ECONNREFUSED; }
+        let src = if (k_lip[s] != 0) k_lip[s] else source_for(dst);
+        if (src == 0) { return -ENETUNREACH; }
+        if (k_lport[s] == 0) {
+            let r = bind(s, 0, 0);
+            if (r < 0) { return r; }
+        }
+        if (!buffers(s, true)) { return -ENOMEM; }
+        k_lip[s] = src;
+        k_rip[s] = dst;
+        k_rport[s] = port;
+        k_err[s] = 0;
+        k_iss[s] = initial_seq();
+        k_una[s] = k_iss[s];
+        k_nxt[s] = seq_add(k_iss[s], 1);
+        k_mss[s] = mtu_for(dst) - 40;
+        k_state[s] = SYN_SENT;
+        k_rto[s] = RTO_FIRST;
+        k_retries[s] = 0;
+        k_rtx_at[s] = now_ns + RTO_FIRST;
+        k_rtt_seq[s] = k_nxt[s];
+        k_rtt_at[s] = now_ns;
+        send_syn(s, false);
+    }
+    return -EINPROGRESS;
+}
+
+// ---- TCP: sending -----------------------------------------------------------------
+
+fn rcv_window(s: usize) usize {
+    let free = ring_bytes() - unsafe { k_rlen[s] };
+    return min_u(free, 65535);
+}
+
+// One segment of s from seq, with flags, and len bytes of data from its
+// send ring (from its first unacknowledged byte, off bytes on); the MSS
+// option with a SYN.
+fn segment(s: usize, seq: usize, flags: usize, off: usize, len: usize) {
+    let t = unsafe { out } + 34;
+    let opt: usize = if ((flags & F_SYN) != 0) 4 else 0;
+    let hl = 20 + opt;
+    p16(t, unsafe { k_lport[s] });
+    p16(t + 2, unsafe { k_rport[s] });
+    p32(t + 4, seq);
+    p32(t + 8, if ((flags & F_ACK) != 0) unsafe { k_rcv[s] } else 0);
+    p8(t + 12, (hl / 4) << 4);
+    p8(t + 13, flags);
+    p16(t + 14, rcv_window(s));
+    p16(t + 16, 0);
+    p16(t + 18, 0);
+    if (opt != 0) {
+        p8(t + 20, 2);
+        p8(t + 21, 4);
+        p16(t + 22, mtu_for(unsafe { k_rip[s] }) - 40);
+    }
+    if (len > 0) {
+        unsafe { ring_out(k_sb[s], ring_bytes(), (k_shead[s] + off) % ring_bytes(), t + hl, len); }
+    }
+    let (src, dst) = unsafe { (k_lip[s], k_rip[s]) };
+    p16(t + 16, fold(sum(t, hl + len, pseudo(src, dst, 6, hl + len))));
+    _ = ip_send(src, dst, 6, hl + len);
+    unsafe { k_ack_now[s] = false; }
+}
+
+fn send_syn(s: usize, ack: bool) {
+    segment(s, unsafe { k_iss[s] }, F_SYN | (if (ack) F_ACK else 0), 0, 0);
+}
+
+// A reset for a segment nothing here takes: from dst:dport to src:sport.
+fn reset_reply(src: usize, sport: usize, dst: usize, dport: usize, seq: usize, ack: usize, flags: usize, seglen: usize) {
+    let t = unsafe { out } + 34;
+    p16(t, dport);
+    p16(t + 2, sport);
+    if ((flags & F_ACK) != 0) {
+        p32(t + 4, ack);
+        p32(t + 8, 0);
+        p8(t + 13, F_RST);
+    } else {
+        p32(t + 4, 0);
+        p32(t + 8, seq_add(seq, seglen));
+        p8(t + 13, F_RST | F_ACK);
+    }
+    p8(t + 12, 5 << 4);
+    p16(t + 14, 0);
+    p16(t + 16, 0);
+    p16(t + 18, 0);
+    p16(t + 16, fold(sum(t, 20, pseudo(dst, src, 6, 20))));
+    _ = ip_send(dst, src, 6, 20);
+}
+
+fn send_reset(s: usize) {
+    segment(s, unsafe { k_nxt[s] }, F_RST | F_ACK, 0, 0);
+}
+
+fn can_send_data(st: u8) bool {
+    return st == ESTABLISHED || st == CLOSE_WAIT || st == FIN_WAIT1 || st == CLOSING || st == LAST_ACK;
+}
+
+// Sends what s may: data the window has room for, then the FIN if one is
+// to go, or else an ACK if one is owed.
+fn output(s: usize) {
+    let st = unsafe { k_state[s] };
+    if (!can_send_data(st)) {
+        if (unsafe { k_ack_now[s] } && (st == FIN_WAIT2 || st == TIME_WAIT)) { segment(s, unsafe { k_nxt[s] }, F_ACK, 0, 0); }
+        return;
+    }
+    var sent = false;
+    while (!unsafe { k_fin_sent[s] }) {
+        let inflight = seq_sub(unsafe { k_nxt[s] }, unsafe { k_una[s] });
+        let slen = unsafe { k_slen[s] };
+        let unsent = if (slen > inflight) slen - inflight else 0;
+        let wnd = unsafe { k_wnd[s] };
+        let room = if (wnd > inflight) wnd - inflight else 0;
+        let n = min_u(min_u(unsent, unsafe { k_mss[s] }), room);
+        if (n > 0) {
+            let flags = F_ACK | (if (n == unsent) F_PSH else 0);
+            segment(s, unsafe { k_nxt[s] }, flags, inflight, n);
+            unsafe {
+                if (k_rtt_at[s] == 0) {
+                    k_rtt_seq[s] = seq_add(k_nxt[s], n);
+                    k_rtt_at[s] = now_ns;
+                }
+                k_nxt[s] = seq_add(k_nxt[s], n);
+                if (k_rtx_at[s] == 0) { k_rtx_at[s] = now_ns + k_rto[s]; }
+            }
+            sent = true;
+            continue;
+        }
+        if (unsent == 0 && unsafe { k_fin_queued[s] }) {
+            segment(s, unsafe { k_nxt[s] }, F_FIN | F_ACK, 0, 0);
+            unsafe {
+                k_nxt[s] = seq_add(k_nxt[s], 1);
+                k_fin_sent[s] = true;
+                if (k_state[s] == ESTABLISHED) { k_state[s] = FIN_WAIT1; }
+                if (k_state[s] == CLOSE_WAIT) { k_state[s] = LAST_ACK; }
+                if (k_rtx_at[s] == 0) { k_rtx_at[s] = now_ns + k_rto[s]; }
+            }
+            sent = true;
+        } else if (unsent > 0 && wnd == 0 && unsafe { k_rtx_at[s] } == 0) {
+            unsafe { k_rtx_at[s] = now_ns + k_rto[s]; }     // to probe the window
+        }
+        break;
+    }
+    if (!sent && unsafe { k_ack_now[s] }) { segment(s, unsafe { k_nxt[s] }, F_ACK, 0, 0); }
+}
+
+// ---- TCP: receiving ---------------------------------------------------------------
+
+fn find_tcp(dst: usize, dport: usize, src: usize, sport: usize) usize {
+    var listener = NONE;
+    for (s in 0..MAX) {
+        unsafe {
+            if (k_kind[s] != TCP || k_lport[s] != dport) { continue; }
+            if (k_state[s] == LISTEN) {
+                if (k_lip[s] == 0 || k_lip[s] == dst) { listener = s; }
+                continue;
+            }
+            if (k_state[s] != CLOSED && k_rport[s] == sport && k_rip[s] == src && k_lip[s] == dst) { return s; }
+        }
+    }
+    return listener;
+}
+
+// The connection is over: an error for the program, or the socket freed
+// if no program has it.
+fn drop_conn(s: usize, err: i64) {
+    unsafe {
+        k_state[s] = CLOSED;
+        k_rtx_at[s] = 0;
+        if (err != 0) { k_err[s] = err; }
+        if (!k_user[s] || k_parent[s] != NONE) {
+            free_socket(s);
+            return;
+        }
+    }
+    wake();
+}
+
+fn tcp_input(src: usize, dst: usize, t: usize, len: usize) {
+    if (len < 20 || fold(sum(t, len, pseudo(src, dst, 6, len))) != 0) { return; }
+    let sport = g16(t);
+    let dport = g16(t + 2);
+    let seq = g32(t + 4);
+    let ack = g32(t + 8);
+    let hl = (g8(t + 12) >> 4) * 4;
+    if (hl < 20 || hl > len) { return; }
+    var flags = g8(t + 13);
+    let win = g16(t + 14);
+    var data = t + hl;
+    var dlen = len - hl;
+    var mss: usize = 536;
+    var o = t + 20;
+    while (o < t + hl) {
+        let kind = g8(o);
+        if (kind == 0) { break; }
+        if (kind == 1) {
+            o += 1;
+            continue;
+        }
+        if (o + 1 >= t + hl || g8(o + 1) < 2) { break; }
+        if (kind == 2 && g8(o + 1) == 4) { mss = g16(o + 2); }
+        o += g8(o + 1);
+    }
+    let seglen = dlen + (if ((flags & F_SYN) != 0) 1 else 0) + (if ((flags & F_FIN) != 0) 1 else 0);
+    let s = find_tcp(dst, dport, src, sport);
+    if (s == NONE) {
+        if ((flags & F_RST) == 0) { reset_reply(src, sport, dst, dport, seq, ack, flags, seglen); }
+        return;
+    }
+    let st = unsafe { k_state[s] };
+    let path_mss = mtu_for(src) - 40;
+
+    if (st == LISTEN) {
+        if ((flags & F_RST) != 0) { return; }
+        if ((flags & F_ACK) != 0) {
+            reset_reply(src, sport, dst, dport, seq, ack, flags, seglen);
+            return;
+        }
+        if ((flags & F_SYN) == 0) { return; }
+        var waiting: usize = 0;
+        for (c in 0..MAX) { if (unsafe { k_kind[c] } == TCP && unsafe { k_parent[c] } == s) { waiting += 1; } }
+        if (waiting >= unsafe { k_backlog[s] }) { return; }  // full: the peer tries again
+        let c = take_socket(TCP);
+        if (c == NONE) { return; }
+        if (!buffers(c, true)) {
+            free_socket(c);
+            return;
+        }
+        unsafe {
+            k_user[c] = false;
+            k_parent[c] = s;
+            k_lip[c] = dst;
+            k_lport[c] = dport;
+            k_rip[c] = src;
+            k_rport[c] = sport;
+            k_rcv[c] = seq_add(seq, 1);
+            k_iss[c] = initial_seq();
+            k_una[c] = k_iss[c];
+            k_nxt[c] = seq_add(k_iss[c], 1);
+            k_wnd[c] = win;
+            k_mss[c] = min_u(mss, path_mss);
+            k_state[c] = SYN_RCVD;
+            k_rtx_at[c] = now_ns + RTO_FIRST;
+        }
+        send_syn(c, true);
+        return;
+    }
+
+    if (st == SYN_SENT) {
+        if ((flags & F_ACK) != 0 && ack != unsafe { k_nxt[s] }) {
+            if ((flags & F_RST) == 0) { reset_reply(src, sport, dst, dport, seq, ack, flags, seglen); }
+            return;
+        }
+        if ((flags & F_RST) != 0) {
+            if ((flags & F_ACK) != 0) { drop_conn(s, ECONNREFUSED); }
+            return;
+        }
+        if ((flags & F_SYN) == 0) { return; }
+        unsafe {
+            k_rcv[s] = seq_add(seq, 1);
+            k_wnd[s] = win;
+            k_mss[s] = min_u(mss, path_mss);
+        }
+        if ((flags & F_ACK) != 0) {
+            unsafe {
+                k_una[s] = ack;
+                k_state[s] = ESTABLISHED;
+                k_connected[s] = true;
+                k_rtx_at[s] = 0;
+                k_retries[s] = 0;
+                rtt_sample(s, ack);
+                k_ack_now[s] = true;
+            }
+            output(s);
+            wake();
+        } else {
+            unsafe { k_state[s] = SYN_RCVD; }
+            send_syn(s, true);
+        }
+        return;
+    }
+
+    // The states with both sides' sequence numbers known. What came before
+    // rcv.nxt was had already; what comes after it, out of order, is
+    // dropped (an ACK tells the peer where things are).
+    let rcv = unsafe { k_rcv[s] };
+    var old = false;
+    if (seq_gt(seq, rcv)) {
+        if ((flags & F_RST) == 0) {
+            unsafe { k_ack_now[s] = true; }
+            output(s);
+        }
+        return;
+    }
+    var skip = seq_sub(rcv, seq);
+    if (skip > 0) {
+        if ((flags & F_SYN) != 0) {
+            flags = flags & ~F_SYN;
+            skip -= 1;
+        }
+        if (skip >= dlen) {
+            data += dlen;
+            if (skip > dlen) { flags = flags & ~F_FIN; }
+            dlen = 0;
+            if (seglen > 0) { old = true; }
+        } else {
+            data += skip;
+            dlen -= skip;
+        }
+    }
+    if ((flags & F_RST) != 0) {
+        if (old) { return; }
+        if (st == SYN_RCVD && unsafe { k_parent[s] } != NONE) {
+            free_socket(s);
+        } else if (st == TIME_WAIT || st == LAST_ACK || st == CLOSING) {
+            drop_conn(s, 0);
+        } else {
+            drop_conn(s, if (st == SYN_RCVD) ECONNREFUSED else ECONNRESET);
+        }
+        return;
+    }
+    if ((flags & F_SYN) != 0) {                             // a SYN in the window: the peer started again
+        send_reset(s);
+        drop_conn(s, ECONNRESET);
+        return;
+    }
+    if ((flags & F_ACK) == 0) { return; }
+    if (old) { unsafe { k_ack_now[s] = true; } }
+
+    if (st == SYN_RCVD) {
+        if (!(seq_gt(ack, unsafe { k_una[s] }) && seq_le(ack, unsafe { k_nxt[s] }))) {
+            reset_reply(src, sport, dst, dport, seq, ack, flags, seglen);
+            return;
+        }
+        unsafe {
+            k_una[s] = ack;
+            k_wnd[s] = win;
+            k_state[s] = ESTABLISHED;
+            k_connected[s] = true;
+            k_rtx_at[s] = 0;
+            k_retries[s] = 0;
+        }
+        wake();
+    } else if (seq_gt(ack, unsafe { k_nxt[s] })) {
+        unsafe { k_ack_now[s] = true; }
+        output(s);
+        return;
+    } else if (seq_gt(ack, unsafe { k_una[s] })) {
+        var acked = seq_sub(ack, unsafe { k_una[s] });
+        unsafe {
+            if (k_fin_sent[s] && acked > k_slen[s]) {
+                k_fin_acked[s] = true;
+                acked = k_slen[s];
+            }
+            k_shead[s] = (k_shead[s] + acked) % ring_bytes();
+            k_slen[s] -= acked;
+            k_una[s] = ack;
+            rtt_sample(s, ack);
+            k_retries[s] = 0;
+            k_dup[s] = 0;
+            k_rtx_at[s] = if (k_una[s] == k_nxt[s]) 0 else now_ns + k_rto[s];
+        }
+        wake();
+    } else if (ack == unsafe { k_una[s] } && dlen == 0 && win == unsafe { k_wnd[s] } && ack != unsafe { k_nxt[s] }
+               && (flags & F_FIN) == 0) {
+        unsafe { k_dup[s] += 1; }
+        if (unsafe { k_dup[s] } == 3) { rewind(s); }        // fast retransmit
+    }
+    unsafe { k_wnd[s] = win; }
+
+    var state = unsafe { k_state[s] };
+    if (unsafe { k_fin_acked[s] }) {
+        if (state == FIN_WAIT1) {
+            unsafe {
+                k_state[s] = FIN_WAIT2;
+                if (!k_user[s]) { k_wait_at[s] = now_ns + FIN_WAIT2_NS; }
+            }
+        } else if (state == CLOSING) {
+            time_wait(s);
+        } else if (state == LAST_ACK) {
+            drop_conn(s, 0);
+            return;
+        }
+    }
+    state = unsafe { k_state[s] };
+
+    var fin_ok = (flags & F_FIN) != 0;
+    if (dlen > 0) {
+        if (state == ESTABLISHED || state == FIN_WAIT1 || state == FIN_WAIT2) {
+            let take = min_u(dlen, ring_bytes() - unsafe { k_rlen[s] });
+            if (take > 0) {
+                unsafe {
+                    ring_in(k_rb[s], ring_bytes(), (k_rhead[s] + k_rlen[s]) % ring_bytes(), data, take);
+                    k_rlen[s] += take;
+                    k_rcv[s] = seq_add(k_rcv[s], take);
+                }
+                wake();
+            }
+            if (take < dlen) { fin_ok = false; }
+        } else {
+            fin_ok = false;
+        }
+        unsafe { k_ack_now[s] = true; }
+    }
+    if (fin_ok && !unsafe { k_peer_fin[s] }) {
+        unsafe {
+            k_rcv[s] = seq_add(k_rcv[s], 1);
+            k_peer_fin[s] = true;
+            k_ack_now[s] = true;
+        }
+        wake();
+        if (state == ESTABLISHED) { unsafe { k_state[s] = CLOSE_WAIT; } }
+        if (state == FIN_WAIT1) {
+            if (unsafe { k_fin_acked[s] }) { time_wait(s); } else { unsafe { k_state[s] = CLOSING; } }
+        }
+        if (state == FIN_WAIT2) { time_wait(s); }
+    } else if (fin_ok && state == TIME_WAIT) {
+        unsafe { k_ack_now[s] = true; }                     // its FIN again: our ACK was lost
+        time_wait(s);
+    }
+    output(s);
+}
+
+// TIME_WAIT: only ACKs from here on, so a socket no program has gives
+// its rings back now.
+fn time_wait(s: usize) {
+    unsafe {
+        k_state[s] = TIME_WAIT;
+        k_rtx_at[s] = 0;
+        k_wait_at[s] = now_ns + TIME_WAIT_NS;
+        if (!k_user[s]) {
+            free_rings(s);
+            k_rlen[s] = 0;
+            k_slen[s] = 0;
+        }
+    }
+    wake();
+}
+
+// A round trip timed, if ack covers the sequence number being timed:
+// the timeout from it, as RFC 6298 has it.
+fn rtt_sample(s: usize, ack: usize) {
+    unsafe {
+        if (k_rtt_at[s] == 0 || seq_lt(ack, k_rtt_seq[s])) { return; }
+        let r = now_ns - k_rtt_at[s];
+        k_rtt_at[s] = 0;
+        if (k_srtt[s] == 0) {
+            k_srtt[s] = r;
+            k_rttvar[s] = r / 2;
+        } else {
+            let d = if (k_srtt[s] > r) k_srtt[s] - r else r - k_srtt[s];
+            k_rttvar[s] = (3 * k_rttvar[s] + d) / 4;
+            k_srtt[s] = (7 * k_srtt[s] + r) / 8;
+        }
+        var rto = k_srtt[s] + 4 * k_rttvar[s];
+        if (rto < RTO_MIN) { rto = RTO_MIN; }
+        if (rto > RTO_MAX) { rto = RTO_MAX; }
+        k_rto[s] = rto;
+    }
+}
+
+// Everything not acknowledged to be sent again, from snd.una.
+fn rewind(s: usize) {
+    unsafe {
+        k_nxt[s] = k_una[s];
+        if (k_fin_sent[s] && !k_fin_acked[s]) { k_fin_sent[s] = false; }
+        k_rtt_at[s] = 0;                                    // Karn: no timing of what is sent again
+    }
+    output(s);
+}
+
+fn timers(now: u64) {
+    dhcp_timer(now);
+    for (s in 0..MAX) {
+        unsafe {
+            if (k_kind[s] != TCP) { continue; }
+            let st = k_state[s];
+            if (k_wait_at[s] != 0 && now >= k_wait_at[s] && (st == TIME_WAIT || st == FIN_WAIT2)) {
+                k_wait_at[s] = 0;
+                drop_conn(s, 0);
+                continue;
+            }
+            if (k_rtx_at[s] == 0 || now < k_rtx_at[s]) { continue; }
+            k_retries[s] += 1;
+            let limit: usize = if (st == SYN_SENT || st == SYN_RCVD) 6 else 12;
+            if (k_retries[s] > limit) {
+                if (st != SYN_SENT) { send_reset(s); }
+                drop_conn(s, ETIMEDOUT);
+                continue;
+            }
+            k_rto[s] = if (2 * k_rto[s] > RTO_MAX) RTO_MAX else 2 * k_rto[s];
+            k_rtx_at[s] = now + k_rto[s];
+            k_rtt_at[s] = 0;
+            if (st == SYN_SENT) {
+                send_syn(s, false);
+                continue;
+            }
+            if (st == SYN_RCVD) {
+                send_syn(s, true);
+                continue;
+            }
+            let inflight = seq_sub(k_nxt[s], k_una[s]);
+            if (k_wnd[s] == 0 && inflight == 0 && k_slen[s] > 0) {
+                segment(s, k_una[s], F_ACK, 0, 1);         // a window probe: one byte past the window
+                continue;
+            }
+            rewind(s);
+        }
+    }
+}
+
+// ---- TCP: the program's side ------------------------------------------------------
+
+// Up to len bytes from the program's src into s's send ring, sent as the
+// window lets: how many, or -errno (-EAGAIN: no room yet, or not
+// connected yet).
+pub fn send(s: usize, src: usize, len: usize) i64 {
+    var n: usize = 0;
+    unsafe {
+        if (k_kind[s] == UDP) { return sendto(s, src, len, 0, 0); }
+        if (k_err[s] != 0) { return take_error(s); }
+        let st = k_state[s];
+        if (st == SYN_SENT || st == SYN_RCVD) { return -EAGAIN; }
+        if (st == CLOSED || st == LISTEN) { return if (k_connected[s]) -EPIPE else -ENOTCONN; }
+        if (k_fin_queued[s] || !(st == ESTABLISHED || st == CLOSE_WAIT)) { return -EPIPE; }
+        let room = ring_bytes() - k_slen[s];
+        if (room == 0) { return -EAGAIN; }
+        n = min_u(len, room);
+        ring_in(k_sb[s], ring_bytes(), (k_shead[s] + k_slen[s]) % ring_bytes(), src, n);
+        k_slen[s] += n;
+    }
+    output(s);
+    return n as i64;
+}
+
+// Up to len bytes received on s into the program's dst (kept there if
+// peek): how many, 0 at the end, or -errno (-EAGAIN: nothing yet).
+pub fn recv(s: usize, dst: usize, len: usize, peek: bool) i64 {
+    unsafe {
+        if (k_kind[s] == UDP) {
+            var ip: usize = 0;
+            var port: usize = 0;
+            let (n, _) = recvfrom(s, dst, len, peek, mut ip, mut port);
+            return n;
+        }
+        let st = k_state[s];
+        if (k_rlen[s] > 0) {
+            let n = min_u(len, k_rlen[s]);
+            ring_out(k_rb[s], ring_bytes(), k_rhead[s], dst, n);
+            if (!peek) {
+                let before = rcv_window(s);
+                k_rhead[s] = (k_rhead[s] + n) % ring_bytes();
+                k_rlen[s] -= n;
+                // The window opened from (nearly) shut: the peer told.
+                if ((before < k_mss[s] && rcv_window(s) >= k_mss[s]) || (before == 0 && rcv_window(s) > 0)) {
+                    k_ack_now[s] = true;
+                    output(s);
+                }
+            }
+            return n as i64;
+        }
+        if (k_err[s] != 0) { return take_error(s); }
+        if (k_peer_fin[s] || k_shut_rd[s]) { return 0; }
+        if (st == SYN_SENT || st == SYN_RCVD) { return -EAGAIN; }
+        if (st == CLOSED || st == LISTEN) { return if (k_connected[s]) 0 else -ENOTCONN; }
+        if (st == TIME_WAIT || st == CLOSING || st == LAST_ACK) { return 0; }
+        return -EAGAIN;
+    }
+}
+
+// SHUT_RD (0), SHUT_WR (1) or both (2).
+pub fn shutdown(s: usize, how: usize) i64 {
+    unsafe {
+        if (k_kind[s] == UDP) { return if (k_rport[s] == 0) -ENOTCONN else 0; }
+        let st = k_state[s];
+        if (st == LISTEN || st == CLOSED || st == SYN_SENT) {
+            if (st == LISTEN && how != 1) {
+                close_children(s);
+                k_state[s] = CLOSED;
+                wake();
+                return 0;
+            }
+            return -ENOTCONN;
+        }
+        if (how != 1) { k_shut_rd[s] = true; }
+        if (how != 0 && !k_fin_queued[s]) {
+            k_fin_queued[s] = true;
+            output(s);
+        }
+    }
+    wake();
+    return 0;
+}
+
+fn close_children(s: usize) {
+    for (c in 0..MAX) {
+        unsafe {
+            if (k_kind[c] == TCP && k_parent[c] == s) {
+                send_reset(c);
+                free_socket(c);
+            }
+        }
+    }
+}
+
+// The program closed its last file of s: a connection closes in its
+// own time (with a reset if what came was left unread), the rest goes.
+pub fn close(s: usize) {
+    unsafe {
+        k_user[s] = false;
+        if (k_kind[s] == UDP) {
+            free_socket(s);
+            return;
+        }
+        let st = k_state[s];
+        if (st == LISTEN) {
+            close_children(s);
+            free_socket(s);
+            return;
+        }
+        if (st == CLOSED || st == SYN_SENT) {
+            free_socket(s);
+            return;
+        }
+        if (st == SYN_RCVD || k_rlen[s] > 0) {
+            send_reset(s);
+            free_socket(s);
+            return;
+        }
+        if (st == TIME_WAIT) {                          // only ACKs to send: the rings go now
+            free_rings(s);
+            k_slen[s] = 0;
+            return;
+        }
+        if (st == ESTABLISHED || st == CLOSE_WAIT) {
+            k_fin_queued[s] = true;
+            output(s);
+        } else if (st == FIN_WAIT2) {
+            k_wait_at[s] = now_ns + FIN_WAIT2_NS;
+        }
+    }
+}
+
+// What poll would say of s: POLLIN, POLLOUT and the rest.
+pub fn ready(s: usize) u32 {
+    unsafe {
+        var m: u32 = 0;
+        if (k_err[s] != 0) { m |= POLLERR; }
+        if (k_kind[s] == UDP) {
+            m |= POLLOUT;
+            if (k_rlen[s] > 0) { m |= POLLIN; }
+            return m;
+        }
+        let st = k_state[s];
+        if (st == LISTEN) { return if (accept_ready(s)) m | POLLIN else m; }
+        if (st == SYN_SENT || st == SYN_RCVD) { return m; }
+        if (st == CLOSED) { return m | POLLOUT | POLLHUP | (if (k_connected[s] || k_err[s] != 0) POLLIN else 0); }
+        if (k_rlen[s] > 0 || k_peer_fin[s] || k_shut_rd[s]) { m |= POLLIN; }
+        if (k_peer_fin[s]) { m |= POLLRDHUP; }
+        if ((st == ESTABLISHED || st == CLOSE_WAIT) && !k_fin_queued[s] && k_slen[s] < ring_bytes()) { m |= POLLOUT; }
+        if (k_peer_fin[s] && k_fin_queued[s]) { m |= POLLHUP; }
+        return m;
+    }
+}
+
+// ---- UDP --------------------------------------------------------------------------
+
+fn find_udp(dst: usize, dport: usize, src: usize, sport: usize) usize {
+    var any = NONE;
+    for (s in 0..MAX) {
+        unsafe {
+            if (k_kind[s] != UDP || k_lport[s] != dport) { continue; }
+            if (k_lip[s] != 0 && k_lip[s] != dst && !(dst == 0xFFFFFFFF)) { continue; }
+            if (k_rport[s] != 0) {
+                if (k_rport[s] == sport && k_rip[s] == src) { return s; }
+                continue;
+            }
+            any = s;
+        }
+    }
+    return any;
+}
+
+fn udp_input(src: usize, dst: usize, u: usize, n: usize, h: usize, broadcast: bool) {
+    if (n < 8) { return; }
+    let sport = g16(u);
+    let dport = g16(u + 2);
+    let ulen = g16(u + 4);
+    if (ulen < 8 || ulen > n) { return; }
+    if (g16(u + 6) != 0 && fold(sum(u, ulen, pseudo(src, dst, 17, ulen))) != 0) { return; }
+    if (dport == 68 && sport == 67) {
+        dhcp_input(u + 8, ulen - 8);
+        return;
+    }
+    let s = find_udp(dst, dport, src, sport);
+    if (s == NONE) {
+        if (!broadcast && dst != 0xFFFFFFFF) { unreachable(h); }
+        return;
+    }
+    let dlen = ulen - 8;
+    let need = 8 + dlen;
+    unsafe {
+        if (k_rlen[s] + need > ring_bytes()) { return; }  // full: dropped, as UDP may
+        var hd = [8]u8{};
+        let a = ptr_to_int(ptr_of(hd));
+        p32(a, src);
+        p16(a + 4, sport);
+        p16(a + 6, dlen);
+        let tail = (k_rhead[s] + k_rlen[s]) % ring_bytes();
+        ring_in(k_rb[s], ring_bytes(), tail, a, 8);
+        ring_in(k_rb[s], ring_bytes(), (tail + 8) % ring_bytes(), u + 8, dlen);
+        k_rlen[s] += need;
+    }
+    wake();
+}
+
+// A datagram of len bytes from the program's src to ip:port (0: the
+// connected peer): len, or -errno.
+pub fn sendto(s: usize, src: usize, len: usize, ip: usize, port: usize) i64 {
+    unsafe {
+        var dst = ip;
+        var dport = port;
+        if (dport == 0) {
+            if (k_rport[s] == 0) { return -EDESTADDRREQ; }
+            dst = k_rip[s];
+            dport = k_rport[s];
+        }
+        if (dst == 0) { dst = LOOPBACK; }
+        if (len + 28 > mtu_for(dst)) { return -EMSGSIZE; }
+        let from = if (k_lip[s] != 0) k_lip[s] else source_for(dst);
+        if (from == 0 && dst != 0xFFFFFFFF) { return -ENETUNREACH; }
+        if (k_lport[s] == 0) {
+            let r = bind(s, 0, 0);
+            if (r < 0) { return r; }
+        }
+        let u = out + 34;
+        p16(u, k_lport[s]);
+        p16(u + 2, dport);
+        p16(u + 4, 8 + len);
+        p16(u + 6, 0);
+        copy(u + 8, src, len);
+        var c = fold(sum(u, 8 + len, pseudo(from, dst, 17, 8 + len)));
+        if (c == 0) { c = 0xFFFF; }
+        p16(u + 6, c);
+        if (!ip_send(from, dst, 17, 8 + len)) { return if (is_local(dst)) -EAGAIN else len as i64; }
+    }
+    return len as i64;
+}
+
+// The next datagram on s into the program's dst (len bytes of it, the
+// rest dropped; kept if peek), its sender in ip and port: (bytes copied,
+// its whole length), or (-errno, 0).
+pub fn recvfrom(s: usize, dst: usize, len: usize, peek: bool, ip: mut usize, port: mut usize) (i64, usize) {
+    unsafe {
+        if (k_kind[s] == TCP) {
+            ip = k_rip[s];
+            port = k_rport[s];
+            let n = recv(s, dst, len, peek);
+            return (n, if (n > 0) n as usize else 0);
+        }
+        if (k_rlen[s] == 0) {
+            if (k_err[s] != 0) { return (take_error(s), 0); }
+            return (-EAGAIN, 0);
+        }
+        var hd = [8]u8{};
+        let a = ptr_to_int(ptr_of(hd));
+        let size = ring_bytes();
+        ring_out(k_rb[s], size, k_rhead[s], a, 8);
+        ip = g32(a);
+        port = g16(a + 4);
+        let dlen = g16(a + 6);
+        let n = min_u(len, dlen);
+        ring_out(k_rb[s], size, (k_rhead[s] + 8) % size, dst, n);
+        if (!peek) {
+            k_rhead[s] = (k_rhead[s] + 8 + dlen) % size;
+            k_rlen[s] -= 8 + dlen;
+        }
+        return (n as i64, dlen);
+    }
+}
+
+// ---- DHCP -------------------------------------------------------------------------
+
+let D_OFF: u8 = 0;
+let D_DISCOVER: u8 = 1;
+let D_REQUEST: u8 = 2;
+let D_BOUND: u8 = 3;
+
+var dhcp_state: u8;
+var dhcp_xid: usize;
+var dhcp_at: u64;                       // when to send again
+var dhcp_tries: usize;
+var offered: usize;
+var offer_server: usize;
+var offer_mask: usize;
+var offer_gw: usize;
+var offer_dns: usize;
+
+fn dhcp_start() {
+    unsafe {
+        dhcp_state = D_DISCOVER;
+        dhcp_xid = initial_seq();
+        dhcp_at = 0;
+        dhcp_tries = 0;
+    }
+    dhcp_send();
+}
+
+fn dhcp_send() {
+    let st = unsafe { dhcp_state };
+    if (st != D_DISCOVER && st != D_REQUEST) { return; }
+    let u = unsafe { out } + 34;
+    let b = u + 8;
+    fill(b, 0, 300);
+    p8(b, 1);                                               // BOOTREQUEST
+    p8(b + 1, 1);
+    p8(b + 2, 6);
+    p32(b + 4, unsafe { dhcp_xid });
+    p16(b + 10, 0x8000);                                    // answers broadcast: no address to take them at yet
+    for (k in 0..(6 as usize)) { p8(b + 28 + k, unsafe { my_mac[k] } as usize); }
+    p32(b + 236, 0x63825363);
+    var o = b + 240;
+    p8(o, 53);
+    p8(o + 1, 1);
+    p8(o + 2, if (st == D_DISCOVER) 1 else 3);              // DHCPDISCOVER, DHCPREQUEST
+    o += 3;
+    if (st == D_REQUEST) {
+        p8(o, 50);
+        p8(o + 1, 4);
+        p32(o + 2, unsafe { offered });
+        p8(o + 6, 54);
+        p8(o + 7, 4);
+        p32(o + 8, unsafe { offer_server });
+        o += 12;
+    }
+    p8(o, 55);                                              // asking for: mask, router, DNS
+    p8(o + 1, 3);
+    p8(o + 2, 1);
+    p8(o + 3, 3);
+    p8(o + 4, 6);
+    p8(o + 5, 255);
+    let len: usize = 300;
+    p16(u, 68);
+    p16(u + 2, 67);
+    p16(u + 4, 8 + len);
+    p16(u + 6, 0);
+    p16(u + 6, fold(sum(u, 8 + len, pseudo(0, 0xFFFFFFFF, 17, 8 + len))));
+    _ = ip_send(0, 0xFFFFFFFF, 17, 8 + len);
+    unsafe {
+        dhcp_tries += 1;
+        let wait = if (dhcp_tries < 4) 1000 * MS else 4000 * MS;
+        dhcp_at = now_ns + wait;
+    }
+}
+
+fn dhcp_input(b: usize, n: usize) {
+    if (n < 240 || g8(b) != 2 || g32(b + 4) != unsafe { dhcp_xid } || g32(b + 236) != 0x63825363) { return; }
+    let yi = g32(b + 16);
+    var kind: usize = 0;
+    var server: usize = 0;
+    var mask: usize = 0;
+    var gw: usize = 0;
+    var dns: usize = 0;
+    var o = b + 240;
+    while (o < b + n) {
+        let code = g8(o);
+        if (code == 255) { break; }
+        if (code == 0) {
+            o += 1;
+            continue;
+        }
+        if (o + 1 >= b + n) { break; }
+        let l = g8(o + 1);
+        if (o + 2 + l > b + n) { break; }
+        if (code == 53 && l >= 1) { kind = g8(o + 2); }
+        if (code == 54 && l >= 4) { server = g32(o + 2); }
+        if (code == 1 && l >= 4) { mask = g32(o + 2); }
+        if (code == 3 && l >= 4) { gw = g32(o + 2); }
+        if (code == 6 && l >= 4) { dns = g32(o + 2); }
+        o += 2 + l;
+    }
+    let st = unsafe { dhcp_state };
+    if (kind == 2 && st == D_DISCOVER) {                    // an offer: asked for
+        unsafe {
+            offered = yi;
+            offer_server = server;
+            dhcp_state = D_REQUEST;
+            dhcp_tries = 0;
+        }
+        dhcp_send();
+    } else if (kind == 5 && st == D_REQUEST) {              // acknowledged: ours
+        unsafe {
+            my_ip = yi;
+            my_mask = if (mask != 0) mask else 0xFFFFFF00;
+            my_gw = gw;
+            my_dns = dns;
+            dhcp_state = D_BOUND;
+        }
+        // An announcement (a gratuitous ARP: a request for its own address),
+        // so that the network learns where the address is now, rather than
+        // having to ask when a connection to it comes (QEMU's user network
+        // holds that connection's first packet until it knows).
+        arp_send(1, unsafe { my_ip }, 0);
+        unsafe { net_configured(); }
+        wake();
+    } else if (kind == 6 && st == D_REQUEST) {              // refused: from the start
+        dhcp_start();
+    }
+}
+
+fn dhcp_timer(now: u64) {
+    let st = unsafe { dhcp_state };
+    if ((st == D_DISCOVER || st == D_REQUEST) && now >= unsafe { dhcp_at }) {
+        if (st == D_REQUEST && unsafe { dhcp_tries } >= 4) { unsafe { dhcp_state = D_DISCOVER; } }
+        dhcp_send();
+    }
+}

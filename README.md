@@ -333,6 +333,69 @@ QEMU's monitor (`device_add`, `device_del`).
 and back and checks it with `e2fsck`; `os-keys-test.py` types on the USB
 keyboard too.
 
+### The network: TCP/IP
+
+`e1000/` drives Intel's 8254x and 82574L Ethernet cards, which are QEMU's
+`e1000` and `e1000e`. Each card gets 128 receive and 128 transmit
+descriptors with 2 KiB buffers. It interrupts by MSI if it has MSI (the
+e1000e), otherwise by its PCI pin through the IO-APIC, on the line the
+firmware wrote into its configuration space. With neither, the kernel
+polls it on every timer tick. `net/` is the IPv4 stack:
+
+- ARP, with a table of 32 addresses and room for 8 frames waiting for an
+  answer. After DHCP the stack announces its address.
+- ICMP echo, and port unreachable both ways: a UDP send to a closed port
+  gets `ECONNREFUSED`.
+- UDP and TCP. TCP has the MSS option, 64 KiB send and receive rings, and
+  a window. Retransmission timeouts follow RFC 6298's RTT estimates;
+  after a timeout or three duplicate ACKs it goes back N. It probes a
+  zero window, keeps `TIME_WAIT` for 2 s, and accepts backlogs up to 128.
+- Loopback: `127.0.0.0/8` and the stack's own address, through a 256 KiB
+  queue.
+- A DHCP client. It prints `net: 10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3`
+  and writes `/etc/resolv.conf`.
+
+`AF_INET` sockets, stream and datagram, work through the same calls as
+Unix sockets:
+
+- `connect` (non-blocking too, with `EINPROGRESS`), `bind`, `listen`,
+  `accept4`, `shutdown`, `getsockname`, `getpeername` and `getsockopt`
+  (`SO_ERROR` and the rest);
+- the `send` and `recv` family including `sendmmsg` and `recvmmsg`, with
+  `MSG_PEEK`, `MSG_WAITALL`, `MSG_TRUNC` and `MSG_NOSIGNAL` (otherwise
+  `EPIPE` and `SIGPIPE`);
+- `FIONREAD`, `FIONBIO`, and readiness for `poll`, `select` and `epoll`.
+
+Netlink's routing family answers dump requests for the links (`lo`, and
+`eth0` with a card), their IPv4 addresses and the routes. glibc needs
+this: `getaddrinfo` asks which addresses the machine has before it sorts
+the answers, and aborts on an empty reply. `getifaddrs` and Firefox ask
+too. Other requests get `EOPNOTSUPP`, nothing can change the network this
+way, and no notifications are sent.
+
+The boot tree has BusyBox's `wget`, `nc`, `httpd`, `nslookup` and
+`telnet`, plus an `/etc/hosts`. `user/inet.c` checks the stack over
+loopback, 33 checks in `os-test.sh`; with an `ADDRESS:PORT` argument it
+fetches a page over HTTP. `user/resolve.c`, built against glibc, prints
+what `getifaddrs` and `getaddrinfo` see. `os-net-test.sh` boots with each card on QEMU's
+user network, with a web server on the host:
+
+- the guest fetches a page and 8 MiB from the host (checked by SHA-256),
+  and looks up a name through QEMU's DNS;
+- glibc lists the interfaces' addresses and resolves a name, both through
+  netlink;
+- the host fetches a page and 4 MiB from BusyBox `httpd` in the guest,
+  through a forwarded port.
+
+The kernel monitor's `net` shows the address, packet counts, the card's
+rings and interrupts, and every socket with its state. There is no IPv6,
+no IP fragments (they are dropped), no congestion control, and no
+window scaling, SACK or timestamps.
+
+`NIC=e1000` picks the card (`e1000e` is the default; `none` gives no
+card), and `HOSTFWD=tcp:127.0.0.1:8080-:80` forwards a host port to the
+guest.
+
 ![zsh on BunnyHopper OS, on the VGA screen](docs/os-zsh.png)
 
 ![zsh: colours, a script with #!, files in /tmp, a background job](docs/os-zsh-session.png)
@@ -356,6 +419,8 @@ KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
 ./os-usb-test.sh                   # a USB stick, checked with e2fsck
 ./os-sata-test.sh                  # a SATA disk: files, raw dd, NCQ
 ./os-hotplug-test.py               # USB sticks and a keyboard plugged in and out
+./os-net-test.sh                   # TCP/IP: both ways between the host and the guest, both cards
+HOSTFWD=tcp:127.0.0.1:8080-:80 ./os-run.sh   # the host's port 8080 to the guest's 80
 SATA=disk.img ./os-run.sh          # disk.img on an AHCI controller, as /dev/sda
 USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
 DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
@@ -625,8 +690,15 @@ renders without a compositor ([its picture](docs/os-firefox-headless.png)).
 `run-firefox` switches off what a desktop would have and this kernel
 hasn't: the sandbox (seccomp and namespaces), the crash reporter, and
 updates; its `user.js` skips the first-run pages and keeps to one process
-for web content and none for the network. There's no TCP yet, so pages
-come from files. Firefox runs as seven processes, sharing `libxul.so`'s
+for web content and none for the network. It loads pages from a web
+server on the host too, at `http://10.0.2.2:PORT/`. Its `user.js` turns
+off what would call the outside world: connectivity and captive-portal
+checks, DNS over HTTPS, prefetching, Safe Browsing, remote settings,
+push, add-on and region lookups, and GMP downloads.
+
+![Firefox 161 on BunnyHopper OS, a page from the host over TCP](docs/os-firefox-net.png)
+
+Firefox runs as seven processes, sharing `libxul.so`'s
 126 MiB of code, in about 700 MiB. Headless, it renders the page and
 exits in 6 seconds from a fresh boot, and in 3 the next time, its files
 in the page cache.

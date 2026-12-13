@@ -72,7 +72,7 @@ def run(keys, want, label, extra=(), options=''):
         serial = os.path.join(tmp, 'serial')
         cmd = ['qemu-system-x86_64', '-accel', 'kvm', '-accel', 'tcg', '-cpu', 'max', '-m', '512',
                '-kernel', 'build/os.bin', '-initrd', modules(), '-append', 'keymap=fi' + options,
-               '-serial', 'file:' + serial, '-display', 'none', '-no-reboot',
+               '-serial', 'file:' + serial, '-display', 'none', '-no-reboot', '-nic', 'none',
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04',
                '-monitor', f'unix:{sock},server,nowait', *extra]
         q = subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.DEVNULL)

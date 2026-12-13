@@ -1,10 +1,12 @@
 #!/bin/sh
 # Builds the file tree that the OS kernel boots with, in ../build/root:
-# - /bin/hello, upper, crash, fork, spin, unix and kms: static Linux x86-64 binaries against musl,
+# - /bin/hello, upper, crash, fork, spin, unix, inet and kms: static Linux x86-64 binaries against musl,
 #   with zig's C compiler (from PyPI, pinned);
-# - /bin/hello-glibc: hello.c linked dynamically against this machine's
-#   glibc, with copies of its dynamic loader (/lib64) and libraries
-#   (/lib/x86_64-linux-gnu, where the loader looks first);
+# - /bin/hello-glibc and /bin/resolve: hello.c and resolve.c (glibc's
+#   getaddrinfo and getifaddrs, through the kernel's netlink) linked
+#   dynamically against this machine's glibc, with copies of its dynamic
+#   loader (/lib64) and libraries (/lib/x86_64-linux-gnu, where the loader
+#   looks first);
 # - with $BHOPC set, BunnyHopper programs, built as usual (they link glibc
 #   dynamically): /bin/sh (bsh.bhop, the shell), /bin/bhello and
 #   /bin/fbbunny (../fbbunny.bhop, which shares the renderer with the
@@ -16,17 +18,19 @@
 #   /etc/passwd and /etc/zsh/zshrc;
 # - /bin/busybox, if this machine has a static one, with links for its
 #   applets (ls, grep, sed, awk, vi, less, ...);
-# - /etc/motd.
+# - /etc/motd, /etc/hosts and /etc/nsswitch.conf (the kernel writes
+#   /etc/resolv.conf when DHCP gives it a DNS server).
 set -eu
 cd "$(dirname "$0")"
 root=../build/root
 rm -rf "$root"
 mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu"
 CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target x86_64-linux-musl -static -O2 -Wall -Wextra"
-for p in hello upper crash fork spin unix kms evtest pty; do
+for p in hello upper crash fork spin unix inet kms evtest pty; do
     $CC -o "$root/bin/$p" "$p.c"
 done
 cc -O2 -Wall -Wextra -o "$root/bin/hello-glibc" hello.c
+cc -O2 -Wall -Wextra -o "$root/bin/resolve" resolve.c
 interp=$(readelf -lW "$root/bin/hello-glibc" | sed -n 's/.*interpreter: \(.*\)]/\1/p')
 mkdir -p "$root$(dirname "$interp")"
 cp -L "$interp" "$root$interp"
@@ -78,10 +82,13 @@ if [ -n "$busybox" ] && file -L "$busybox" | grep -q 'statically linked'; then
              egrep env expand expr factor false fgrep find fold grep head hexdump id less ln ls \
              md5sum mkdir more mount mv nl nproc od paste printf readlink realpath reset rev rm rmdir sed seq sha1sum \
              sha256sum sleep sort stat strings stty sync tac tail tee test time timeout touch tr true truncate tty \
-             umount uname uniq vi watch wc which whoami xargs xxd yes; do
+             umount uname uniq vi watch wc which whoami xargs xxd yes \
+             wget nc httpd nslookup telnet; do
         ln -s busybox "$root/bin/$a"
     done
 fi
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
+printf 'hosts: files dns\n' > "$root/etc/nsswitch.conf"
 cat > "$root/etc/motd" <<'MOTD'
 Welcome to BunnyHopper OS. This is bsh, a shell in BunnyHopper.
 Try: help, ls -l /bin, cd /lib, cat /etc/motd, hello, fbbunny.

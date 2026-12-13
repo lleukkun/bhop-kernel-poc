@@ -137,5 +137,14 @@ pub fn route_isa(irq: usize, vector: u32) bool {
     return route(unsafe { isa_gsi[irq] }, vector, (f & 3) == 3, ((f >> 2) & 3) == 3);
 }
 
+// A PCI device's pin, as the firmware routed it to ISA interrupt irq:
+// level-triggered, as PCI's are, active low only if ACPI says so (QEMU's
+// say active high).
+pub fn route_pci(irq: usize, vector: u32) bool {
+    if (irq >= 16) { return false; }
+    let f = unsafe { isa_flags[irq] };
+    return route(unsafe { isa_gsi[irq] }, vector, (f & 3) == 3, true);
+}
+
 // With the IO-APICs taking the pins, LINT0 (the 8259's) masked.
 pub fn lint0_off() { lapic_w(0x350, 0x10000); }

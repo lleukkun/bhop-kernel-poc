@@ -33,7 +33,7 @@ printf '%s\n' 'exit' 'exit'
 sleep 1
 printf '%s\n' 'mem' 'halt'
 sleep 1
-} | timeout 90 ./os-run.sh 2>&1 | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tr -d '\r' > "$out"
+} | NIC=none timeout 90 ./os-run.sh 2>&1 | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tr -d '\r' > "$out"
 status=0
 check() {
     if grep -qF -- "$1" "$out"; then echo "ok    $1"; else echo "FAIL  $1"; status=1; fi

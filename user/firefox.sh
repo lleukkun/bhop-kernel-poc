@@ -112,6 +112,27 @@ user_pref("dom.ipc.processCount.webIsolated", 1);
 user_pref("fission.autostart", false);
 user_pref("dom.ipc.processPrelaunch.enabled", false);
 user_pref("network.process.enabled", false);
+user_pref("network.manage-offline-status", false);
+user_pref("network.trr.mode", 5);
+user_pref("network.captive-portal-service.enabled", false);
+user_pref("network.connectivity-service.enabled", false);
+user_pref("network.dns.disablePrefetch", true);
+user_pref("network.prefetch-next", false);
+user_pref("dom.security.https_first", false);
+user_pref("browser.safebrowsing.malware.enabled", false);
+user_pref("browser.safebrowsing.phishing.enabled", false);
+user_pref("browser.safebrowsing.downloads.enabled", false);
+user_pref("browser.safebrowsing.update.enabled", false);
+user_pref("dom.push.connection.enabled", false);
+user_pref("extensions.getAddons.cache.enabled", false);
+user_pref("browser.region.update.enabled", false);
+user_pref("browser.region.network.url", "");
+user_pref("media.gmp-manager.url", "");
+user_pref("media.gmp-provider.enabled", false);
+user_pref("browser.topsites.contile.enabled", false);
+user_pref("browser.newtabpage.activity-stream.feeds.topsites", false);
+user_pref("services.settings.server", "http://127.0.0.1:1/");
+user_pref("geo.enabled", false);
 JS
 cat > "$tree/run-firefox" <<'SH'
 #!/bin/ash

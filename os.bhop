@@ -31,6 +31,8 @@ import "apic";
 import "usb";
 import "ahci";
 import "bochs";
+import "e1000";
+import "net";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -1826,6 +1828,9 @@ fn put_file(f: usize) {
             wake(CH_IO);
         } else if (kind == EPOLL) {
             ep_used[f_obj[f]] = false;
+        } else if (kind == SOCK && inet(f_obj[f])) {
+            net.close(f_obj[f] - INET);
+            net_kick();
         } else if (kind == SOCK) {
             sock_release(f_obj[f]);
         } else if (kind == DRM) {
@@ -3499,6 +3504,7 @@ fn interrupt(vector: u64, from_user: bool) {
         }
         timers_tick(now);
         drm_tick(now);
+        net_kick();                                         // a card without MSI, the loopback, TCP's timers
     }
     if (!unsafe { usb_irq }) {
         usb_keys();
@@ -3576,14 +3582,17 @@ fn ksyscall(frame: usize) {
         42 => sys_connect(a, b, c),
         43 => sys_accept4(a, b, c, 0),
         288 => sys_accept4(a, b, c, d),
-        44 => sys_sendto(a, b, c, d),
+        44 => sys_sendto(a, b, c, d, e, g),
         45 => sys_recvfrom(a, b, c, d, e, g),
         46 => sys_sendmsg(a, b, c),
         47 => sys_recvmsg(a, b, c),
         48 => sys_shutdown(a, b),
         49 => sys_bind(a, b, c),
-        50 => sys_listen(a),
-        51, 52 => sys_getsockname(a, b, c),                 // getpeername: as unnamed
+        50 => sys_listen(a, b),
+        51 => sys_getsockname(a, b, c),
+        52 => sys_getpeername(a, b, c),
+        299 => sys_recvmmsg(a, b, c, d),
+        307 => sys_sendmmsg(a, b, c, d),
         53 => sys_socketpair(a, b, c, d),
         54 => if (kind_of(a) == SOCK) 0 else -ENOTSOCK,     // setsockopt
         55 => sys_getsockopt(a, b, c, d, e),
@@ -4146,6 +4155,7 @@ var s_pid: [512]usize;                   // the process that made it
 var s_node: [512]usize;                  // its name, or NONE
 var s_backlog: [8192]usize;             // BACKLOG each: connections not yet accepted
 var s_blen: [512]usize;
+var s_proto: [512]u8;                    // a netlink socket's protocol: 0 routing (answered), 15 udev's
 var r_file: [32768]usize;                // MAX_RIGHTS each: open files sent to it
 var r_at: [32768]usize;                  // and the byte (counted as s_taken) they came with
 var r_len: [512]usize;
@@ -4225,14 +4235,15 @@ fn sock_of(fd: usize) (usize, i64) {
 }
 
 fn sys_socket(domain: usize, kind: usize, proto: usize) i64 {
-    _ = proto;
     let t = kind & 0xF;
     var state: u8 = 0;
     if (domain == 1 && (t == 1 || t == 5)) { state = S_NEW; }                // AF_UNIX, stream or seqpacket
     if (domain == 16) { state = S_NETLINK; }                                // AF_NETLINK
+    if (domain == 2) { return inet_socket(kind, proto); }                   // AF_INET
     if (state == 0) { return if (domain == 1) -EPROTONOSUPPORT else -EAFNOSUPPORT; }
     let s = new_socket(state);
     if (s == NONE) { return -ENFILE; }
+    unsafe { s_proto[s] = (proto & 0xFF) as u8; }
     let f = new_file(SOCK, 0, s, 2 | (kind & O_NONBLOCK));
     if (f == NONE) {
         sock_release(s);
@@ -4302,6 +4313,11 @@ fn sys_bind(fd: usize, addr: usize, len: usize) i64 {
     let (_, r) = sock_of(fd);
     if (r < 0) { return r; }
     let s = r as usize;
+    if (inet(s)) {
+        let (e, ip, port) = sin_read(addr, len);
+        if (e != 0) { return if (e < 0) e else -EAFNOSUPPORT; }
+        return net.bind(s - INET, ip, port);
+    }
     if (unsafe { s_state[s] } == S_NETLINK) { return 0; }
     if (unsafe { s_state[s] } != S_NEW || unsafe { s_node[s] } != NONE) { return -EINVAL; }
     let path = sun_path(addr, len);
@@ -4323,10 +4339,11 @@ fn sys_bind(fd: usize, addr: usize, len: usize) i64 {
     return 0;
 }
 
-fn sys_listen(fd: usize) i64 {
+fn sys_listen(fd: usize, backlog: usize) i64 {
     let (_, r) = sock_of(fd);
     if (r < 0) { return r; }
     let s = r as usize;
+    if (inet(s)) { return net.listen(s - INET, backlog & 0xFFFFFFFF); }
     if (unsafe { s_state[s] } == S_LISTEN) { return 0; }
     if (unsafe { s_state[s] } != S_NEW) { return -EINVAL; }
     unsafe { s_state[s] = S_LISTEN; }
@@ -4335,9 +4352,10 @@ fn sys_listen(fd: usize) i64 {
 
 // Connected at once, the other end waiting to be accepted, as on Linux.
 fn sys_connect(fd: usize, addr: usize, len: usize) i64 {
-    let (_, r) = sock_of(fd);
+    let (cf, r) = sock_of(fd);
     if (r < 0) { return r; }
     let s = r as usize;
+    if (inet(s)) { return inet_connect(cf, s - INET, addr, len); }
     let state = unsafe { s_state[s] };
     if (state == S_NETLINK) { return 0; }
     if (state == S_CONN) { return -EISCONN; }
@@ -4369,6 +4387,7 @@ fn sys_accept4(fd: usize, addr: usize, addrlen: usize, flags: usize) i64 {
     let (f, r) = sock_of(fd);
     if (r < 0) { return r; }
     let s = r as usize;
+    if (inet(s)) { return inet_accept(f, s - INET, addr, addrlen, flags); }
     if (unsafe { s_state[s] } != S_LISTEN) { return -EINVAL; }
     while (unsafe { s_blen[s] } == 0) {
         if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
@@ -4395,6 +4414,11 @@ fn sys_shutdown(fd: usize, how: usize) i64 {
     let (_, r) = sock_of(fd);
     if (r < 0) { return r; }
     let s = r as usize;
+    if (inet(s)) {
+        let e = net.shutdown(s - INET, how);
+        net_kick();
+        return e;
+    }
     if (unsafe { s_state[s] } != S_CONN) { return -ENOTCONN; }
     unsafe {
         if (how != 1) { s_hup[s] = true; }                  // SHUT_RD, SHUT_RDWR
@@ -4410,6 +4434,15 @@ fn sys_getsockopt(fd: usize, level: usize, opt: usize, val: usize, lenp: usize) 
     let s = r as usize;
     if (!user_ok(lenp, 4, true)) { return -EFAULT; }
     let room = unsafe { *int_to_ptr[u32](lenp) } as usize;
+    if (inet(s)) {
+        if (room < 4 || !user_ok(val, 4, true)) { return -EINVAL; }
+        let v = inet_getsockopt(s - INET, level, opt);
+        unsafe {
+            *int_to_ptr[u32](val) = v as u32;
+            *int_to_ptr[u32](lenp) = 4;
+        }
+        return 0;
+    }
     if (level == 1 && opt == 17) {                          // SO_PEERCRED: pid, uid, gid
         if (room < 12 || !user_ok(val, 12, true)) { return -EINVAL; }
         let p = unsafe { s_peer[s] };
@@ -4439,12 +4472,35 @@ fn sys_getsockopt(fd: usize, level: usize, opt: usize, val: usize, lenp: usize) 
 fn sys_getsockname(fd: usize, addr: usize, lenp: usize) i64 {
     let (_, r) = sock_of(fd);
     if (r < 0) { return r; }
+    if (inet(r as usize)) {
+        let (ip, port) = net.local(r as usize - INET);
+        sin_write(addr, lenp, ip, port);
+        return 0;
+    }
     if (!user_ok(lenp, 4, true) || unsafe { *int_to_ptr[u32](lenp) } < 2 || !user_ok(addr, 2, true)) { return -EINVAL; }
+    if (unsafe { s_state[r as usize] } == S_NETLINK) {
+        nl_name(r as usize, addr, lenp, true);
+        return 0;
+    }
     unsafe {
         *int_to_ptr[u16](addr) = if (s_state[r as usize] == S_NETLINK) 16 else 1;
         *int_to_ptr[u32](lenp) = 2;
     }
     return 0;
+}
+
+// A Unix socket's peer is unnamed, as getsockname has it.
+fn sys_getpeername(fd: usize, addr: usize, lenp: usize) i64 {
+    let (_, r) = sock_of(fd);
+    if (r < 0) { return r; }
+    if (inet(r as usize)) {
+        let id = r as usize - INET;
+        if (!net.connected(id)) { return -ENOTCONN; }
+        let (ip, port) = net.remote(id);
+        sin_write(addr, lenp, ip, port);
+        return 0;
+    }
+    return sys_getsockname(fd, addr, lenp);
 }
 
 // Bytes from the program's iovecs into socket s's peer, with rights
@@ -4521,7 +4577,7 @@ fn sock_recv(f: usize, s: usize, iov: usize, count: usize, ctrl: usize, room: us
     var want: usize = 0;
     for (i in 0..count) { want += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
     let nonblock = unsafe { f_flags[f] & O_NONBLOCK } != 0 || (flags & MSG_DONTWAIT) != 0;
-    if (unsafe { s_state[s] } == S_NETLINK) { return if (nonblock) -EAGAIN else 0; }
+    if (unsafe { s_state[s] } == S_NETLINK) { return nl_recv(f, s, iov, count, flags, 0, 0, flags_at); }
     if (unsafe { s_state[s] } != S_CONN) { return -ENOTCONN; }
     while (unsafe { s_len[s] } == 0 && unsafe { r_len[s] } == 0) {
         if (unsafe { s_hup[s] } || unsafe { s_peer[s] } == NONE) { return 0; }
@@ -4601,20 +4657,38 @@ fn iov_ok(iov: usize, count: usize, write: bool) bool {
 // write and read on a socket: one iovec.
 fn sock_write(f: usize, buf: usize, len: usize) i64 {
     let iov = [2]usize{ buf, len };
+    if (!inet(unsafe { f_obj[f] }) && unsafe { s_state[f_obj[f]] } == S_NETLINK) { return nl_send(unsafe { f_obj[f] }, unsafe { ptr_to_int(ptr_of(iov)) }, 1); }
+    if (inet(unsafe { f_obj[f] })) { return inet_send(f, unsafe { f_obj[f] } - INET, unsafe { ptr_to_int(ptr_of(iov)) }, 1, 0, 0, 0); }
     let none = [1]usize{ 0 };
     return sock_send(f, unsafe { f_obj[f] }, unsafe { ptr_to_int(ptr_of(iov)) }, 1, none[..0], 0);
 }
 
 fn sock_read(f: usize, buf: usize, len: usize) i64 {
     let iov = [2]usize{ buf, len };
+    if (inet(unsafe { f_obj[f] })) { return inet_recv(f, unsafe { f_obj[f] } - INET, unsafe { ptr_to_int(ptr_of(iov)) }, 1, 0, 0, 0, 0); }
     return sock_recv(f, unsafe { f_obj[f] }, unsafe { ptr_to_int(ptr_of(iov)) }, 1, 0, 0, 0, 0, 0);
 }
 
-fn sys_sendto(fd: usize, buf: usize, len: usize, flags: usize) i64 {
+fn sys_sendto(fd: usize, buf: usize, len: usize, flags: usize, dest: usize, destlen: usize) i64 {
     let (f, r) = sock_of(fd);
     if (r < 0) { return r; }
     if (!user_ok(buf, len, false)) { return -EFAULT; }
-    if (unsafe { s_state[r as usize] } == S_NETLINK) { return len as i64; }
+    if (inet(r as usize)) {
+        let iov = [2]usize{ buf, len };
+        var ip: usize = 0;
+        var port: usize = 0;
+        if (dest != 0 && net.kind(r as usize - INET) == net.UDP) {
+            let (e, a, p) = sin_read(dest, destlen);
+            if (e < 0) { return e; }
+            ip = a;
+            port = p;
+        }
+        return inet_send(f, r as usize - INET, unsafe { ptr_to_int(ptr_of(iov)) }, 1, flags, ip, port);
+    }
+    if (unsafe { s_state[r as usize] } == S_NETLINK) {
+        let iov = [2]usize{ buf, len };
+        return nl_send(r as usize, unsafe { ptr_to_int(ptr_of(iov)) }, 1);
+    }
     let iov = [2]usize{ buf, len };
     let none = [1]usize{ 0 };
     return sock_send(f, r as usize, unsafe { ptr_to_int(ptr_of(iov)) }, 1, none[..0], flags);
@@ -4624,9 +4698,16 @@ fn sys_recvfrom(fd: usize, buf: usize, len: usize, flags: usize, addr: usize, ad
     let (f, r) = sock_of(fd);
     if (r < 0) { return r; }
     if (!user_ok(buf, len, true)) { return -EFAULT; }
+    if (inet(r as usize)) {
+        let iov = [2]usize{ buf, len };
+        return inet_recv(f, r as usize - INET, unsafe { ptr_to_int(ptr_of(iov)) }, 1, flags, addr, addrlen, 0);
+    }
+    let iov = [2]usize{ buf, len };
+    if (unsafe { s_state[r as usize] } == S_NETLINK) {
+        return nl_recv(f, r as usize, unsafe { ptr_to_int(ptr_of(iov)) }, 1, flags, addr, addrlen, 0);
+    }
     if (addrlen != 0 && user_ok(addrlen, 4, true)) { unsafe { *int_to_ptr[u32](addrlen) = 0; } }
     _ = addr;
-    let iov = [2]usize{ buf, len };
     return sock_recv(f, r as usize, unsafe { ptr_to_int(ptr_of(iov)) }, 1, 0, 0, 0, 0, flags);
 }
 
@@ -4639,11 +4720,19 @@ fn sys_sendmsg(fd: usize, msg: usize, flags: usize) i64 {
     let (iov, count, ctrl, clen) = unsafe { (*int_to_ptr[usize](msg + 16), *int_to_ptr[usize](msg + 24),
                                              *int_to_ptr[usize](msg + 32), *int_to_ptr[usize](msg + 40)) };
     if (!iov_ok(iov, count, false)) { return -EFAULT; }
-    if (unsafe { s_state[r as usize] } == S_NETLINK) {
-        var total: usize = 0;
-        for (i in 0..count) { total += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
-        return total as i64;
+    if (inet(r as usize)) {
+        let (name, namelen) = unsafe { (*int_to_ptr[usize](msg), *int_to_ptr[u32](msg + 8) as usize) };
+        var ip: usize = 0;
+        var port: usize = 0;
+        if (name != 0 && namelen != 0 && net.kind(r as usize - INET) == net.UDP) {
+            let (e, a, p) = sin_read(name, namelen);
+            if (e < 0) { return e; }
+            ip = a;
+            port = p;
+        }
+        return inet_send(f, r as usize - INET, iov, count, flags, ip, port);
     }
+    if (unsafe { s_state[r as usize] } == S_NETLINK) { return nl_send(r as usize, iov, count); }
     var rights = [64]usize{};
     var n: usize = 0;
     if (clen > 0) {
@@ -4678,14 +4767,26 @@ fn sys_recvmsg(fd: usize, msg: usize, flags: usize) i64 {
                                              *int_to_ptr[usize](msg + 32), *int_to_ptr[usize](msg + 40)) };
     if (!iov_ok(iov, count, true)) { return -EFAULT; }
     if (clen > 0 && !user_ok(ctrl, clen, true)) { return -EFAULT; }
+    if (inet(r as usize)) {
+        unsafe { *int_to_ptr[u64](msg + 40) = 0; }         // no control messages
+        let name = unsafe { *int_to_ptr[usize](msg) };
+        return inet_recv(f, r as usize - INET, iov, count, flags, name, if (name != 0) msg + 8 else 0, msg + 48);
+    }
+    if (unsafe { s_state[r as usize] } == S_NETLINK) {
+        unsafe { *int_to_ptr[u64](msg + 40) = 0; }
+        unsafe { *int_to_ptr[u32](msg + 48) = 0; }
+        let name = unsafe { *int_to_ptr[usize](msg) };
+        return nl_recv(f, r as usize, iov, count, flags, name, if (name != 0) msg + 8 else 0, msg + 48);
+    }
     unsafe { *int_to_ptr[u32](msg + 8) = 0; }               // no name
     return sock_recv(f, r as usize, iov, count, ctrl, if (ctrl == 0) 0 else clen, msg + 40, msg + 48, flags);
 }
 
 fn sock_ready(s: usize) u32 {
+    if (inet(s)) { return net.ready(s - INET); }
     unsafe {
         let state = s_state[s];
-        if (state == S_NETLINK) { return POLLOUT; }
+        if (state == S_NETLINK) { return if (s_len[s] > 0) POLLOUT | POLLIN else POLLOUT; }
         if (state == S_LISTEN) { return if (s_blen[s] > 0) POLLIN else 0; }
         if (state != S_CONN) { return POLLOUT | POLLHUP; }
         var m: u32 = 0;
@@ -4695,6 +4796,731 @@ fn sock_ready(s: usize) u32 {
         if (p != NONE && !s_hup[p] && s_len[p] < sock_size()) { m |= POLLOUT; }
         return m;
     }
+}
+
+// ---- netlink's routing family ---------------------------------------------
+//
+// Enough of NETLINK_ROUTE for glibc's getaddrinfo and getifaddrs, and for
+// programs that look at the network (Firefox): dumps of the links (lo,
+// and eth0 with a card), of their IPv4 addresses and of the routes, each
+// as messages ending with NLMSG_DONE; anything else gets NLMSG_ERROR
+// EOPNOTSUPP. Nothing changes the network this way, and no notifications
+// come. The answers wait in the socket's ring, whole messages read at a
+// time. udev's netlink sockets (protocol 15) take what is sent to them and
+// never have anything to read.
+
+let NLM_F_MULTI: usize = 2;
+let NLM_F_DUMP: usize = 0x300;
+let NL_MAX_REPLY: usize = 1024;            // room a request's answers may need
+
+// The socket's port id (nl_pid): the process that made it.
+fn nl_port(s: usize) usize { return unsafe { s_pid[s] } & 0xFFFFFFFF; }
+
+// struct sockaddr_nl for socket s (mine: its port id) or for the kernel,
+// into addr, its length at lenp, if there is room.
+fn nl_name(s: usize, addr: usize, lenp: usize, mine: bool) {
+    if (addr == 0 || lenp == 0 || !user_ok(lenp, 4, true)) { return; }
+    let room = unsafe { *int_to_ptr[u32](lenp) } as usize;
+    var b = [12]u8{};
+    b[0] = 16;                                              // AF_NETLINK
+    let port = if (mine) nl_port(s) else 0;
+    for (k in 0..(4 as usize)) { b[4 + k] = ((port >> (8 * k)) & 0xFF) as u8; }
+    let n = if (room < 12) room else 12;
+    if (n > 0 && user_ok(addr, n, true)) {
+        for (k in 0..n) { unsafe { *int_to_ptr[u8](addr + k) = b[k]; } }
+    }
+    unsafe { *int_to_ptr[u32](lenp) = 12; }
+}
+
+fn nl_rd16(b: []u8, at: usize) usize { return b[at] as usize | (b[at + 1] as usize << 8); }
+fn nl_rd32(b: []u8, at: usize) usize { return nl_rd16(b, at) | (nl_rd16(b, at + 2) << 16); }
+
+// Appending to socket s's ring, in host order as netlink is.
+fn nl_put8(s: usize, v: usize) {
+    unsafe {
+        *int_to_ptr[u8](mm.DIRECT + s_buf[s] + s_len[s]) = (v & 0xFF) as u8;
+        s_len[s] += 1;
+    }
+}
+fn nl_put16(s: usize, v: usize) { nl_put8(s, v); nl_put8(s, v >> 8); }
+fn nl_put32(s: usize, v: usize) { nl_put16(s, v); nl_put16(s, v >> 16); }
+fn nl_pad(s: usize) { while ((unsafe { s_len[s] } & 3) != 0) { nl_put8(s, 0); } }
+
+// A message's header; nl_end sets its length.
+fn nl_begin(s: usize, kind: usize, flags: usize, seq: usize) usize {
+    let start = unsafe { s_len[s] };
+    nl_put32(s, 0);
+    nl_put16(s, kind);
+    nl_put16(s, flags);
+    nl_put32(s, seq);
+    nl_put32(s, nl_port(s));
+    return start;
+}
+fn nl_end(s: usize, start: usize) {
+    nl_pad(s);
+    unsafe { *int_to_ptr[u32](mm.DIRECT + s_buf[s] + start) = (s_len[s] - start) as u32; }
+}
+
+// Attributes (struct rtattr): a u32, an IPv4 address (network order), a
+// string with its NUL, a byte.
+fn nl_attr_head(s: usize, kind: usize, len: usize) { nl_put16(s, 4 + len); nl_put16(s, kind); }
+fn nl_attr32(s: usize, kind: usize, v: usize) { nl_attr_head(s, kind, 4); nl_put32(s, v); }
+fn nl_attr8(s: usize, kind: usize, v: usize) { nl_attr_head(s, kind, 1); nl_put8(s, v); nl_pad(s); }
+fn nl_attr_ip(s: usize, kind: usize, ip: usize) {
+    nl_attr_head(s, kind, 4);
+    for (k in 0..(4 as usize)) { nl_put8(s, ip >> (24 - 8 * k)); }
+}
+fn nl_attr_str(s: usize, kind: usize, t: []u8) {
+    nl_attr_head(s, kind, t.len() + 1);
+    for (c in t) { nl_put8(s, c as usize); }
+    nl_put8(s, 0);
+    nl_pad(s);
+}
+fn nl_attr_mac(s: usize, kind: usize, eth: bool, broadcast: bool) {
+    nl_attr_head(s, kind, 6);
+    for (k in 0..(6 as usize)) {
+        nl_put8(s, if (!eth) 0 else if (broadcast) 0xFF else e1000.mac(k) as usize);
+    }
+    nl_pad(s);
+}
+
+// RTM_NEWLINK: lo (index 1) or eth0 (index 2).
+fn nl_link(s: usize, seq: usize, eth: bool) {
+    let m = nl_begin(s, 16, NLM_F_MULTI, seq);
+    nl_put8(s, 0);                                          // ifinfomsg: AF_UNSPEC
+    nl_put8(s, 0);
+    nl_put16(s, if (eth) 1 else 772);                       // ARPHRD_ETHER, ARPHRD_LOOPBACK
+    nl_put32(s, if (eth) 2 else 1);
+    let up: usize = 0x1 | 0x40 | 0x10000;                   // IFF_UP, IFF_RUNNING, IFF_LOWER_UP
+    nl_put32(s, if (eth) up | 0x2 | 0x1000 else up | 0x8);  // IFF_BROADCAST, IFF_MULTICAST; IFF_LOOPBACK
+    nl_put32(s, 0xFFFFFFFF);
+    nl_attr_str(s, 3, if (eth) "eth0".bytes() else "lo".bytes());   // IFLA_IFNAME
+    nl_attr32(s, 4, if (eth) 1500 else 65536);              // IFLA_MTU
+    nl_attr_mac(s, 1, eth, false);                          // IFLA_ADDRESS
+    nl_attr_mac(s, 2, eth, true);                           // IFLA_BROADCAST
+    nl_attr8(s, 16, if (eth) 6 else 0);                     // IFLA_OPERSTATE: up, unknown
+    nl_end(s, m);
+}
+
+// RTM_NEWADDR: 127.0.0.1/8 on lo, or the address DHCP gave on eth0.
+fn nl_addr(s: usize, seq: usize, eth: bool) {
+    let (ip, mask, _, _) = net.address();
+    let a = if (eth) ip else 0x7F000001;
+    let mk = if (eth) mask else 0xFF000000;
+    var bits: usize = 0;
+    while (bits < 32 && ((mk >> (31 - bits)) & 1) != 0) { bits += 1; }
+    let m = nl_begin(s, 20, NLM_F_MULTI, seq);
+    nl_put8(s, 2);                                          // ifaddrmsg: AF_INET
+    nl_put8(s, bits);
+    nl_put8(s, 0x80);                                       // IFA_F_PERMANENT
+    nl_put8(s, if (eth) 0 else 254);                        // RT_SCOPE_UNIVERSE, RT_SCOPE_HOST
+    nl_put32(s, if (eth) 2 else 1);
+    nl_attr_ip(s, 1, a);                                    // IFA_ADDRESS
+    nl_attr_ip(s, 2, a);                                    // IFA_LOCAL
+    if (eth) { nl_attr_ip(s, 4, a | (~mk & 0xFFFFFFFF)); }  // IFA_BROADCAST
+    nl_attr_str(s, 3, if (eth) "eth0".bytes() else "lo".bytes());   // IFA_LABEL
+    nl_end(s, m);
+}
+
+// RTM_NEWROUTE on eth0: the default route via the gateway (gw != 0), or
+// the subnet itself.
+fn nl_route(s: usize, seq: usize, dst: usize, bits: usize, gw: usize, src: usize) {
+    let m = nl_begin(s, 24, NLM_F_MULTI, seq);
+    nl_put8(s, 2);                                          // rtmsg: AF_INET
+    nl_put8(s, bits);
+    nl_put8(s, 0);
+    nl_put8(s, 0);
+    nl_put8(s, 254);                                        // RT_TABLE_MAIN
+    nl_put8(s, if (gw != 0) 16 else 2);                     // RTPROT_DHCP, RTPROT_KERNEL
+    nl_put8(s, if (gw != 0) 0 else 253);                    // RT_SCOPE_UNIVERSE, RT_SCOPE_LINK
+    nl_put8(s, 1);                                          // RTN_UNICAST
+    nl_put32(s, 0);
+    nl_attr32(s, 15, 254);                                  // RTA_TABLE
+    if (bits > 0) { nl_attr_ip(s, 1, dst); }                // RTA_DST
+    if (gw != 0) { nl_attr_ip(s, 5, gw); }                  // RTA_GATEWAY
+    if (src != 0) { nl_attr_ip(s, 7, src); }                // RTA_PREFSRC
+    nl_attr32(s, 4, 2);                                     // RTA_OIF: eth0
+    nl_end(s, m);
+}
+
+// Requests sent to socket s, from the program's iovecs: answered into its
+// ring. All of it is taken, whatever it was.
+fn nl_send(s: usize, iov: usize, count: usize) i64 {
+    var req = [1024]u8{};
+    var n: usize = 0;
+    var total: usize = 0;
+    for (i in 0..count) {
+        let (b, l) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        total += l;
+        var k: usize = 0;
+        while (k < l && n < 1024) {
+            req[n] = unsafe { *int_to_ptr[u8](b + k) };
+            n += 1;
+            k += 1;
+        }
+    }
+    if (unsafe { s_proto[s] } != 0) { return total as i64; }
+    if (unsafe { s_buf[s] } == 0) {
+        let buf = mm.alloc_pages(SOCK_ORDER);
+        if (buf == 0) { return -ENOBUFS; }
+        unsafe {
+            s_buf[s] = buf;
+            s_len[s] = 0;
+        }
+    }
+    let card = e1000.present();
+    let (ip, mask, gw, _) = net.address();
+    var at: usize = 0;
+    while (at + 16 <= n) {
+        let len = nl_rd32(req[..], at);
+        if (len < 16 || at + len > n) { break; }
+        let (kind, flags, seq) = (nl_rd16(req[..], at + 4), nl_rd16(req[..], at + 6), nl_rd32(req[..], at + 8));
+        let family = if (len > 16) req[at + 16] as usize else 0;
+        let inet4 = family == 0 || family == 2;
+        if ((flags & 1) != 0 && unsafe { s_len[s] } + NL_MAX_REPLY <= sock_size()) {   // NLM_F_REQUEST, and room
+            let dump = (flags & NLM_F_DUMP) == NLM_F_DUMP;
+            if (dump && kind == 18) {                       // RTM_GETLINK
+                nl_link(s, seq, false);
+                if (card) { nl_link(s, seq, true); }
+            } else if (dump && kind == 22 && inet4) {       // RTM_GETADDR
+                nl_addr(s, seq, false);
+                if (card && ip != 0) { nl_addr(s, seq, true); }
+            } else if (dump && kind == 26 && inet4 && card && ip != 0) {   // RTM_GETROUTE
+                if (gw != 0) { nl_route(s, seq, 0, 0, gw, 0); }
+                var bits: usize = 0;
+                while (bits < 32 && ((mask >> (31 - bits)) & 1) != 0) { bits += 1; }
+                nl_route(s, seq, ip & mask, bits, 0, ip);
+            }
+            if (dump) {
+                let m = nl_begin(s, 3, NLM_F_MULTI, seq);   // NLMSG_DONE
+                nl_put32(s, 0);
+                nl_end(s, m);
+            } else {
+                let m = nl_begin(s, 2, 0, seq);             // NLMSG_ERROR, with the request's header
+                nl_put32(s, 0x100000000 - EOPNOTSUPP as usize);   // -EOPNOTSUPP, as an int
+                for (k in 0..(16 as usize)) { nl_put8(s, req[at + k] as usize); }
+                nl_end(s, m);
+            }
+        }
+        at += (len + 3) & ~(3 as usize);
+    }
+    wake(CH_IO);
+    return total as i64;
+}
+
+// The answers waiting on socket s into the program's iovecs: as many whole
+// messages as fit, or the first cut short (MSG_TRUNC). The sender, the
+// kernel, at name. udev's sockets never have any.
+fn nl_recv(f: usize, s: usize, iov: usize, count: usize, flags: usize, name: usize, namelenp: usize, flags_at: usize) i64 {
+    let nonblock = unsafe { f_flags[f] & O_NONBLOCK } != 0 || (flags & MSG_DONTWAIT) != 0;
+    if (unsafe { s_proto[s] } != 0) { return if (nonblock) -EAGAIN else 0; }
+    while (unsafe { s_len[s] } == 0) {
+        if (nonblock) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    let base = mm.DIRECT + unsafe { s_buf[s] };
+    let have = unsafe { s_len[s] };
+    var room: usize = 0;
+    for (i in 0..count) { room += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
+    let first = (unsafe { *int_to_ptr[u32](base) } as usize + 3) & ~(3 as usize);
+    var take: usize = 0;
+    while (take < have) {
+        let m = (unsafe { *int_to_ptr[u32](base + take) } as usize + 3) & ~(3 as usize);
+        if (m < 16 || take + m > have || take + m > room) { break; }
+        take += m;
+    }
+    let cut = take == 0;
+    if (cut) { take = if (room < first) room else first; }
+    var done: usize = 0;
+    for (i in 0..count) {
+        let (b, l) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        var k: usize = 0;
+        while (k < l && done < take) {
+            unsafe { *int_to_ptr[u8](b + k) = *int_to_ptr[u8](base + done); }
+            k += 1;
+            done += 1;
+        }
+    }
+    if ((flags & MSG_PEEK) == 0) {
+        let gone = if (cut) (if (first < have) first else have) else take;
+        for (k in 0..(have - gone)) { unsafe { *int_to_ptr[u8](base + k) = *int_to_ptr[u8](base + gone + k); } }
+        unsafe { s_len[s] = have - gone; }
+    }
+    nl_name(s, name, namelenp, false);
+    if (cut && flags_at != 0) { unsafe { *int_to_ptr[u32](flags_at) |= MSG_TRUNC as u32; } }
+    return (if (cut && (flags & MSG_TRUNC) != 0) first else take) as i64;
+}
+
+
+// ---- Internet sockets ------------------------------------------------------------------
+
+// TCP and UDP over IPv4 (net/), as files of the same kind as Unix
+// sockets, numbered from INET on: f_obj is INET + net/'s number for it.
+// Each call goes to net/ and then lets it run (net_kick), so that what it
+// sent on the loopback arrives at once; waiting is on CH_IO, which net/
+// wakes when something changes.
+let INET: usize = 0x10000;
+let IRQ_NET: u64 = 52;
+var net_on: bool;
+var net_irq: bool;
+var net_frame: usize;                   // physical: a frame received, given to net/
+var net_bounce: usize;                  // physical: a datagram gathered from iovecs, or to scatter
+var net_irqs: u64;                      // the card's interrupts taken
+
+fn inet(s: usize) bool { return s >= INET; }
+
+fn net_init() {
+    let card = e1000.init();
+    var line: usize = 0;                                // the pin's ISA interrupt, if it isn't MSI
+    if (card && msi(e1000.pci_device(), IRQ_NET)) {
+        e1000.enable_interrupts();
+        unsafe { net_irq = true; }
+    } else if (card && unsafe { ioapic }) {
+        let l = (pci.read32(e1000.pci_device(), 0x3C) & 0xFF) as usize;   // the line the firmware routed the pin to
+        if (l > 0 && l < 16 && apic.route_pci(l, IRQ_NET as u32)) {
+            line = l;
+            e1000.enable_interrupts();
+            unsafe { net_irq = true; }
+        }
+    }
+    let frame = mm.alloc_page();
+    let bounce = mm.alloc_pages(4);
+    if (frame == 0 || bounce == 0 || !net.init(card, e1000.mac(0), e1000.mac(1), e1000.mac(2), e1000.mac(3), e1000.mac(4), e1000.mac(5))) {
+        say("net: no memory for it\n");
+        return;
+    }
+    unsafe {
+        net_frame = frame;
+        net_bounce = bounce;
+        net_on = true;
+    }
+    if (!card) {
+        say("net: the loopback only (no card)\n");
+        return;
+    }
+    say("net: e1000 ");
+    for (k in 0..(6 as usize)) {
+        if (k > 0) { say(":"); }
+        say_hex2(e1000.mac(k) as usize);
+    }
+    if (line != 0) {
+        say(", by IRQ ");
+        say_u64(line as u64);
+        say("; asking DHCP\n");
+    } else {
+        say(if (unsafe { net_irq }) ", by MSI; asking DHCP\n" else ", polled; asking DHCP\n");
+    }
+    // /etc/resolv.conf from the start, rewritten when DHCP answers: what it
+    // takes is taken now, before the boot's count of free memory.
+    let n = proc_file("/etc/resolv.conf".bytes(), REG);
+    if (n != MAX_NODES) { _ = proc_put(n, 0, "# no DHCP answer yet\n".bytes()); }
+}
+
+fn say_hex2(v: usize) {
+    var b = [2]u8{};
+    for (k in 0..(2 as usize)) {
+        let d = (v >> (4 - 4 * k)) & 15;
+        b[k] = (if (d < 10) 48 + d else 87 + d) as u8;
+    }
+    write_bytes(b[..], KERNEL);
+}
+
+// Lets net/ run: the frames the card has, the loopback's packets, its
+// timers. From the timer's tick, the card's interrupt, and after each
+// system call on an Internet socket.
+fn net_kick() {
+    if (!unsafe { net_on }) { return; }
+    let page = unsafe { net_frame };
+    var n: usize = 0;
+    while (n < 256) {
+        let len = unsafe { e1000.receive(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + page), mm.PAGE)) };
+        if (len == 0) { break; }
+        net.input(mm.DIRECT + page, len);
+        n += 1;
+    }
+    net.poll(nanos());
+}
+
+@export("net_transmit")
+fn net_transmit(frame: u64, len: u64) bool {
+    return unsafe { e1000.send(raw_slice(int_to_ptr[u8](frame as usize), len as usize)) };
+}
+
+@export("net_wake")
+fn net_wake() { wake(CH_IO); }
+
+// DHCP gave the card its address: said, and /etc/resolv.conf written.
+@export("net_configured")
+fn net_configured() {
+    let (ip, mask, gw, dns) = net.address();
+    var b = [96]u8{};
+    var l = put_s(mut b[..], 0, "net: ");
+    l = put_ip(mut b[..], l, ip);
+    var bits: usize = 0;
+    while (bits < 32 && ((mask >> (31 - bits)) & 1) != 0) { bits += 1; }
+    l = put_s(mut b[..], l, "/");
+    l = put_dec(mut b[..], l, bits);
+    l = put_s(mut b[..], l, " via ");
+    l = put_ip(mut b[..], l, gw);
+    l = put_s(mut b[..], l, ", DNS ");
+    l = put_ip(mut b[..], l, dns);
+    l = put_s(mut b[..], l, "\n");
+    write_bytes(b[..l], KERNEL);
+    if (dns != 0) {
+        let n = proc_file("/etc/resolv.conf".bytes(), REG);
+        if (n != MAX_NODES) {
+            var t = [40]u8{};
+            var tl = put_s(mut t[..], 0, "nameserver ");
+            tl = put_ip(mut t[..], tl, dns);
+            tl = put_s(mut t[..], tl, "\n");
+            _ = proc_put(n, 0, t[..tl]);
+        }
+    }
+}
+
+// The monitor's net: the interface, the card's counts, and each socket.
+fn say_net() {
+    if (!unsafe { net_on }) {
+        say("net: off\n");
+        return;
+    }
+    let (ip, _, gw, dns) = net.address();
+    let (pin, pout) = net.counts();
+    let (rx, tx, drops) = e1000.counts();
+    var b = [160]u8{};
+    var l = put_s(mut b[..], 0, "net: ");
+    l = put_ip(mut b[..], l, ip);
+    l = put_s(mut b[..], l, " via ");
+    l = put_ip(mut b[..], l, gw);
+    l = put_s(mut b[..], l, ", DNS ");
+    l = put_ip(mut b[..], l, dns);
+    l = put_s(mut b[..], l, "; IP packets in ");
+    l = put_dec(mut b[..], l, pin as usize);
+    l = put_s(mut b[..], l, ", out ");
+    l = put_dec(mut b[..], l, pout as usize);
+    l = put_s(mut b[..], l, "; frames received ");
+    l = put_dec(mut b[..], l, rx as usize);
+    l = put_s(mut b[..], l, ", sent ");
+    l = put_dec(mut b[..], l, tx as usize);
+    l = put_s(mut b[..], l, ", dropped ");
+    l = put_dec(mut b[..], l, drops as usize);
+    l = put_s(mut b[..], l, "\n");
+    write_bytes(b[..l], KERNEL);
+    let (rdh, rdt, next) = e1000.rings_now();
+    l = put_s(mut b[..], 0, "e1000: RDH ");
+    l = put_dec(mut b[..], l, rdh);
+    l = put_s(mut b[..], l, " RDT ");
+    l = put_dec(mut b[..], l, rdt);
+    l = put_s(mut b[..], l, " next ");
+    l = put_dec(mut b[..], l, next);
+    l = put_s(mut b[..], l, ", interrupts ");
+    l = put_dec(mut b[..], l, unsafe { net_irqs } as usize);
+    l = put_s(mut b[..], l, "\n");
+    write_bytes(b[..l], KERNEL);
+    for (id in 0..net.MAX) {
+        if (net.kind(id) == 0) { continue; }
+        let (lip, lport) = net.local(id);
+        let (rip, rport) = net.remote(id);
+        let (state, rlen, slen, parent, user) = net.info(id);
+        l = put_dec(mut b[..], 0, id);
+        l = put_s(mut b[..], l, if (net.kind(id) == net.TCP) " tcp " else " udp ");
+        l = put_ip(mut b[..], l, lip);
+        l = put_s(mut b[..], l, ":");
+        l = put_dec(mut b[..], l, lport);
+        l = put_s(mut b[..], l, " ");
+        l = put_ip(mut b[..], l, rip);
+        l = put_s(mut b[..], l, ":");
+        l = put_dec(mut b[..], l, rport);
+        l = put_s(mut b[..], l, " state ");
+        l = put_dec(mut b[..], l, state);
+        l = put_s(mut b[..], l, ", ");
+        l = put_dec(mut b[..], l, rlen);
+        l = put_s(mut b[..], l, " in, ");
+        l = put_dec(mut b[..], l, slen);
+        l = put_s(mut b[..], l, " out");
+        if (parent < net.MAX) {
+            l = put_s(mut b[..], l, ", to accept from ");
+            l = put_dec(mut b[..], l, parent);
+        }
+        if (!user) { l = put_s(mut b[..], l, ", no program's"); }
+        l = put_s(mut b[..], l, "\n");
+        write_bytes(b[..l], KERNEL);
+    }
+}
+
+fn put_ip(buf: []mut u8, at: usize, ip: usize) usize {
+    var l = at;
+    for (k in 0..(4 as usize)) {
+        if (k > 0) { l = put_s(mut buf, l, "."); }
+        l = put_dec(mut buf, l, (ip >> (24 - 8 * k)) & 0xFF);
+    }
+    return l;
+}
+
+fn inet_socket(kind: usize, proto: usize) i64 {
+    let t = kind & 0xF;
+    var k: u8 = 0;
+    if (t == 1 && (proto == 0 || proto == 6)) { k = net.TCP; }
+    if (t == 2 && (proto == 0 || proto == 17)) { k = net.UDP; }
+    if (k == 0) { return -EPROTONOSUPPORT; }
+    if (!unsafe { net_on }) { return -EAFNOSUPPORT; }
+    let id = net.socket(k);
+    if (id >= net.MAX) { return -ENFILE; }
+    let f = new_file(SOCK, 0, INET + id, 2 | (kind & O_NONBLOCK));
+    if (f == NONE) {
+        net.close(id);
+        return -ENFILE;
+    }
+    return install(f, 0, (kind & O_CLOEXEC) != 0);
+}
+
+// A struct sockaddr_in: (0, address, port), or (-errno, 0, 0); AF_UNSPEC
+// as (1, 0, 0).
+fn sin_read(addr: usize, len: usize) (i64, usize, usize) {
+    if (len < 2 || !user_ok(addr, min_u(len, 16), false)) { return (-EINVAL, 0, 0); }
+    let family = unsafe { *int_to_ptr[u16](addr) };
+    if (family == 0) { return (1, 0, 0); }
+    if (family != 2) { return (-EAFNOSUPPORT, 0, 0); }
+    if (len < 8) { return (-EINVAL, 0, 0); }
+    var b = [8]u8{};
+    for (k in 0..(8 as usize)) { b[k] = unsafe { *int_to_ptr[u8](addr + k) }; }
+    let port = ((b[2] as usize) << 8) | (b[3] as usize);
+    let ip = ((b[4] as usize) << 24) | ((b[5] as usize) << 16) | ((b[6] as usize) << 8) | (b[7] as usize);
+    return (0, ip, port);
+}
+
+// ip:port as a struct sockaddr_in at addr, *lenp bytes of room: what fits,
+// and *lenp its whole length.
+fn sin_write(addr: usize, lenp: usize, ip: usize, port: usize) {
+    if (addr == 0 || lenp == 0 || !user_ok(lenp, 4, true)) { return; }
+    let room = min_u(unsafe { *int_to_ptr[u32](lenp) } as usize, 16);
+    if (room > 0 && !user_ok(addr, room, true)) { return; }
+    var b = [16]u8{};
+    b[0] = 2;
+    b[2] = ((port >> 8) & 0xFF) as u8;
+    b[3] = (port & 0xFF) as u8;
+    for (k in 0..(4 as usize)) { b[4 + k] = ((ip >> (24 - 8 * k)) & 0xFF) as u8; }
+    for (k in 0..room) { unsafe { *int_to_ptr[u8](addr + k) = b[k]; } }
+    unsafe { *int_to_ptr[u32](lenp) = 16; }
+}
+
+fn inet_connect(f: usize, id: usize, addr: usize, len: usize) i64 {
+    let (e, ip, port) = sin_read(addr, len);
+    if (e < 0) { return e; }
+    let r = if (e == 1) net.connect(id, 0, 0) else net.connect(id, ip, port);
+    net_kick();
+    if (r != -net.EINPROGRESS) { return r; }
+    if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return r; }
+    while (net.connecting(id)) {
+        block(CH_IO);
+        if (interrupted()) { return -EINTR; }
+    }
+    return net.take_error(id);
+}
+
+fn inet_accept(f: usize, id: usize, addr: usize, addrlen: usize, flags: usize) i64 {
+    var c: usize = net.MAX;
+    while (true) {
+        c = net.accept(id);
+        if (c < net.MAX) { break; }
+        if (!net.listening(id)) { return -EINVAL; }
+        if (unsafe { f_flags[f] & O_NONBLOCK } != 0) { return -EAGAIN; }
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    let nf = new_file(SOCK, 0, INET + c, 2 | (flags & O_NONBLOCK));
+    if (nf == NONE) {
+        net.close(c);
+        net_kick();
+        return -ENFILE;
+    }
+    let (ip, port) = net.remote(c);
+    sin_write(addr, addrlen, ip, port);
+    return install(nf, 0, (flags & O_CLOEXEC) != 0);
+}
+
+// The program's iovecs to socket id (to ip:port, a datagram's, if port
+// isn't 0): bytes sent, all of them unless it doesn't block.
+fn inet_send(f: usize, id: usize, iov: usize, count: usize, flags: usize, ip: usize, port: usize) i64 {
+    let nonblock = unsafe { f_flags[f] & O_NONBLOCK } != 0 || (flags & MSG_DONTWAIT) != 0;
+    if (net.kind(id) == net.UDP) {
+        var total: usize = 0;
+        for (i in 0..count) { total += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
+        if (total > (mm.PAGE << 4)) { return -EMSGSIZE; }
+        var src: usize = 0;
+        if (count == 1) {
+            src = unsafe { *int_to_ptr[usize](iov) };
+        } else {
+            src = mm.DIRECT + unsafe { net_bounce };
+            var at: usize = 0;
+            for (i in 0..count) {
+                let (base, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+                unsafe { copy_bytes(mut raw_slice_mut(int_to_ptr[u8](src + at), len), raw_slice(int_to_ptr[u8](base), len)); }
+                at += len;
+            }
+        }
+        let r = net.sendto(id, src, total, ip, port);
+        net_kick();
+        return r;
+    }
+    var done: usize = 0;
+    for (i in 0..count) {
+        let (base, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        var off: usize = 0;
+        while (off < len) {
+            let r = net.send(id, base + off, len - off);
+            net_kick();
+            if (r > 0) {
+                off += r as usize;
+                done += r as usize;
+                continue;
+            }
+            if (r == -EAGAIN) {
+                if (nonblock) { return if (done > 0) done as i64 else -EAGAIN; }
+                block(CH_IO);
+                if (interrupted()) { return if (done > 0) done as i64 else -ERESTART; }
+                continue;
+            }
+            if (r == -EPIPE && (flags & MSG_NOSIGNAL) == 0 && acts(unsafe { current }, 13)) { post(unsafe { current }, 13); }
+            return if (done > 0) done as i64 else r;
+        }
+    }
+    return done as i64;
+}
+
+let MSG_PEEK: usize = 2;
+let MSG_TRUNC: usize = 0x20;
+let MSG_WAITALL: usize = 0x100;
+let EMSGSIZE: i64 = 90;
+
+// From socket id into the program's iovecs: bytes (0 at the end), the
+// sender as a struct sockaddr_in at name (*namelen bytes of room), and
+// MSG_TRUNC in *flags_at if a datagram didn't fit.
+fn inet_recv(f: usize, id: usize, iov: usize, count: usize, flags: usize, name: usize, namelen: usize, flags_at: usize) i64 {
+    let nonblock = unsafe { f_flags[f] & O_NONBLOCK } != 0 || (flags & MSG_DONTWAIT) != 0;
+    let peek = (flags & MSG_PEEK) != 0;
+    var want: usize = 0;
+    for (i in 0..count) { want += unsafe { *int_to_ptr[usize](iov + 16 * i + 8) }; }
+    if (flags_at != 0) { unsafe { *int_to_ptr[u32](flags_at) = 0; } }
+    if (net.kind(id) == net.UDP) {
+        while (true) {
+            var ip: usize = 0;
+            var port: usize = 0;
+            let dst = if (count == 1) unsafe { *int_to_ptr[usize](iov) } else mm.DIRECT + unsafe { net_bounce };
+            let (n, whole) = net.recvfrom(id, dst, min_u(want, mm.PAGE << 4), peek, mut ip, mut port);
+            if (n == -EAGAIN) {
+                if (nonblock) { return -EAGAIN; }
+                block(CH_IO);
+                if (interrupted()) { return -ERESTART; }
+                continue;
+            }
+            if (n < 0) { return n; }
+            if (count > 1) {
+                var at: usize = 0;
+                for (i in 0..count) {
+                    let (base, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+                    let k = min_u(len, n as usize - at);
+                    unsafe { copy_bytes(mut raw_slice_mut(int_to_ptr[u8](base), k), raw_slice(int_to_ptr[u8](dst + at), k)); }
+                    at += k;
+                }
+            }
+            sin_write(name, namelen, ip, port);
+            net_kick();
+            if (whole > n as usize) {
+                if (flags_at != 0) { unsafe { *int_to_ptr[u32](flags_at) = MSG_TRUNC as u32; } }
+                if ((flags & MSG_TRUNC) != 0) { return whole as i64; }
+            }
+            return n;
+        }
+    }
+    var got: usize = 0;
+    var i: usize = 0;
+    var off: usize = 0;
+    while (i < count) {
+        let (base, len) = unsafe { (*int_to_ptr[usize](iov + 16 * i), *int_to_ptr[usize](iov + 16 * i + 8)) };
+        if (off == len) {
+            i += 1;
+            off = 0;
+            if (peek) { break; }
+            continue;
+        }
+        let r = net.recv(id, base + off, len - off, peek);
+        if (r > 0) {
+            off += r as usize;
+            got += r as usize;
+            if (peek) { break; }
+            continue;
+        }
+        if (got > 0 && (flags & MSG_WAITALL) == 0) { break; }
+        if (r == -EAGAIN) {
+            if (nonblock) { break; }
+            net_kick();
+            block(CH_IO);
+            if (interrupted()) { break; }
+            continue;
+        }
+        if (got > 0) { break; }
+        net_kick();
+        return r;                                           // 0 at the end, or an error
+    }
+    net_kick();
+    if (got == 0) {
+        if (nonblock) { return -EAGAIN; }
+        return -ERESTART;
+    }
+    if (name != 0) {
+        let (ip, port) = net.remote(id);
+        sin_write(name, namelen, ip, port);
+    }
+    return got as i64;
+}
+
+fn inet_getsockopt(id: usize, level: usize, opt: usize) usize {
+    if (level == 1) {
+        return match (opt) {
+            3 => if (net.kind(id) == net.TCP) 1 else 2,     // SO_TYPE
+            4 => (-net.take_error(id)) as usize,            // SO_ERROR
+            7, 8 => 65536,                                  // SO_SNDBUF, SO_RCVBUF
+            30 => if (net.listening(id)) 1 else 0,          // SO_ACCEPTCONN
+            38 => if (net.kind(id) == net.TCP) 6 else 17,   // SO_PROTOCOL
+            39 => 2,                                        // SO_DOMAIN
+            _ => 0,
+        };
+    }
+    if (level == 6) {
+        return match (opt) {
+            1 => 1,                                         // TCP_NODELAY: it is, always
+            2 => 1460,                                      // TCP_MAXSEG
+            _ => 0,
+        };
+    }
+    return 0;
+}
+
+// sendmmsg and recvmmsg: sendmsg and recvmsg over a vector of struct
+// mmsghdr (a msghdr, then the bytes it took, 64 bytes in all).
+fn sys_sendmmsg(fd: usize, vec: usize, vlen: usize, flags: usize) i64 {
+    let n = min_u(vlen, 1024);
+    if (!user_ok(vec, 64 * n, true)) { return -EFAULT; }
+    for (i in 0..n) {
+        let r = sys_sendmsg(fd, vec + 64 * i, flags);
+        if (r < 0) { return if (i > 0) i as i64 else r; }
+        unsafe { *int_to_ptr[u32](vec + 64 * i + 56) = r as u32; }
+    }
+    return n as i64;
+}
+
+fn sys_recvmmsg(fd: usize, vec: usize, vlen: usize, flags: usize) i64 {
+    let n = min_u(vlen, 1024);
+    if (!user_ok(vec, 64 * n, true)) { return -EFAULT; }
+    for (i in 0..n) {
+        let r = sys_recvmsg(fd, vec + 64 * i, if (i > 0) flags | MSG_DONTWAIT else flags);
+        if (r < 0) { return if (i > 0) i as i64 else r; }
+        unsafe { *int_to_ptr[u32](vec + 64 * i + 56) = r as u32; }
+        if ((flags & 0x10000) != 0) { break; }              // MSG_WAITFORONE: one, then what is there
+    }
+    return n as i64;
 }
 
 // ---- eventfd, timerfd, signalfd -----------------------------------------------------------
@@ -8802,6 +9628,11 @@ fn device_interrupt(vector: u64) {
         unsafe { irq_count[1] += 1; }
         ahci.interrupt();
     }
+    if (vector == IRQ_NET) {
+        unsafe { net_irqs += 1; }
+        e1000.interrupt();
+        net_kick();
+    }
     if (vector == IRQ_IDE || vector == IRQ_IDE + 1) {
         unsafe { irq_count[2] += 1; }
         blk.ide_interrupt((vector - IRQ_IDE) as usize);
@@ -9210,10 +10041,19 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) i64 {
     if (kind == DRM) { return drm_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
     if (kind == EVDEV) { return evdev_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
     if (kind == PTM || kind == PTS) { return pty_ioctl(file_of(fd), kind == PTM, request & 0xFFFFFFFF, arg); }
+    if ((request & 0xFFFFFFFF) == 0x5421) {                // FIONBIO: on or off
+        if (!user_ok(arg, 4, false)) { return -EFAULT; }
+        let f = file_of(fd);
+        unsafe {
+            if (*int_to_ptr[u32](arg) != 0) { f_flags[f] |= O_NONBLOCK; } else { f_flags[f] &= ~O_NONBLOCK; }
+        }
+        return 0;
+    }
     if ((request & 0xFFFFFFFF) == 0x541B && (kind == SOCK || kind == PIPE_R)) {   // FIONREAD: bytes waiting
         if (!user_ok(arg, 4, true)) { return -EFAULT; }
         let obj = unsafe { f_obj[file_of(fd)] };
-        let waiting = if (kind == PIPE_R) unsafe { p_len[obj] } else if (unsafe { s_buf[obj] } != 0) unsafe { s_len[obj] } else 0;
+        let waiting = if (kind == PIPE_R) unsafe { p_len[obj] } else if (inet(obj)) net.waiting(obj - INET)
+                      else if (unsafe { s_buf[obj] } != 0) unsafe { s_len[obj] } else 0;
         unsafe { *int_to_ptr[u32](arg) = waiting as u32; }
         return 0;
     }
@@ -10438,7 +11278,7 @@ fn command(cmd: []u8, text: []u8, starts: []usize, lens: []usize) bool {
         unmount_all();
         return false;
     } else if (same(cmd, "help")) {
-        say("Type a program's path (or name in /bin) and its arguments. Also: files, mem, disks, keymap us|fi, strace PROGRAM ARGS, halt.\n");
+        say("Type a program's path (or name in /bin) and its arguments. Also: files, mem, disks, net, keymap us|fi, strace PROGRAM ARGS, halt.\n");
     } else if (same(cmd, "keymap")) {
         if (starts.len() < 2 || !set_keymap(text[starts[1]..starts[1] + lens[1]])) { say("keymap: us or fi\n"); }
     } else if (same(cmd, "files")) {
@@ -10447,6 +11287,8 @@ fn command(cmd: []u8, text: []u8, starts: []usize, lens: []usize) bool {
         say_memory();
     } else if (same(cmd, "disks")) {
         say_disks();
+    } else if (same(cmd, "net")) {
+        say_net();
     } else if (same(cmd, "strace") && starts.len() > 1) {
         unsafe { tracing = true; }
         let r = command(text[starts[1]..starts[1] + lens[1]], text, starts[1..], lens[1..]);
@@ -10603,6 +11445,7 @@ fn kmain(info_phys: usize) {
     rtc_init();
     ext2.set_now(wall_seconds() as u32);
     disks_init();
+    net_init();
     sysfs_init();
     say_memory();                                           // what is free once the drivers have theirs
     if (unsafe { init_len } == 0) {
