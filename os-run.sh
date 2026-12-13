@@ -10,7 +10,9 @@
 # disks have only 512-byte ones).
 # USB=1 adds an xHCI controller with a USB keyboard (which then takes the
 # keys QEMU is given); USBDISK=FILE a USB stick (sda) on it, USB or not.
-# MEM=2G gives it more memory than 512 MiB.
+# MEM=8G gives it more memory than 512 MiB. INIT=/bin/desktop boots into
+# Weston (and Firefox, with its disk as DISK), KARGS=splash behind the
+# splash screen (./os-desktop.sh does both); INIT=/bin/zsh into zsh.
 # The network card is an e1000e on QEMU's user network (10.0.2.15, by
 # DHCP; the host is 10.0.2.2); NIC=e1000 picks the older card (no MSI:
 # its PCI pin, through the IO-APIC), NIC=none none at all;

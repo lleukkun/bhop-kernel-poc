@@ -247,12 +247,23 @@ isr_common:
     add $16, %rsp                      /* vector, error code */
     iretq
 
+    .global splash_logo
+splash_logo:                            /* its address */
+    lea oslogo(%rip), %rax
+    ret
+
     .section .rodata
     .align 8
 isr_table:
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
     .quad isr\n
     .endr
+
+    /* The splash screen's logo (assets/oslogo.png, by build.sh): width,
+       height, then 0x00RRGGBB a pixel. */
+    .align 16
+oslogo:
+    .incbin "build/oslogo.bgra"
 
     .section .bss
     .align 4096

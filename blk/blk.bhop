@@ -195,8 +195,12 @@ fn identify(ch: usize, drv: usize) bool {
 // direction), status (active, error, interrupt), and the physical address
 // of its table of regions (PRDT): 8 bytes each, an address and a length
 // (0: 64 KiB), none across 64 KiB, below 4 GiB, the last one flagged.
+// A transfer to or from memory above 4 GiB goes through the channel's
+// bounce buffer, which is below (as the tables are).
 var bm: u16;                            // 0: no bus master, PIO
 var prdt: [2]usize;                     // physical, a page each
+var bounce: [2]usize;                   // physical: BOUNCE_ORDER's pages each, below 4 GiB
+let BOUNCE_ORDER: usize = 5;            // 128 KiB: 256 sectors, the most one command moves
 var ide_irq: bool;                      // the channels interrupt: waits sleep
 var irq_seen: [2]bool;
 
@@ -204,9 +208,14 @@ var irq_seen: [2]bool;
 // the drives' interrupts come (IRQ 14 and 15). Disks that can do DMA do.
 pub fn use_dma(port: u16, interrupts: bool) {
     for (ch in 0..(2 as usize)) {
-        let page = mm.alloc_page();
-        if (page == 0 || page + mm.PAGE > 0x100000000) { return; }
-        unsafe { prdt[ch] = page; }
+        let page = mm.alloc_dma32(0);
+        let buf = mm.alloc_dma32(BOUNCE_ORDER);
+        if (page == 0 || buf == 0) { return; }
+        mm.zero(page, mm.PAGE);
+        unsafe {
+            prdt[ch] = page;
+            bounce[ch] = buf;
+        }
     }
     unsafe {
         bm = port;
@@ -231,7 +240,7 @@ pub fn ide_interrupt(ch: usize) {
 
 // The regions of len bytes at pa into channel ch's table: whether they fit.
 fn fill_prdt(ch: usize, pa: usize, len: usize) bool {
-    if (pa + len > 0x100000000) { return false; }           // 32-bit addresses
+    if (pa + len > mm.DMA32_END) { return false; }          // 32-bit addresses
     let t = mm.DIRECT + unsafe { prdt[ch] };
     var at = pa;
     var left = len;
@@ -257,7 +266,12 @@ fn ata_dma_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
     let b = base(ch);
     let r = unsafe { bm } + 8 * ch as u16;
     let lba48 = unsafe { ata_lba48[u] };
-    if (!fill_prdt(ch, pa, 512 * count)) { return false; }
+    let len = 512 * count;
+    let high = pa + len > mm.DMA32_END;                     // through the bounce buffer
+    let at = if (high) unsafe { bounce[ch] } else pa;
+    if (high && len > (mm.PAGE << BOUNCE_ORDER)) { return false; }
+    if (high && write) { copy_phys(at, pa, len); }
+    if (!fill_prdt(ch, at, len)) { return false; }
     if (not_busy(ch) == 0xFF) { return false; }
     unsafe { outl(r + 4, prdt[ch] as u32); }
     let dir: u8 = if (write) 0 else 8;                      // 8: to memory
@@ -304,8 +318,16 @@ fn ata_dma_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
     port_out(r, dir);                                       // stopped
     port_out(r + 2, 6);
     _ = port_in(b + 7);                                     // the drive's interrupt acknowledged
+    if (good && high && !write) { copy_phys(pa, at, len); }
     if (good) { unsafe { ata_transfers[u] += 1; } }
     return good;
+}
+
+// len bytes (a multiple of 8) from physical from to physical to.
+fn copy_phys(to: usize, from: usize, len: usize) {
+    for (k in 0..(len >> 3)) {
+        unsafe { *int_to_ptr[u64](mm.DIRECT + to + 8 * k) = *int_to_ptr[u64](mm.DIRECT + from + 8 * k); }
+    }
 }
 
 // count sectors (1 to 256) from lba of ATA disk u to or from pa: by DMA

@@ -133,6 +133,9 @@ user_pref("browser.topsites.contile.enabled", false);
 user_pref("browser.newtabpage.activity-stream.feeds.topsites", false);
 user_pref("services.settings.server", "http://127.0.0.1:1/");
 user_pref("geo.enabled", false);
+// No sound device: Firefox plays media on the system clock. Else it waits
+// for an audio stream that never starts, and a video with sound stops.
+user_pref("media.cubeb.force_null_context", true);
 JS
 cat > "$tree/run-firefox" <<'SH'
 #!/bin/ash
@@ -153,6 +156,8 @@ cp $d/user.js /tmp/ff-profile/user.js
 exec "$d/firefox/firefox-bin" --no-remote --profile /tmp/ff-profile "$@"
 SH
 chmod +x "$tree/run-firefox"
+# Its icon at the panel's size, for /bin/desktop's launcher.
+python3 ../assets/pngscale.py "$tree/firefox/browser/chrome/icons/default/default32.png" 24 "$tree/firefox-24.png"
 size=$(du -sm "$tree" | cut -f1)
 rm -f "$img"
 mkfs.ext2 -q -F -b 4096 -L firefox -d "$tree" "$img" "$((size + size / 4 + 64))M"

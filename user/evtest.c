@@ -29,9 +29,9 @@ int main(int argc, char **argv) {
     for (int k = 0; k < KEY_MAX; k++) nkeys += bit(keys, k);
     printf("evtest: %s \"%s\" version %x bus %x vendor %x product %x\n", path, name, version, id.bustype,
            id.vendor, id.product);
-    printf("evtest: types%s%s%s%s, %d keys, a %d, left %d, rel x %d y %d\n", bit(ev, EV_SYN) ? " syn" : "",
+    printf("evtest: types%s%s%s%s, %d keys, a %d, left %d, rel x %d y %d wheel %d\n", bit(ev, EV_SYN) ? " syn" : "",
            bit(ev, EV_KEY) ? " key" : "", bit(ev, EV_REL) ? " rel" : "", bit(ev, EV_MSC) ? " msc" : "", nkeys,
-           bit(keys, KEY_A), bit(keys, BTN_LEFT), bit(rel, REL_X), bit(rel, REL_Y));
+           bit(keys, KEY_A), bit(keys, BTN_LEFT), bit(rel, REL_X), bit(rel, REL_Y), bit(rel, REL_WHEEL));
     fflush(stdout);
     struct pollfd p = {fd, POLLIN, 0};
     int remaining = seconds * 10, count = 0;

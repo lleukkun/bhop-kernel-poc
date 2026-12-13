@@ -546,6 +546,11 @@ pub fn disconnect(p: usize) usize {
 
 // ---- the controller -----------------------------------------------------------------
 
+// Whether init passed over a controller that takes only 32-bit addresses,
+// there being RAM above 4 GiB.
+var narrow: bool;
+pub fn narrow_only() bool { return unsafe { narrow }; }
+
 // Resets the controller, gives it its rings and contexts, starts it, and
 // attaches what is on its ports. Whether there is one.
 pub fn init() bool {
@@ -562,6 +567,10 @@ fn start() bool {
     if (io || size == 0) { return false; }
     let b = mm.map_device(addr, size);
     if (b == 0) { return false; }
+    if ((r32(b + 0x10) & 1) == 0 && mm.ram_end() > mm.DMA32_END) {   // no AC64
+        unsafe { narrow = true; }
+        return false;
+    }
     pci.enable(p);
     unsafe {
         base = b;

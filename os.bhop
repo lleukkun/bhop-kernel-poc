@@ -812,6 +812,7 @@ fn tty_readable() bool {
 // read on the console: in canonical mode a line at most; otherwise what is
 // there, waiting for VMIN bytes or VTIME tenths of a second.
 fn console_read(buf: usize, len: usize, nonblock: bool) i64 {
+    if (unsafe { drm_files } == 0) { splash_text(); }      // a shell: the text screen for it, unless a compositor is coming
     let canonical = (lflag() & ICANON) != 0;
     let (vmin, vtime) = (tty_cc(6) as usize, tty_cc(5) as u64);
     var deadline: u64 = 0;
@@ -1178,6 +1179,7 @@ let RANDOM: u8 = 11;                    // /dev/random, /dev/urandom
 let BLK: u8 = 12;                       // a disk or a partition: node_start is its device
 let LNK: u8 = 13;                       // a symbolic link: on a disk, or in memory with its target as its text
 let SPECIAL: u8 = 14;                   // a device or a FIFO on a disk: not opened here
+let SPLASH: u8 = 24;                    // /dev/splash: the splash screen, told what happens
 
 let MAX_NODES: usize = 4096;
 let PATH_MAX: usize = 160;
@@ -1578,12 +1580,21 @@ fn read_memory(info: usize) {
                 say("no memory for the direct map\n");
                 return;
             }
+            // Runs of free pages, each handed over whole (mm.add_memory
+            // makes blocks of them).
             var pa = (bases[i] + mm.PAGE - 1) & ~(mm.PAGE - 1);
+            var run = NONE;
             while (pa + mm.PAGE <= ends[i]) {
                 let low_half = pa < mm.BOOT_MAPPED;
-                if (low_half == (pass == 0) && !reserved(pa) && (pa < table || pa >= table + size)) { mm.add_memory(pa, pa + mm.PAGE); }
+                let free = low_half == (pass == 0) && !reserved(pa) && (pa < table || pa >= table + size);
+                if (free && run == NONE) { run = pa; }
+                if (!free && run != NONE) {
+                    mm.add_memory(run, pa);
+                    run = NONE;
+                }
                 pa += mm.PAGE;
             }
+            if (run != NONE) { mm.add_memory(run, pa); }
         }
     }
 }
@@ -1640,6 +1651,7 @@ fn save_text_mode() {
 }
 
 fn graphics_mode() {
+    splash_text();
     unsafe {
         if (graphics) { return; }
         graphics = true;
@@ -2153,10 +2165,19 @@ fn run_next() {
                     return;
                 }
             }
+            idle = true;
             idle_wait();
+            idle = false;
         }
     }
 }
+
+// Where the CPU's ticks went, for /proc/stat: in programs, in the kernel,
+// waiting with nothing to run.
+var idle: bool;
+var user_ticks: u64;
+var system_ticks: u64;
+var idle_ticks: u64;
 
 fn block(chan: usize) { _ = block_until(chan, 0); }
 
@@ -3497,6 +3518,7 @@ fn interrupt(vector: u64, from_user: bool) {
     ext2.set_now(wall_seconds() as u32);
     unsafe {
         ticks += 1;
+        if (idle) { idle_ticks += 1; } else if (from_user) { user_ticks += 1; } else { system_ticks += 1; }
         pin_eoi();
         let now = nanos();
         for (k in 0..MAX_TASKS) {
@@ -3504,6 +3526,7 @@ fn interrupt(vector: u64, from_user: bool) {
         }
         timers_tick(now);
         drm_tick(now);
+        splash_tick(now);
         net_kick();                                         // a card without MSI, the loopback, TCP's timers
     }
     if (!unsafe { usb_irq }) {
@@ -3545,6 +3568,7 @@ fn ksyscall(frame: usize) {
         say_u64(a as u64);
         say(")]\n");
     }
+    io_counted(nr, a);
     let result: i64 = match (nr) {
         0 => sys_read(a, b, c),
         1 => sys_write(a, b, c),
@@ -3829,6 +3853,7 @@ fn sys_write(fd: usize, buf: usize, len: usize) i64 {
         return len as i64;
     }
     if (kind == NULL || kind == ZERO || kind == RANDOM) { return len as i64; }
+    if (kind == SPLASH) { return splash_write(buf, len); }
     if (kind == PIPE_W) { return pipe_write(f, buf, len); }
     if (kind == SOCK) { return sock_write(f, buf, len); }
     if (kind == EVENTFD) { return eventfd_write(f, buf, len); }
@@ -3887,7 +3912,7 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
         if (r > 0) { unsafe { f_pos[f] += r as usize; } }
         return r;
     }
-    if (kind == NULL) { return 0; }
+    if (kind == NULL || kind == SPLASH) { return 0; }
     if (kind == ZERO || kind == RANDOM) {
         if (!user_ok(buf, len, true)) { return -EFAULT; }
         if (kind == RANDOM) { return sys_getrandom(buf, len); }
@@ -5868,6 +5893,206 @@ fn dumb_of(handle: usize) usize {
     return handle - 1;
 }
 
+// ---- the splash screen ------------------------------------------------------
+
+// With the kernel option splash, the display shows the logo (os.S's
+// splash_logo, from assets/oslogo.png) and a progress bar while the
+// system starts, in video memory kept from dumb buffers meanwhile. The
+// text screen goes on underneath, and to the serial port, until a program
+// shows a framebuffer of its own (Weston, say), reads the console (a
+// shell, when no compositor came) or switches to VGA graphics, or init
+// ends, or the kernel panics. The bar moves with the kernel's steps, and
+// then, once init is started, creeps on towards its end.
+extern fn splash_logo() usize;
+var splash_wanted: bool;                // the option
+var splash_on: bool;
+var splash_off: usize;                  // its offset in video memory
+var splash_done: usize;                 // the bar, per mille
+var splash_drawn: usize;                // the bar's pixels drawn
+var splash_since: u64;                  // when init started; 0 before
+let SPLASH_BAR_W: usize = 360;
+let SPLASH_BAR_H: usize = 6;
+let SPLASH_CREEP: u64 = 3000000000;     // the creep's half-way time, in nanoseconds
+
+var splash_hold: bool;                  // held: a compositor's frames wait (/dev/splash: hold)
+var splash_held_at: u64;
+var splash_holder: usize;               // the process whose frames wait
+let SPLASH_HOLD_MAX: u64 = 60000000000; // let go after a minute, whatever
+
+fn splash_size() usize { return 4 * mode_w(0) * mode_h(0); }
+
+// What a program writes to /dev/splash, a line: "hold" keeps the splash
+// over what a compositor shows (it draws meanwhile, and its flips
+// complete), "done" lets go, "PERMILLE TEXT" moves the bar and says what
+// happens. /bin/desktop holds it until Firefox's window is there.
+fn splash_write(buf: usize, len: usize) i64 {
+    if (!user_ok(buf, len, false)) { return -EFAULT; }
+    var line = [96]u8{};
+    var n = min_u(len, 96);
+    for (k in 0..n) { line[k] = unsafe { *int_to_ptr[u8](buf + k) }; }
+    while (n > 0 && (line[n - 1] == 10 || line[n - 1] == 13 || line[n - 1] == 32)) { n -= 1; }
+    if (same(line[..n], "hold")) {
+        unsafe {
+            if (splash_on) {
+                splash_hold = true;
+                splash_held_at = nanos();
+            }
+        }
+    } else if (same(line[..n], "done")) {
+        splash_release();
+    } else {
+        var v: usize = 0;
+        var i: usize = 0;
+        while (i < n && line[i] >= 48 && line[i] <= 57) {
+            v = 10 * v + (line[i] - 48) as usize;
+            i += 1;
+        }
+        if (i > 0 && v <= 1000) {
+            while (i < n && line[i] == 32) { i += 1; }
+            splash_step(v, line[i..n]);
+        }
+    }
+    return len as i64;
+}
+
+// Held no more: what the compositor shows now, or, without one, the text
+// screen.
+fn splash_release() {
+    unsafe {
+        if (!splash_on || !splash_hold) { return; }
+        splash_hold = false;
+        if (crtc_on && crtc_fb != 0) {
+            for (k in 0..MAX_FBS) {
+                if (fb_used[k] && fb_id(k) == crtc_fb) {
+                    show_fb(k);
+                    fb_owner = splash_holder;
+                    return;
+                }
+            }
+        }
+        if (drm_files == 0) { splash_text(); }
+    }
+}
+
+fn splash_px(x: usize, y: usize, c: usize) {
+    unsafe { *int_to_ptr[u32](bochs.mapped() + splash_off + 4 * (y * mode_w(0) + x)) = c as u32; }
+}
+
+fn splash_logo_size() (usize, usize) {
+    let l = unsafe { splash_logo() };
+    return unsafe { (*int_to_ptr[u32](l) as usize, *int_to_ptr[u32](l + 4) as usize) };
+}
+
+// Where the bar is: its left end and its top.
+fn splash_bar_at() (usize, usize) {
+    let (_, lh) = splash_logo_size();
+    return ((mode_w(0) - SPLASH_BAR_W) / 2, (mode_h(0) - lh) / 2 - 40 + lh + 48);
+}
+
+fn splash_mix(a: usize, b: usize, t: usize, n: usize) usize {
+    var c: usize = 0;
+    for (shift in [3]usize{ 0, 8, 16 }) {
+        let (x, y) = ((a >> shift) & 0xFF, (b >> shift) & 0xFF);
+        let v = if (y >= x) x + (y - x) * t / n else x - (x - y) * t / n;
+        c |= v << shift;
+    }
+    return c;
+}
+
+// A column of the bar, its ends rounded.
+fn splash_column(x: usize, c: usize) {
+    let (bx, by) = splash_bar_at();
+    for (y in 0..SPLASH_BAR_H) {
+        let corner = (x == 0 || x == SPLASH_BAR_W - 1) && (y == 0 || y == SPLASH_BAR_H - 1);
+        if (!corner) { splash_px(bx + x, by + y, c); }
+    }
+}
+
+// Its status line under the bar, centred, in the VGA font.
+fn splash_say(text: []u8) {
+    let (w, _) = (mode_w(0), mode_h(0));
+    let (_, by) = splash_bar_at();
+    let ty = by + SPLASH_BAR_H + 20;
+    for (y in 0..(16 as usize)) { for (x in 0..w) { splash_px(x, ty + y, 0); } }
+    let n = min_u(text.len(), w / 8);
+    let x0 = (w - 8 * n) / 2;
+    for (i in 0..n) {
+        for (row in 0..(16 as usize)) {
+            let bits = unsafe { font[32 * text[i] as usize + row] };
+            for (k in 0..(8 as usize)) {
+                if ((bits & ((0x80 as u8) >> k as u8)) != 0) { splash_px(x0 + 8 * i + k, ty + row, 0x9D8FB0); }
+            }
+        }
+    }
+}
+
+fn splash_bar() {
+    let target = SPLASH_BAR_W * unsafe { splash_done } / 1000;
+    while (unsafe { splash_drawn } < target) {
+        let x = unsafe { splash_drawn };
+        splash_column(x, splash_mix(0x7B2FF7, 0xFF6EC7, x, SPLASH_BAR_W));
+        unsafe { splash_drawn += 1; }
+    }
+}
+
+// Shows it, if the option asked for it and there is a display.
+fn splash_start() {
+    if (!unsafe { splash_wanted } || !bochs.present() || bochs.mapped() == 0) { return; }
+    let (w, h) = (mode_w(0), mode_h(0));
+    let off = vram_alloc(splash_size());                   // low: QEMU takes only a small Y offset
+    if (off == NONE) { return; }
+    unsafe {
+        splash_off = off;
+        graphics = true;                                    // the text screen underneath now
+        fb_owner = 0;
+    }
+    for (y in 0..h) { for (x in 0..w) { splash_px(x, y, 0); } }
+    let l = unsafe { splash_logo() };
+    let (lw, lh) = splash_logo_size();
+    let (x0, y0) = ((w - lw) / 2, (h - lh) / 2 - 40);
+    for (y in 0..lh) {
+        for (x in 0..lw) { splash_px(x0 + x, y0 + y, unsafe { *int_to_ptr[u32](l + 8 + 4 * (y * lw + x)) } as usize); }
+    }
+    for (x in 0..SPLASH_BAR_W) { splash_column(x, 0x2A2233); }
+    bochs.set_mode(w, h, off, 4 * w);
+    unsafe { splash_on = true; }
+}
+
+// The bar at least per mille, and what is happening.
+fn splash_step(permille: usize, text: []u8) {
+    if (!unsafe { splash_on }) { return; }
+    unsafe { splash_done = if (permille > splash_done) permille else splash_done; }
+    splash_bar();
+    splash_say(text);
+}
+
+// From the timer: the creep once init is started.
+fn splash_tick(now: u64) {
+    if (unsafe { splash_hold } && now > unsafe { splash_held_at } + SPLASH_HOLD_MAX) { splash_release(); }
+    if (!unsafe { splash_on } || unsafe { splash_since } == 0 || now < unsafe { splash_since }) { return; }
+    let t = now - unsafe { splash_since };
+    let p = 550 + (400 * t / (t + SPLASH_CREEP)) as usize;
+    unsafe { if (p > splash_done) { splash_done = p; } }
+    splash_bar();
+}
+
+// Gone, its video memory free; the display as the caller leaves it.
+fn splash_drop() {
+    unsafe {
+        if (!splash_on) { return; }
+        splash_on = false;
+        splash_hold = false;
+        vram_free(splash_off, splash_size());
+    }
+}
+
+// Gone, and the text screen back.
+fn splash_text() {
+    if (!unsafe { splash_on }) { return; }
+    splash_drop();
+    text_mode();
+}
+
 fn vram_page_count() usize { return min_u(bochs.memory_size() / mm.PAGE, 16384); }
 
 // size bytes of video memory, page-aligned: its offset, or NONE. Not in
@@ -5979,6 +6204,12 @@ fn put_str(ptr: usize, len_at: usize, s: str) {
 fn show_fb(k: usize) {
     let m = unsafe { crtc_mode };
     unsafe {
+        if (splash_on && splash_hold) {                     // shown when the splash lets go
+            crtc_on = true;
+            crtc_fb = fb_id(k);
+            splash_holder = cur.tgid;
+            return;
+        }
         let off = d_off[fb_dumb[k]] + fb_offset[k];
         let (w, h) = bochs.mode();
         if (!crtc_on || w != mode_w(m) || h != mode_h(m)) {
@@ -5988,6 +6219,10 @@ fn show_fb(k: usize) {
         }
         crtc_on = true;
         crtc_fb = fb_id(k);
+        if (splash_on) {                                    // the program's picture instead
+            splash_drop();
+            fb_owner = cur.tgid;
+        }
         if (!graphics) {
             graphics = true;
             fb_owner = cur.tgid;
@@ -6040,6 +6275,7 @@ fn drm_release() {
     unsafe {
         drm_files -= 1;
         if (drm_files > 0) { return; }
+        splash_text();                                      // the compositor went before it showed anything
         crtc_off();
         bochs.off();
         flip_due = 0;
@@ -6608,9 +6844,10 @@ var evq_len: [2]usize;
 var ev_open: [2]usize;                  // open files of each device
 var keys_down: [12]u64;                 // the keyboard's keys held, by key code (768)
 var mouse_buttons: usize;
-var mouse_bytes: [3]u8;
+var mouse_bytes: [4]u8;
 var mouse_count: usize;
 var mouse_present: bool;
+var mouse_size: usize;                  // a packet's bytes: 4 with the wheel (IntelliMouse), else 3
 
 fn ev_push(d: usize, t: usize, code: usize, value: i32) {
     unsafe {
@@ -6692,18 +6929,26 @@ fn mouse_init() bool {
     let c = ((config as usize) | 2) & ~(0x20 as usize);     // its interrupt on, its clock on
     if (!i8042_command(0x60) || !i8042_wait_write()) { return false; }
     unsafe { outb(0x60, c as u8); }
-    if (!mouse_command(0xF6) || !mouse_command(0xF4)) { return false; }   // defaults; report
+    if (!mouse_command(0xF6)) { return false; }            // defaults
+    // The wheel: sample rates 200, 100, 80 in a row ask for it, and the
+    // mouse then says it is an IntelliMouse, ID 3, with a fourth byte.
+    unsafe { mouse_size = 3; }
+    if (mouse_command(0xF3) && mouse_command(200) && mouse_command(0xF3) && mouse_command(100)
+        && mouse_command(0xF3) && mouse_command(80) && mouse_command(0xF2) && i8042_read() == 3) {
+        unsafe { mouse_size = 4; }
+    }
+    if (!mouse_command(0xF4)) { return false; }            // report
     unsafe { mouse_present = true; }
     return true;
 }
 
-// A byte from the mouse: three make a packet.
+// A byte from the mouse: three make a packet, or four with the wheel.
 fn mouse_byte(b: u8) {
     unsafe {
         if (mouse_count == 0 && (b & 8) == 0) { return; }   // not a packet's first: out of step
         mouse_bytes[mouse_count] = b;
         mouse_count += 1;
-        if (mouse_count < 3) { return; }
+        if (mouse_count < mouse_size) { return; }
         mouse_count = 0;
         let flags = mouse_bytes[0] as usize;
         if ((flags & 0xC0) != 0) { return; }                // overflow
@@ -6717,6 +6962,10 @@ fn mouse_byte(b: u8) {
         if ((flags & 0x20) != 0) { dy -= 256; }
         if (dx != 0) { ev_push(EV_MOUSE, 2, 0, dx); }       // EV_REL, REL_X
         if (dy != 0) { ev_push(EV_MOUSE, 2, 1, -dy); }      // REL_Y: down is up on PS/2
+        if (mouse_size == 4 && mouse_bytes[3] != 0) {       // REL_WHEEL: up is negative on PS/2
+            let z = (mouse_bytes[3] as i32) - (if (mouse_bytes[3] >= 0x80) 256 else 0);
+            ev_push(EV_MOUSE, 2, 8, -z);
+        }
         for (k in 0..(3 as usize)) {
             let bit = (1 as usize) << k;
             if (((flags ^ mouse_buttons) & bit) != 0) {
@@ -6837,9 +7086,10 @@ fn evdev_ioctl(f: usize, request: usize, arg: usize) i64 {
                     for (k in 0x110..(0x113 as usize)) { set_bit(arg, size, k); }
                 }
             }
-            if (nr == 0x22 && d == EV_MOUSE) {              // EV_REL: x and y
+            if (nr == 0x22 && d == EV_MOUSE) {              // EV_REL: x and y, the wheel
                 set_bit(arg, size, 0);
                 set_bit(arg, size, 1);
+                if (unsafe { mouse_size } == 4) { set_bit(arg, size, 8); }
             }
             if (nr == 0x24 && d == EV_KBD) { set_bit(arg, size, 4); }   // EV_MSC: MSC_SCAN
             return size as i64;
@@ -7634,6 +7884,21 @@ fn sys_pidfd_open(pid: usize, flags: usize) i64 {
 let MAX_EPOLLS: usize = 256;
 let EP_SIZE: usize = 128;
 let EPOLLONESHOT: u32 = 0x40000000;
+let EPOLLET: u32 = 0x80000000;
+let READ_SIDE: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x2000;  // POLLIN, POLLPRI, POLLRDNORM, POLLRDBAND, POLLRDHUP
+let WRITE_SIDE: u32 = 0x4 | 0x100 | 0x200;              // POLLOUT, POLLWRNORM, POLLWRBAND
+// Edge-triggered entries (EPOLLET): what was reported last, and the
+// file's reads and writes then. A readiness is reported again only once it
+// went away, or after the program read (for the read side) or wrote (the
+// write side) the file since: having drained it, as it must with EPOLLET,
+// or written into it. Else a socket, always writable, would be reported to
+// a program that registered it for both sides once (as Rust's mio does) at
+// every call, and its event loop spin.
+var ep_seen: [32768]u32;
+var ep_rgen: [32768]u32;
+var ep_wgen: [32768]u32;
+var f_rgen: [8192]u32;                   // a file's reads (and accepts), and writes, counted
+var f_wgen: [8192]u32;
 
 var ep_used: [256]bool;
 var ep_file: [32768]usize;               // file + 1, 0: a free entry
@@ -7701,9 +7966,21 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd_in: usize, event: usize) i64 {
         ep_events[at] = *int_to_ptr[u32](event);
         ep_data[at] = *int_to_ptr[u64](event + 4);
         ep_armed[at] = true;
+        ep_seen[at] = 0;                                    // ADD and MOD: armed afresh
     }
     wake(CH_IO);                                            // a waiter may have a new thing to report
     return 0;
+}
+
+// A read or a write of descriptor fd's file, by system call nr, counted
+// for edge-triggered epoll.
+fn io_counted(nr: u64, fd: usize) {
+    let read = match (nr) { 0, 17, 19, 295, 327, 43, 288, 45, 47, 299 => true, _ => false };
+    let write = match (nr) { 1, 18, 20, 296, 328, 44, 46, 307 => true, _ => false };
+    if (!read && !write) { return; }
+    let f = file_of(fd);
+    if (f == NONE) { return; }
+    unsafe { if (read) { f_rgen[f] += 1; } else { f_wgen[f] += 1; } }
 }
 
 // An epoll instance in another (libinput's, in Weston's): readable while
@@ -7741,7 +8018,21 @@ fn sys_epoll_wait(epfd: usize, events: usize, max_in: usize, deadline: u64) i64 
             if (n == max as usize) { break; }
             unsafe {
                 if (ep_file[i] == 0 || !ep_armed[i]) { continue; }
-                let m = ready_mask(ep_file[i] - 1) & (ep_events[i] | POLLERR | POLLHUP);
+                let f = ep_file[i] - 1;
+                let m = ready_mask(f) & (ep_events[i] | POLLERR | POLLHUP);
+                if ((ep_events[i] & EPOLLET) != 0) {
+                    if (ep_rgen[i] != f_rgen[f]) {
+                        ep_rgen[i] = f_rgen[f];
+                        ep_seen[i] &= ~READ_SIDE;
+                    }
+                    if (ep_wgen[i] != f_wgen[f]) {
+                        ep_wgen[i] = f_wgen[f];
+                        ep_seen[i] &= ~WRITE_SIDE;
+                    }
+                    let fresh = m & ~ep_seen[i];
+                    ep_seen[i] = m;                         // what went away may come again
+                    if (fresh == 0) { continue; }
+                }
                 if (m == 0) { continue; }
                 *int_to_ptr[u32](events + 12 * n) = m;
                 *int_to_ptr[u64](events + 12 * n + 4) = ep_data[i];
@@ -8060,12 +8351,16 @@ fn proc_system(path: []u8) {
     } else if (eq_at(path, 0, "/proc/cpuinfo")) {
         l = put_s(mut b[..], 0, "processor\t: 0\nvendor_id\t: BunnyHopper\nmodel name\t: a CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 512 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2 syscall nx lm\n\n");
     } else if (eq_at(path, 0, "/proc/stat")) {
-        let t = unsafe { ticks } as usize / 10;
-        l = put_s(mut b[..], 0, "cpu  0 0 0 ");
-        l = put_dec(mut b[..], l, t);
-        l = put_s(mut b[..], l, " 0 0 0 0 0 0\ncpu0 0 0 0 ");
-        l = put_dec(mut b[..], l, t);
-        l = put_s(mut b[..], l, " 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime ");
+        for (row in 0..(2 as usize)) {                       // in hundredths of a second: user nice system idle
+            l = put_s(mut b[..], l, if (row == 0) "cpu  " else "cpu0 ");
+            l = put_dec(mut b[..], l, unsafe { user_ticks } as usize / 10);
+            l = put_s(mut b[..], l, " 0 ");
+            l = put_dec(mut b[..], l, unsafe { system_ticks } as usize / 10);
+            l = put_s(mut b[..], l, " ");
+            l = put_dec(mut b[..], l, unsafe { idle_ticks } as usize / 10);
+            l = put_s(mut b[..], l, " 0 0 0 0 0 0\n");
+        }
+        l = put_s(mut b[..], l, "intr 0\nctxt 0\nbtime ");
         l = put_dec(mut b[..], l, unsafe { boot_epoch } as usize);
         l = put_s(mut b[..], l, "\nprocesses 0\nprocs_running 1\nprocs_blocked 0\n");
     } else if (eq_at(path, 0, "/proc/uptime")) {
@@ -9646,6 +9941,8 @@ fn disks_init() {
     pci.init();
     ide_dma();
     if (bochs.init()) { _ = add_node("/dev/dri/card0".bytes(), DRM, 0, 0); }
+    splash_start();
+    splash_step(150, "disks".bytes());
     for (d in 0..blk.count()) { blk_node(d); }                // the IDE disks
     if (ahci.init()) {
         let i = pci.find(0x010601, 0);
@@ -9654,7 +9951,10 @@ fn disks_init() {
             unsafe { sata_irq = true; }
         }
         for (u in 0..ahci.count()) { add_disk(blk.SATA, u, ahci.sectors(u), ahci.block_size(u)); }
+    } else if (ahci.narrow_only()) {
+        say("sata: the AHCI controller takes only 32-bit addresses, and there is RAM above 4 GiB: not used\n");
     }
+    splash_step(250, "USB".bytes());
     let x = pci.find(0x0C0330, 0);
     if (x != pci.MAX && msi(x, IRQ_USB)) {                  // before init: the devices are found by interrupts too
         usb.enable_interrupts();
@@ -9663,6 +9963,8 @@ fn disks_init() {
     if (usb.init()) {
         for (i in 0..usb.count()) { usb_device(i); }
         hotplug_start();
+    } else if (usb.narrow_only()) {
+        say("usb: the xHCI controller takes only 32-bit addresses, and there is RAM above 4 GiB: not used\n");
     }
 }
 
@@ -11147,6 +11449,7 @@ fn kexception(frame: usize) {
         do_exit(SIGNALLED + signal);
         return;
     }
+    splash_text();
     say("\nKERNEL PANIC: ");
     say(exception_name(vector));
     say(" ");
@@ -11318,14 +11621,38 @@ fn program(cmd: []u8) usize {
     return find_node(path[..5 + cmd.len()]);
 }
 
-// Runs a program with the words as its arguments, and ENV.
+// Runs a program with the words as its arguments, and ENV. A script
+// ("#!interpreter [argument]") runs as its interpreter with the
+// argument, the script's path (a name without a / is one in /bin) and the
+// rest, as execve has it.
 fn run_words(node: usize, words: []u8, starts: []usize, lens: []usize) i64 {
     var text = [1024]u8{};
     var at = [48]usize{};
     var len = [48]usize{};
     var used: usize = 0;
     var count: usize = 0;
-    for (i in 0..starts.len()) {
+    var prog = node;
+    let script = interpreter(node, mut text[..], mut at[..], mut len[..]);
+    if (script < 0) { return 126; }
+    if (script > 0) {
+        count = script as usize;
+        used = at[count - 1] + len[count - 1];
+        prog = resolve(0, text[at[0]..at[0] + len[0]]);
+        if (prog == MAX_NODES) { return 127; }
+        var slash = false;
+        for (k in 0..lens[0]) { if (words[starts[0] + k] == 47) { slash = true; } }
+        at[count] = used;
+        if (!slash) {
+            for (k in (0 as usize)..5) { text[used + k] = "/bin/".bytes()[k]; }
+            used += 5;
+        }
+        for (k in 0..lens[0]) { text[used + k] = words[starts[0] + k]; }
+        used += lens[0];
+        len[count] = used - at[count];
+        count += 1;
+    }
+    for (i in (if (script > 0) 1 as usize else 0)..starts.len()) {
+        if (count == 48 || used + lens[i] > 1024) { return 126; }
         at[count] = used;
         len[count] = lens[i];
         for (k in 0..lens[i]) { text[used + k] = words[starts[i] + k]; }
@@ -11345,7 +11672,7 @@ fn run_words(node: usize, words: []u8, starts: []usize, lens: []usize) i64 {
             used += 1;
         }
     }
-    return run(node, 0, text[..used], at[..count], len[..count], argc);
+    return run(prog, 0, text[..used], at[..count], len[..count], argc);
 }
 
 // The kernel's command line (QEMU's -append): keymap=fi or keymap=us.
@@ -11369,6 +11696,9 @@ fn kernel_options(info_phys: usize) {
             }
             if (same(raw_slice(int_to_ptr[u8](line + i), 8), "noidedma") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
                 no_ide_dma = true;
+            }
+            if (same(raw_slice(int_to_ptr[u8](line + i), 6), "splash") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
+                splash_wanted = true;
             }
             if (same(raw_slice(int_to_ptr[u8](line + i), 5), "init=") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
                 init_len = 0;
@@ -11410,6 +11740,7 @@ fn kmain(info_phys: usize) {
         _ = add_node("/dev/ptmx".bytes(), PTM, 0, 0);
         _ = add_node("/dev/pts".bytes(), DIR, 0, 0);
         _ = add_node("/dev/null".bytes(), NULL, 0, 0);
+        _ = add_node("/dev/splash".bytes(), SPLASH, 0, 0);
         _ = add_node("/dev/fb0".bytes(), FB, 0xA0000, 0xA0000 + 64000);
         _ = add_node("/dev/zero".bytes(), ZERO, 0, 0);
         _ = add_node("/dev/random".bytes(), RANDOM, 0, 0);
@@ -11445,6 +11776,7 @@ fn kmain(info_phys: usize) {
     rtc_init();
     ext2.set_now(wall_seconds() as u32);
     disks_init();
+    splash_step(400, "network".bytes());
     net_init();
     sysfs_init();
     say_memory();                                           // what is free once the drivers have theirs
@@ -11457,6 +11789,11 @@ fn kmain(info_phys: usize) {
         }
     }
     let init = find_node(unsafe { init_path[..init_len] });
+    var starting = [112]u8{};
+    for (k in (0 as usize)..9) { starting[k] = "starting ".bytes()[k]; }
+    for (k in 0..unsafe { init_len }) { starting[9 + k] = unsafe { init_path[k] }; }
+    splash_step(550, starting[..9 + unsafe { init_len }]);
+    unsafe { splash_since = nanos(); }
     if (init != MAX_NODES) {
         let name = name_start(init);
         let (starts, lens) = ([1]usize{ name }, [1]usize{ unsafe { init_len } - name });
@@ -11466,6 +11803,7 @@ fn kmain(info_phys: usize) {
         unsafe { write_bytes(init_path[..init_len], KERNEL); }
         say("\n");
     }
+    splash_text();
     say("kernel monitor: type help\n");
     monitor();
     say("bye\n");

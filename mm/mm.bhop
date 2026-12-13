@@ -7,8 +7,16 @@
 //
 // Physical pages come from a buddy allocator: free blocks of 2^order pages,
 // order 0 to MAX_ORDER (4 KiB to 4 MiB), each kept on a doubly linked list
-// whose links live in the free pages themselves. A freed block merges with
+// whose links live in the frame table (as page numbers, in the first
+// page's priv), so that free memory is never written to. A freed block merges with
 // its buddy, the block it was split from, whenever that one is free too.
+// Memory below DMA32_END and above it are two zones with lists of their
+// own (a block never spans both: it is aligned to its size, at most 4
+// MiB): ordinary allocations take the memory above first, keeping the
+// memory below for devices that only reach 32-bit addresses (alloc_dma32).
+// RAM comes to the allocator in the biggest aligned blocks it holds; none
+// of it is touched until it is used (a virtual machine's host backs it
+// only then).
 //
 // A page handed out has one owner. get_page adds one (a second mapping of
 // it, say, or the page cache and a mapping both); put_page takes one away,
@@ -28,7 +36,7 @@ pub let USER_END: usize = 0x0000800000000000;
 
 let MAX_ORDER: usize = 10;
 pub let BOOT_MAPPED: usize = 0x40000000;   // what boot.S maps: 1 GiB
-pub let RAM_LIMIT: usize = 0x100000000; // RAM used: below 4 GiB, where devices with 32-bit DMA addresses (IDE's) reach it
+pub let DMA32_END: usize = 0x100000000; // what devices with 32-bit DMA addresses (IDE's) reach
 let LARGE: u64 = 0x80;                  // a 2 MiB page, in the table above the last
 let LARGE_PAGE: usize = 0x200000;
 
@@ -64,7 +72,8 @@ pub let FRAME_SIZE: usize = 16;
 var frames: usize;                      // the table, through the direct map
 var frame_base: usize;                  // the physical address of its first page
 var frame_count: usize;
-var heads: [11]usize;                   // first free block of each order, 0 if none
+var heads: [22]usize;                   // first free block of each order, 0 if none: below DMA32_END, then above
+var ram_top: usize;                     // the end of the highest RAM
 var free_count: usize;
 var total_count: usize;
 var kernel_root: usize;
@@ -72,8 +81,23 @@ var high_start: [32]usize;              // the RAM map_ram has mapped
 var high_end: [32]usize;
 var high_count: usize;
 
-fn link_next(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa) }; }
-fn link_prev(pa: usize) *usize { return unsafe { int_to_ptr[usize](DIRECT + pa + 8) }; }
+// A free block's neighbours on its list (0: none), kept in its first
+// frame's priv: the next one's page number in the low 32 bits, the
+// previous one's in the high.
+fn next_of(pa: usize) usize {
+    if let (f = frame(pa)) { return unsafe { ((*f).priv & 0xFFFFFFFF) * PAGE }; }
+    return 0;
+}
+fn prev_of(pa: usize) usize {
+    if let (f = frame(pa)) { return unsafe { ((*f).priv >> 32) * PAGE }; }
+    return 0;
+}
+fn set_next(pa: usize, next: usize) {
+    if let (f = frame(pa)) { unsafe { (*f).priv = ((*f).priv & ~(0xFFFFFFFF as usize)) | (next / PAGE); } }
+}
+fn set_prev(pa: usize, prev: usize) {
+    if let (f = frame(pa)) { unsafe { (*f).priv = ((*f).priv & 0xFFFFFFFF) | ((prev / PAGE) << 32); } }
+}
 
 // The frame of physical page pa, or null outside the table.
 fn frame(pa: usize) ?*Frame {
@@ -82,12 +106,16 @@ fn frame(pa: usize) ?*Frame {
     return unsafe { int_to_ptr[Frame](frames + FRAME_SIZE * ((pa - base) / PAGE)) };
 }
 
-// The table for RAM from low to high (below RAM_LIMIT): how many bytes it
-// takes, for the caller to find room for.
+// The table for RAM from low to high: how many bytes it takes, for the
+// caller to find room for.
 pub fn frames_size(low: usize, high: usize) usize {
-    let top = if (high > RAM_LIMIT) RAM_LIMIT else high;
-    if (top <= low) { return 0; }
-    return FRAME_SIZE * ((top - (low & ~(PAGE - 1)) + PAGE - 1) / PAGE);
+    if (high <= low) { return 0; }
+    return FRAME_SIZE * ((high - (low & ~(PAGE - 1)) + PAGE - 1) / PAGE);
+}
+
+// Where block pa's list of its order is: its zone's.
+fn head(order: usize, pa: usize) usize {
+    return (if (pa >= DMA32_END) MAX_ORDER + 1 else 0) + order;
 }
 
 // The table placed at physical table, for RAM from low to high, every page
@@ -104,11 +132,12 @@ pub fn init_frames(low: usize, high: usize, table: usize) {
 
 fn push(order: usize, pa: usize) {
     unsafe {
-        let next = heads[order];
-        *link_next(pa) = next;
-        *link_prev(pa) = 0;
-        if (next != 0) { *link_prev(next) = pa; }
-        heads[order] = pa;
+        let h = head(order, pa);
+        let next = heads[h];
+        set_next(pa, next);
+        set_prev(pa, 0);
+        if (next != 0) { set_prev(next, pa); }
+        heads[h] = pa;
         if let (f = frame(pa)) {
             (*f).flags |= FREE;
             (*f).order = order as u8;
@@ -119,10 +148,10 @@ fn push(order: usize, pa: usize) {
 
 fn unlink(order: usize, pa: usize) {
     unsafe {
-        let next = *link_next(pa);
-        let prev = *link_prev(pa);
-        if (prev != 0) { *link_next(prev) = next; } else { heads[order] = next; }
-        if (next != 0) { *link_prev(next) = prev; }
+        let next = next_of(pa);
+        let prev = prev_of(pa);
+        if (prev != 0) { set_next(prev, next); } else { heads[head(order, pa)] = next; }
+        if (next != 0) { set_prev(next, prev); }
         if let (f = frame(pa)) { (*f).flags &= ~FREE; }
     }
 }
@@ -136,19 +165,36 @@ fn free_block(pa: usize, order: usize) bool {
 }
 
 // 2^order contiguous pages, aligned to their size; 0 when there are none.
+// From above DMA32_END while there is memory there.
 pub fn alloc_pages(order: usize) usize {
+    let pa = alloc_in(MAX_ORDER + 1, order);
+    if (pa != 0) { return pa; }
+    return alloc_in(0, order);
+}
+
+// The same, below DMA32_END: for a device with 32-bit DMA addresses.
+pub fn alloc_dma32(order: usize) usize { return alloc_in(0, order); }
+
+// The end of the highest RAM the allocator has.
+pub fn ram_end() usize { return unsafe { ram_top }; }
+
+// 2^order pages from the zone whose lists begin at heads[zone].
+fn alloc_in(zone: usize, order: usize) usize {
     unsafe {
         var k = order;
-        while (k <= MAX_ORDER && heads[k] == 0) { k += 1; }
+        while (k <= MAX_ORDER && heads[zone + k] == 0) { k += 1; }
         if (k > MAX_ORDER) { return 0; }
-        let pa = heads[k];
+        let pa = heads[zone + k];
         unlink(k, pa);
         while (k > order) {                 // split, keeping the lower half
             k -= 1;
             push(k, pa + (PAGE << k));
         }
         free_count -= (1 as usize) << order;
-        if let (f = frame(pa)) { (*f).refs = 1; }
+        if let (f = frame(pa)) {
+            (*f).refs = 1;
+            (*f).priv = 0;
+        }
         return pa;
     }
 }
@@ -172,16 +218,26 @@ pub fn free_pages(pa: usize, order: usize) {
 }
 
 // Hands the allocator the free physical memory in [start, end), RAM in
-// the table from now on.
+// the table from now on: in the biggest aligned blocks it holds.
 pub fn add_memory(start: usize, end: usize) {
     var pa = (start + PAGE - 1) & ~(PAGE - 1);
-    while (pa + PAGE <= end && pa + PAGE <= RAM_LIMIT) {
-        if let (f = frame(pa)) {
-            unsafe { (*f).flags |= RAM; }
-            free_pages(pa, 0);
-            unsafe { total_count += 1; }
+    let top = end & ~(PAGE - 1);
+    while (pa < top) {
+        var o = MAX_ORDER;
+        while (o > 0 && ((pa & ((PAGE << o) - 1)) != 0 || pa + (PAGE << o) > top)) { o -= 1; }
+        let n = (1 as usize) << o;
+        var known = true;                   // every page in the table
+        for (k in 0..n) {
+            if let (f = frame(pa + k * PAGE)) { unsafe { (*f).flags |= RAM; } } else { known = false; }
         }
-        pa += PAGE;
+        if (known) {
+            free_pages(pa, o);
+            unsafe {
+                total_count += n;
+                if (pa + (PAGE << o) > ram_top) { ram_top = pa + (PAGE << o); }
+            }
+        }
+        pa += PAGE << o;
     }
 }
 
@@ -215,10 +271,12 @@ pub fn free_page_count() usize { return unsafe { free_count }; }
 pub fn total_page_count() usize { return unsafe { total_count }; }
 pub fn free_blocks(order: usize) usize {
     var n: usize = 0;
-    var pa = unsafe { heads[order] };
-    while (pa != 0) {
-        n += 1;
-        pa = unsafe { *link_next(pa) };
+    for (zone in 0..(2 as usize)) {
+        var pa = unsafe { heads[zone * (MAX_ORDER + 1) + order] };
+        while (pa != 0) {
+            n += 1;
+            pa = next_of(pa);
+        }
     }
     return n;
 }
@@ -536,12 +594,12 @@ fn upper_leaf(root: usize, va: usize) ?*u64 {
     return slot(table, (va >> 21) & 511);
 }
 
-// RAM from start to end, past what boot.S maps (and below RAM_LIMIT), into
+// RAM from start to end, past what boot.S maps, into
 // the direct map: 2 MiB pages for whole ones, 4 KiB pages at the ends. Its
 // tables come from the memory the allocator has already; false if it ran out.
 pub fn map_ram(start: usize, end: usize) bool {
     var pa = (if (start < BOOT_MAPPED) BOOT_MAPPED else start + PAGE - 1) & ~(PAGE - 1);
-    let top = (if (end > RAM_LIMIT) RAM_LIMIT else end) & ~(PAGE - 1);
+    let top = end & ~(PAGE - 1);
     if (pa >= top) { return true; }
     unsafe {
         if (high_count == 32) { return false; }

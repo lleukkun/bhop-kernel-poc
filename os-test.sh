@@ -6,7 +6,7 @@
 # a pause so that the program is running, which ends the program in the
 # foreground but not the job in the background. Then the PS/2 keyboard,
 # with os-keys-test.py, zsh with os-zsh-test.sh, disks with os-ext2-test.sh, a USB stick with os-usb-test.sh, SATA with os-sata-test.sh, USB hotplug
-# with os-hotplug-test.py, Weston with os-weston-test.sh and the network
+# with os-hotplug-test.py, the mouse's wheel with os-mouse-test.sh, Weston with os-weston-test.sh and the network
 # with os-net-test.sh. Needs build/os.bin
 # (KERNEL=os ./build.sh) and build/root (user/build.sh, with BHOPC set).
 set -u
@@ -46,8 +46,8 @@ check() {
 check_re() {
     if grep -qE -- "$1" "$out"; then echo "ok    $2"; else echo "FAIL  $2"; status=1; fi
 }
-check '[2] 3 spin'
-check '[2] done: spin (pid 3)'
+check_re '^\[2\] [0-9]+ spin$' 'two jobs listed'        # pids 2 and 3, or 3 and 4 if bsh's stdin reactor thread took 2
+check_re '^\[2\] done: spin \(pid [0-9]+\)$' 'the second job done'
 # Interleaved: b's first line before a's last.
 first_b=$(grep -n '^b 1 (' "$out" | head -1 | cut -d: -f1)
 last_a=$(grep -n '^a 3 (' "$out" | head -1 | cut -d: -f1)
@@ -140,5 +140,6 @@ if [ -n "$first" ] && [ "$first" = "$last" ]; then echo "ok    no memory lost: $
 ./os-sata-test.sh || status=1
 ./os-net-test.sh || status=1
 ./os-hotplug-test.py || status=1
+./os-mouse-test.sh || status=1
 ./os-weston-test.sh || status=1
 exit $status

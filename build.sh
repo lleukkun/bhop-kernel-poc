@@ -14,6 +14,9 @@ cc -c -m64 -mcmodel=kernel -ffreestanding -fno-pie -fno-stack-protector -mno-red
     -Wall -Wextra -o build/shims.o shims.c
 cc -c -m64 -o build/boot.o boot.S
 objs="build/boot.o build/shims.o build/$KERNEL.o"
+if [ "$KERNEL" = os ]; then                  # the splash screen's logo, for os.S
+    python3 assets/png2bgra.py assets/oslogo.png build/oslogo.bgra
+fi
 if [ -f "$KERNEL.S" ]; then
     cc -c -m64 -o "build/${KERNEL}-asm.o" "$KERNEL.S"
     objs="$objs build/${KERNEL}-asm.o"

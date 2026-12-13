@@ -123,9 +123,15 @@ serial port, mirrored on the VGA text screen):
   is read in as it is touched (with the 16 pages around a page that the
   page cache has already), mapping the cache's pages, copy-on-write when
   writable, so that processes mapping one library share its pages. RAM above the 1 GiB
-  `boot.S` maps joins the direct map (2 MiB pages), up to 4 GiB (IDE's
-  DMA addresses have 32 bits); `MEM=2G ./os-run.sh` gives QEMU more than
-  its default 512 MiB;
+  `boot.S` maps joins the direct map (2 MiB pages), all of it. Memory
+  below 4 GiB and above it are two zones: allocations take the memory
+  above first, keeping the memory below for devices that reach only 32-bit
+  addresses (`mm.alloc_dma32`: the IDE controller's tables and bounce
+  buffers). The free lists' links are in the frame table and RAM is
+  handed over in 4 MiB blocks, so free memory isn't written to: a
+  virtual machine's host backs it only when it is used, and the kernel
+  reaches its shell in a quarter of a second with 8 GiB as with 512 MiB.
+  `MEM=8G ./os-run.sh` gives QEMU more than its default 512 MiB;
 - `elf/elf.bhop`: the ELF loader (`PT_LOAD`, `PT_INTERP`, position-independent
   files) and the initial stack with argv, envp and the auxiliary vector;
 - threads (`clone` with `CLONE_VM`, `CLONE_THREAD`, `CLONE_SETTLS`,
@@ -135,7 +141,8 @@ serial port, mirrored on the VGA text screen):
   (`dup`, `dup2`, `O_CLOEXEC`, fork's copy);
 - pipes (`pipe2`, blocking or `O_NONBLOCK`, end of file, `SIGPIPE`), and
   waiting on many descriptors: `poll`, `ppoll`, `select`, `pselect6`,
-  `epoll` (level-triggered, `EPOLLONESHOT`, one epoll in another) and
+  `epoll` (level-triggered, edge-triggered with `EPOLLET`, `EPOLLONESHOT`,
+  one epoll in another) and
   `pidfd_open`. That is what
   BunnyHopper's std needs for `os.Command`: `user/capture.bhop` runs a
   program with `Command.output()`, which waits for it on a pidfd from a
@@ -263,6 +270,11 @@ kernel option `noioapic` (`KARGS=noioapic ./os-run.sh`), the 8259 keeps
 them and comes through the local APIC (virtual wire). `apic/` is the x86
 part; an arm64 kernel would have its GIC's distributor and ITS instead.
 
+IDE's bus-master DMA takes 32-bit addresses, so a transfer to or from
+memory above 4 GiB goes through a 128 KiB bounce buffer below. The AHCI
+and xHCI drivers use 64-bit addresses, and say so and pass a controller
+over if it can't take them and there is RAM above 4 GiB.
+
 The xHCI and AHCI controllers interrupt by MSI (or MSI-X), which
 `pci.enable_msi` sets up with an address and data the kernel gives it:
 here the local APIC's. A request to a disk
@@ -340,7 +352,13 @@ keyboard too.
 descriptors with 2 KiB buffers. It interrupts by MSI if it has MSI (the
 e1000e), otherwise by its PCI pin through the IO-APIC, on the line the
 firmware wrote into its configuration space. With neither, the kernel
-polls it on every timer tick. `net/` is the IPv4 stack:
+polls it on every timer tick. It also interrupts, throttled, when a frame
+has gone, which the kernel doesn't need but QEMU's user network does: it
+answers a SYN once its own connection on the host is made, which its
+main loop notices only when something wakes it, half a second later
+otherwise; the card's throttling timer does (Linux's driver throttles by
+default). Each new connection, and each DNS question, waited that half
+second before. `net/` is the IPv4 stack:
 
 - ARP, with a table of 32 addresses and room for 8 frames waiting for an
   answer. After DHCP the stack announces its address.
@@ -425,7 +443,7 @@ SATA=disk.img ./os-run.sh          # disk.img on an AHCI controller, as /dev/sda
 USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
 DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
 user/firefox.sh                    # Firefox on a disk of its own, build/firefox.img (below)
-DISK=build/firefox.img MEM=2G ./os-run.sh   # then mount it, start Weston, /mnt/run-firefox
+./os-desktop.sh            # straight into Weston and Firefox, behind the splash screen
 ./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
 ./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
 ./os-screenshot.py raw:zsh shot:4:z 'raw:ls /bin' shot:1:zsh   # zsh, as build/zsh.png
@@ -586,7 +604,8 @@ has symbolic links in memory, `O_PATH`, `readlinkat` on a descriptor,
 
 `/dev/input/event0` is the keyboard, every one of them (the PS/2 one and
 USB ones, as their keys come through the same scancodes), and
-`/dev/input/event1` the PS/2 mouse (the i8042's second port, IRQ 12):
+`/dev/input/event1` the PS/2 mouse (the i8042's second port, IRQ 12; an
+IntelliMouse, so its wheel turns come as `REL_WHEEL`):
 Linux's input event interface, `struct input_event` to read, with the
 ioctls that say what a device has (`EVIOCGNAME`, `EVIOCGID`, `EVIOCGBIT`
 and the like). While a program has the keyboard open its keys go to it
@@ -613,6 +632,26 @@ weston-headless &              # or with no screen: clients draw into memory
 wl weston-simple-shm           # a client, on /run/user/0/wayland-0
 wl wlbunny                     # the bunny, in a window of its own
 ```
+
+Or boot straight into it: `./os-desktop.sh` (8 GiB, Firefox's disk as
+`hda` if `user/firefox.sh` built it) is `os-run.sh` with
+`INIT=/bin/desktop`, the kernel option `splash` and the screen in a
+window. The kernel then shows, instead of the text screen, the logo
+(`assets/oslogo.svg`, rasterized to `assets/oslogo.png`, built into the
+kernel by `build.sh`) and a progress bar, which moves with the kernel's
+steps and then creeps on. A program tells it more through `/dev/splash`:
+`hold` keeps it over what a compositor shows (which draws meanwhile, its
+flips completing), `NNN text` moves the bar to NNN per mille and says
+what happens, `done` lets go. `/bin/desktop` holds it until Firefox's
+startup checkpoints say its window is restored, so that the splash gives
+way to Firefox, ready. Unheld, it ends when Weston shows its first frame
+(or a shell reads the console, if no compositor comes; the text went on
+underneath, and to the serial port). `/bin/desktop` writes Weston's configuration:
+the logo on the background, and on the panel a terminal, Firefox (when
+its disk is there; it starts too) and the BunnyHopper demo, `wlbunny`.
+zsh is on the console.
+
+![The splash screen while the system starts](docs/os-splash.png)
 
 Click into QEMU's window to give the OS the mouse (Ctrl+Alt+G takes it
 back), then the panel's terminal icon for `weston-terminal`. Weston's
@@ -673,15 +712,29 @@ of 408 MiB: the tarball (pinned and checked), the libraries it needs that
 the boot tree lacks (GTK 3 and the rest, 37 of them, from this machine,
 Ubuntu 24.04 as the tree), and what GTK reads at run time (compiled
 GSettings schemas, cursors, gdk-pixbuf's loaders, the MIME database),
-with `run-firefox` and a test page. It needs 2 GiB:
+with `run-firefox` and a test page. It needs 2 GiB, and more makes it
+happier:
 
 ```
-DISK=build/firefox.img MEM=2G ./os-run.sh
+./os-desktop.sh
+```
+
+boots straight into the desktop (see [Weston](#weston)) with Firefox in
+it, and on its panel to start again. By hand:
+
+```
+DISK=build/firefox.img MEM=8G ./os-run.sh
 /$ ash
 ~ # mount -t ext2 -o ro /dev/hda /mnt
 ~ # weston-desktop &
 ~ # /mnt/run-firefox file:///mnt/test.html < /dev/null &
 ```
+
+There is no sound device: `user.js` sets `media.cubeb.force_null_context`,
+so that Firefox plays media on the system clock (else a video with sound
+stops after its first seconds, waiting for an audio stream). Video plays,
+at low resolutions best: the kernel runs on one CPU, which decodes the
+video, renders the page and composites the screen, all in software.
 
 ![Firefox 161 under Weston's desktop shell, a page with JavaScript](docs/os-firefox.png)
 
@@ -766,6 +819,9 @@ until it's done.
   slices' pointers in `normalize(base, raw_slice(...), mut buf)` in
   `user_new_path`, at `--opt=2` and above (bhop-lang/bhop#26, fixed by
   da3cb9c), so new files got garbage paths.
+
+The tree is due a reorganization (drivers in `drivers/`, tests in `tests/`,
+the demos in `demos/`): see [docs/todo.md](docs/todo.md).
 
 ## Related
 

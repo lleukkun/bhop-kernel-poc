@@ -81,11 +81,11 @@ pub fn set_mode(w: usize, h: usize, offset: usize, pitch: usize) {
     set(BPP, 32);
     set(XRES, w);
     set(YRES, h);
+    set(ENABLE, ENABLED | LFB | NOCLEARMEM);
+    // After enabling, which resets these (QEMU does; VIRT_HEIGHT follows).
     set(VIRT_WIDTH, pitch / 4);
-    set(VIRT_HEIGHT, unsafe { vram_size } / pitch);
     set(X_OFFSET, (offset % pitch) / 4);
     set(Y_OFFSET, offset / pitch);
-    set(ENABLE, ENABLED | LFB | NOCLEARMEM);
     // The VGA attribute controller's palette access off, else the screen
     // stays blank: a read of the input status register first resets its
     // flip-flop to the index.

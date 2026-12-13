@@ -6,6 +6,7 @@
 # ../build/debs.
 #
 # On the OS:  weston-headless &   then   wl weston-simple-shm
+# Or boot straight into the desktop: ./os-desktop.sh
 set -eu
 cd "$(dirname "$0")"
 root=../build/root
@@ -120,6 +121,57 @@ chmod 700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0 LIBSEAT_BACKEND=noop PATH=/bin:/usr/bin SHELL=/bin/ash HOME=/root
 exec /usr/bin/weston --backend=drm --renderer=pixman --shell=desktop --socket=wayland-0 --continue-without-input "$@"
 SH
+mkdir -p "$root/usr/share/bunnyhopper"
+cp ../assets/oslogo.png ../assets/bunny-icon.png "$root/usr/share/bunnyhopper/"
+cat > "$root/bin/desktop" <<'SH'
+#!/bin/ash
+# Straight into the desktop at boot (./os-desktop.sh, or INIT=/bin/desktop
+# KARGS=splash ./os-run.sh): Weston with its desktop shell, the logo on
+# its background and on its panel a terminal, the BunnyHopper demo and,
+# if its disk (user/firefox.sh) is /dev/hda, Firefox, which starts too.
+# The kernel's splash screen (with KARGS=splash) is held, through
+# /dev/splash, until Firefox's window is there (its startup checkpoints
+# say its windows are restored), or Weston's if there is no Firefox. zsh
+# on the console then.
+splash() { echo "$1" > /dev/splash 2>/dev/null; }
+splash hold
+splash '600 starting Weston'
+mount -t ext2 -o ro /dev/hda /mnt 2>/dev/null
+s=/usr/share/bunnyhopper
+{
+    printf '[core]\nidle-time=0\n\n[shell]\nbackground-color=0xff000000\n'
+    printf 'background-image=%s/oslogo.png\nbackground-type=centered\npanel-position=top\nclock-format=minutes\n' $s
+    printf '\n[launcher]\nicon=/usr/share/weston/icon_terminal.png\npath=/usr/bin/weston-terminal\n'
+    if [ -x /mnt/run-firefox ]; then
+        i=/mnt/firefox-24.png
+        [ -f $i ] || i=/mnt/firefox/browser/chrome/icons/default/default16.png
+        printf '\n[launcher]\nicon=%s\npath=/bin/firefox\ndisplayname=Firefox\n' $i
+    fi
+    printf '\n[launcher]\nicon=%s/bunny-icon.png\npath=/bin/wlbunny\ndisplayname=BunnyHopper\n' $s
+} > /tmp/weston.ini
+/bin/weston-desktop --config=/tmp/weston.ini > /tmp/weston.log 2>&1 &
+n=0
+while [ ! -S /run/user/0/wayland-0 ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+if [ -x /mnt/run-firefox ]; then
+    splash '700 starting Firefox'
+    /bin/firefox &
+    c=/tmp/ff-profile/sessionCheckpoints.json
+    n=0
+    until grep -qs final-ui-startup $c || [ $n -ge 600 ]; do sleep 0.1; n=$((n + 1)); done
+    splash '850 opening its window'
+    until grep -qs sessionstore-windows-restored $c || [ $n -ge 600 ]; do sleep 0.1; n=$((n + 1)); done
+fi
+splash done
+export PATH=/bin:/usr/bin HOME=/root
+exec /bin/zsh
+SH
+cat > "$root/bin/firefox" <<'SH'
+#!/bin/ash
+# Firefox from its disk (user/firefox.sh) on /dev/hda, mounted on /mnt if
+# it isn't, in the compositor on wayland-0: a launcher for the panel.
+[ -x /mnt/run-firefox ] || mount -t ext2 -o ro /dev/hda /mnt
+exec /mnt/run-firefox "$@" < /dev/null >> /tmp/firefox.log 2>&1
+SH
 cat > "$root/bin/wl" <<'SH'
 #!/bin/ash
 # A Wayland client (of /usr/bin, else of $PATH), for the compositor on
@@ -130,5 +182,5 @@ shift
 if [ -x "/usr/bin/$p" ]; then p=/usr/bin/$p; fi
 exec "$p" "$@"
 SH
-chmod +x "$root/bin/weston-headless" "$root/bin/weston-drm" "$root/bin/weston-desktop" "$root/bin/wl"
+chmod +x "$root/bin/weston-headless" "$root/bin/weston-drm" "$root/bin/weston-desktop" "$root/bin/desktop" "$root/bin/firefox" "$root/bin/wl"
 echo "weston: $(find "$root/usr" -type f | wc -l) files, $(du -sh "$root" | cut -f1) in the tree"

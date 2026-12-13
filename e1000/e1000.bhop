@@ -26,6 +26,7 @@ let CTRL: usize = 0x0000;
 let STATUS: usize = 0x0008;
 let EERD: usize = 0x0014;
 let ICR: usize = 0x00C0;
+let ITR: usize = 0x00C4;
 let IMS: usize = 0x00D0;
 let IMC: usize = 0x00D8;
 let RCTL: usize = 0x0100;
@@ -199,10 +200,17 @@ pub fn rings_now() (usize, usize, usize) {
 }
 
 // Interrupts for frames received and the link changing (by MSI, which
-// the kernel has set up).
+// the kernel has set up), and for frames sent, throttled. The kernel has
+// nothing to do for a frame sent, but QEMU's user network needs it: it
+// answers a SYN only once its own connection on the host is made, which
+// its main loop sees only when something wakes it, else half a second on.
+// An interrupt the card throttles sets one of QEMU's timers, which does.
+// (Linux's driver throttles by default, so it never waits.) Without this,
+// each new connection took 0.5 s.
 pub fn enable_interrupts() {
     _ = r32(ICR);
-    w32(IMS, 0x80 | 0x40 | 0x10 | 0x04);                    // RXT0, RXO, RXDMT0, LSC
+    w32(ITR, 200);                                          // at most one each 51 us (256 ns units)
+    w32(IMS, 0x80 | 0x40 | 0x10 | 0x04 | 0x01);             // RXT0, RXO, RXDMT0, LSC, TXDW
 }
 
 // The interrupt taken: its causes cleared, so that the next one comes.

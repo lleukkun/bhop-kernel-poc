@@ -297,6 +297,11 @@ fn add_port(p: usize, k: usize) {
 }
 
 // Finds the controller and the disks on its ports: whether there is one.
+// Whether init passed over a controller that takes only 32-bit addresses,
+// there being RAM above 4 GiB.
+var narrow: bool;
+pub fn narrow_only() bool { return unsafe { narrow }; }
+
 pub fn init() bool {
     let i = pci.find(0x010601, 0);
     if (i == pci.MAX) { return false; }
@@ -308,6 +313,10 @@ pub fn init() bool {
     unsafe { abar = a; }
     w32(a + 4, r32(a + 4) as usize | 0x80000000);           // GHC: AHCI mode
     let cap = r32(a) as usize;
+    if ((cap & 0x80000000) == 0 && mm.ram_end() > mm.DMA32_END) {   // no S64A
+        unsafe { narrow = true; }
+        return false;
+    }
     unsafe {
         slots = ((cap >> 8) & 31) + 1;
         ncq_hba = (cap & 0x40000000) != 0;
