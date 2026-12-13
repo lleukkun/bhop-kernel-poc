@@ -148,8 +148,8 @@ serial port, mirrored on the VGA text screen):
   line, or `keymap fi` in the monitor), AltGr, dead keys and Caps Lock;
   arrows and the like send their escape sequences, Alt sends ESC first;
 - `os.bhop`: ring 3 through `syscall`/`sysretq` (and `iretq`, when
-  `rt_sigreturn` must restore every register) and a TSS, 109 Linux system
-  calls, and stack pages added on demand.
+  `rt_sigreturn` must restore every register) and a TSS, about 130 Linux
+  system calls, and stack pages added on demand.
 
 ### zsh
 
@@ -164,6 +164,44 @@ redirection to files, scripts, `vi` and `less`, and its history file in
 `/root`, for as long as the machine runs. Type `zsh` at bsh's prompt, or
 boot into it with `INIT=/bin/zsh ./os-run.sh` (the kernel's `init=`
 option). `os-zsh-test.sh` boots into zsh and checks a session of it.
+
+### Disks and ext2
+
+`blk/` finds the disks on the two IDE channels (ATA, PIO) and the
+partitions in their MBR or GPT; they are `/dev/hda`, `/dev/hda1`, ...,
+`/dev/hdd`, which can be read, written and seeked as files. `ext2/` reads
+and writes the second extended file system on any of them (revisions 0
+and 1, blocks of 1 to 4 KiB, single, double and triple indirect blocks;
+`filetype`, `sparse_super`, `large_file`; an indexed directory is read as
+the plain one it also is, and loses its index when written to). `mount -t
+ext2 /dev/hda /mnt` (`-o ro` for read-only) puts it in the file tree on an
+empty directory; then everything works there as in memory: reading,
+writing, creating, `mkdir`, `rm`, `rmdir`, `mv` (across file systems
+too, by copying), `ln` and `ln -s` (symbolic links are followed),
+`chmod`, `chown`, `touch` and `truncate`, programs and scripts run from
+it, `df`, `sync` and `fsync`. `umount` writes everything and marks it
+clean; so does `halt`. `/proc/mounts` says what is mounted where.
+
+How: a file on a disk is a node of the file tree like the others, found
+when a path is looked up and let go when the table is full and nothing
+uses it. While it is open its bytes are in memory, in one block of the
+page allocator, as a file written to in memory is; that is what lets
+`read`, `write`, `mmap` and `execve` work on it as before, and it is why
+a file on a disk can be at most 4 MiB here. It goes back to the disk at
+its last close, at `fsync`, `sync` and `umount`. Directories change on the
+disk at once. Metadata goes through a cache of 64 blocks, written back
+after every system call; file data moves between the disk and the file's
+memory directly. If writing a file fails, it keeps its old length and
+blocks (but not what was already overwritten in place), and `fsync`
+says so; if writing metadata fails, the file system is not marked clean at
+`umount`. The kernel reads the CMOS clock at boot for the files' times
+(and `date`).
+
+`DISK=FILE ./os-run.sh` makes FILE the first disk (`DISK2` to `DISK4` the
+others). `os-ext2-test.sh` makes four images with `mkfs.ext2`, one with
+an MBR and one with a GPT, uses them from zsh (with a write that fails on
+purpose, through QEMU's `blkdebug`), and then checks them with `e2fsck`
+and `debugfs`.
 
 ![zsh on BunnyHopper OS, on the VGA screen](docs/os-zsh.png)
 
@@ -184,6 +222,8 @@ INIT=/bin/zsh ./os-run.sh          # zsh instead of bsh
 KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
 ./os-test.sh                       # a scripted session, checked, then the two below
 ./os-zsh-test.sh                   # a zsh session over the serial port
+./os-ext2-test.sh                  # disks and ext2, checked with e2fsck
+DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
 ./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
 ./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
 ./os-screenshot.py raw:zsh shot:4:z 'raw:ls /bin' shot:1:zsh   # zsh, as build/zsh.png
@@ -295,8 +335,9 @@ since QEMU loads only 32-bit ELF.
 | `bunny.bhop`, `demo.bhop` | the mode 13h demos (above) |
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
+| `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks, MBR and GPT partitions) and the ext2 file system on them |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
-| `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |
+| `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-ext2-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |
 | `vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
 | `run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success |
 | `screenshot.py`, `record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |

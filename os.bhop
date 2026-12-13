@@ -21,6 +21,8 @@
 import "mm";
 import "elf";
 import "vga";
+import "blk";
+import "ext2";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -81,6 +83,10 @@ let EEXIST: i64 = 17;
 let EAFNOSUPPORT: i64 = 97;
 let ENFILE: i64 = 23;
 let ENOSPC: i64 = 28;
+let EIO: i64 = 5;
+let EXDEV: i64 = 18;
+let ENXIO: i64 = 6;
+let ENOTBLK: i64 = 15;
 let ENAMETOOLONG: i64 = 36;
 let EPIPE: i64 = 32;
 let ETIMEDOUT: i64 = 110;
@@ -1091,19 +1097,30 @@ let FB: u8 = 5;
 let PIDFD: u8 = 6;                      // not a node: a descriptor for a process
 let ZERO: u8 = 10;                      // /dev/zero
 let RANDOM: u8 = 11;                    // /dev/random, /dev/urandom
+let BLK: u8 = 12;                       // a disk or a partition: node_start is its device
+let LNK: u8 = 13;                       // a symbolic link, on a disk
+let SPECIAL: u8 = 14;                   // a device or a FIFO on a disk: not opened here
 
-let MAX_NODES: usize = 512;
-let PATH_MAX: usize = 96;
-var node_path: [49152]u8;               // PATH_MAX bytes each
-var node_len: [512]usize;
-var node_kind: [512]u8;
-var node_parent: [512]usize;
-var node_start: [512]usize;             // a file's bytes, physical
-var node_end: [512]usize;
+let MAX_NODES: usize = 1024;
+let PATH_MAX: usize = 160;
+var node_path: [163840]u8;              // PATH_MAX bytes each
+var node_len: [1024]usize;
+var node_kind: [1024]u8;
+var node_parent: [1024]usize;
+var node_start: [1024]usize;            // a file's bytes, physical
+var node_end: [1024]usize;
 var node_count: usize;
-var node_mode: [512]u32;                // permission bits; 0: as its kind has them
-var node_block: [512]usize;             // the order + 1 of the block a file written to owns; 0: none
-var node_gone: [512]bool;               // removed while open: freed at the last close
+var node_mode: [1024]u32;               // permission bits; 0: as its kind has them
+var node_block: [1024]usize;            // the order + 1 of the block a file written to owns; 0: none
+var node_gone: [1024]bool;              // removed while open: freed at the last close
+// Nodes of files on a mounted disk: found when a path is looked up, and
+// let go when the table is full and nothing uses them. A file's bytes are
+// in memory while it is open (node_loaded), and written back to the disk
+// when it is closed for the last time, synced, or unmounted.
+var node_fs: [1024]u8;                  // the ext2 mount + 1; 0: in memory
+var node_ino: [1024]u32;
+var node_loaded: [1024]bool;
+var node_dirty: [1024]bool;
 var mods_top: usize;                    // the end of the last module
 var console: usize;
 
@@ -1121,10 +1138,114 @@ fn node_is(n: usize, path: []u8) bool {
     }
 }
 
-// The node of an absolute, normalized path, or MAX_NODES.
-fn find_node(path: []u8) usize {
+// The node of an absolute, normalized path in the table, or MAX_NODES.
+fn find_cached(path: []u8) usize {
     for (n in 0..unsafe { node_count }) {
         if (node_is(n, path)) { return n; }
+    }
+    return MAX_NODES;
+}
+
+// The node of an absolute, normalized path, symbolic links followed (the
+// last one too), or MAX_NODES.
+fn find_node(path: []u8) usize { return lookup_path(path, true); }
+fn find_node_nofollow(path: []u8) usize { return lookup_path(path, false); }
+
+// The node of a path: from the table, and below a mount from the disk.
+// Symbolic links on the way are followed, and the last one if follow.
+fn lookup_path(path_in: []u8, follow: bool) usize {
+    if (path_in.len() > 255) { return MAX_NODES; }
+    var path = [256]u8{};
+    var len = path_in.len();
+    for (k in 0..len) { path[k] = path_in[k]; }
+    for (_ in 0..(9 as usize)) {                            // links in a row: no more than Linux's 40, but some
+        let (n, done) = walk(path[..len]);
+        if (n == MAX_NODES) { return MAX_NODES; }
+        if (unsafe { node_kind[n] } != LNK || (done == len && !follow)) {
+            return if (done == len) n else MAX_NODES;
+        }
+        var target = [256]u8{};
+        let t = unsafe { ext2.readlink(node_fs[n] as usize - 1, node_ino[n], mut target[..]) };
+        if (t <= 0) { return MAX_NODES; }
+        var next = [512]u8{};
+        var nl: usize = 0;
+        if (target[0] != 47) {                              // relative: from the link's directory
+            for (k in 0..name_start(n)) {
+                next[nl] = unsafe { node_path[PATH_MAX * n + k] };
+                nl += 1;
+            }
+        }
+        for (k in 0..(t as usize)) {
+            next[nl] = target[k];
+            nl += 1;
+        }
+        for (k in done..len) {
+            next[nl] = path[k];
+            nl += 1;
+        }
+        var buf = [256]u8{};
+        let l2 = normalize(0, next[..nl], mut buf[..]);
+        if (l2 == NONE) { return MAX_NODES; }
+        if (l2 == 0) {
+            path[0] = 47;
+            len = 1;
+        } else {
+            for (k in 0..l2) { path[k] = buf[k]; }
+            len = l2;
+        }
+    }
+    return MAX_NODES;
+}
+
+// How far the table, then the disk, get along path: the last node reached
+// and where it ends in path.
+fn walk(path: []u8) (usize, usize) {
+    let n = find_cached(path);
+    if (n != MAX_NODES) { return (n, path.len()); }
+    var cut = path.len();
+    var p = MAX_NODES;
+    while (p == MAX_NODES) {
+        if (cut == 0) { return (MAX_NODES, 0); }
+        cut -= 1;
+        while (cut > 0 && path[cut] != 47) { cut -= 1; }
+        p = if (cut == 0) 0 else find_cached(path[..cut]);
+    }
+    while (cut < path.len()) {
+        let (fs, kind) = unsafe { (node_fs[p] as usize, node_kind[p]) };
+        if (kind == LNK || fs == 0 || kind != DIR) { return (p, cut); }
+        var end = cut + 1;
+        while (end < path.len() && path[end] != 47) { end += 1; }
+        let r = ext2.lookup(fs - 1, unsafe { node_ino[p] }, path[cut + 1..end]);
+        if (r < 0) { return (p, cut); }
+        let c = disk_node(path[..end], fs - 1, r as u32);
+        if (c == MAX_NODES) { return (MAX_NODES, 0); }
+        p = c;
+        cut = end;
+    }
+    return (p, path.len());
+}
+
+// The node of inode ino of mount m, at path.
+fn disk_node(path: []u8, m: usize, ino: u32) usize {
+    let t = (ext2.mode(m, ino) >> 12) & 15;
+    let kind = if (t == 4) DIR else if (t == 8) REG else if (t == 10) LNK else SPECIAL;
+    let n = add_node(path, kind, 0, 0);
+    if (n == MAX_NODES) { return n; }
+    unsafe {
+        node_fs[n] = (m + 1) as u8;
+        node_ino[n] = ino;
+    }
+    return n;
+}
+
+// The place of a disk's node nothing uses, not keep, emptied; or
+// MAX_NODES.
+fn evict(keep: usize) usize {
+    for (k in 1..unsafe { node_count }) {
+        let ok = unsafe { node_fs[k] != 0 && k != keep && !node_dirty[k] && !node_gone[k] };
+        if (!ok || is_mount_root(k) || node_open(k) || is_cwd(k) || has_children(k)) { continue; }
+        free_node(k);
+        return k;
     }
     return MAX_NODES;
 }
@@ -1132,7 +1253,7 @@ fn find_node(path: []u8) usize {
 // Adds the node of an absolute, normalized path, and the directories above
 // it; its index, or MAX_NODES when there is no room.
 fn add_node(path: []u8, kind: u8, start: usize, end: usize) usize {
-    let found = find_node(path);
+    let found = find_cached(path);
     if (found != MAX_NODES) { return found; }
     var parent: usize = 0;
     if (path.len() > 1) {
@@ -1152,6 +1273,7 @@ fn add_node(path: []u8, kind: u8, start: usize, end: usize) usize {
                 break;
             }
         }
+        if (n == MAX_NODES) { n = evict(parent); }
         if (n == MAX_NODES) { return MAX_NODES; }
         for (k in 0..path.len()) { node_path[PATH_MAX * n + k] = path[k]; }
         node_len[n] = path.len();
@@ -1162,13 +1284,20 @@ fn add_node(path: []u8, kind: u8, start: usize, end: usize) usize {
         node_block[n] = 0;
         node_mode[n] = 0;
         node_gone[n] = false;
+        node_fs[n] = 0;
+        node_ino[n] = 0;
+        node_loaded[n] = false;
+        node_dirty[n] = false;
         if (n == node_count) { node_count = n + 1; }
         return n;
     }
 }
 
 fn node_size(n: usize) usize {
-    return unsafe { if (node_kind[n] == REG || node_kind[n] == FB) node_end[n] - node_start[n] else 0 };
+    let kind = unsafe { node_kind[n] };
+    if (kind == BLK) { return (blk.size(unsafe { node_start[n] }) * 512) as usize; }
+    if (unsafe { node_fs[n] != 0 } && (kind != REG || !unsafe { node_loaded[n] })) { return ext2.size(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }) as usize; }
+    return unsafe { if (kind == REG || kind == FB) node_end[n] - node_start[n] else 0 };
 }
 
 // Where the last part of a node's path begins.
@@ -1188,12 +1317,14 @@ fn say_path(n: usize) {
 
 // The node a path names: from directory base unless it begins with '/',
 // with "." and ".." and repeated slashes taken as usual; MAX_NODES if none.
-fn resolve(base: usize, path: []u8) usize {
+fn resolve(base: usize, path: []u8) usize { return resolve_as(base, path, true); }
+
+fn resolve_as(base: usize, path: []u8, follow: bool) usize {
     var buf = [256]u8{};
     let len = normalize(base, path, mut buf[..]);
     if (len == NONE) { return MAX_NODES; }
     if (len == 0) { return 0; }
-    return find_node(buf[..len]);
+    return lookup_path(buf[..len], follow);
 }
 
 // The absolute path that path names, from directory base, into buf: its
@@ -1556,7 +1687,16 @@ fn put_file(f: usize) {
             ep_used[f_obj[f]] = false;
         }
         f_kind[f] = 0;
-        if ((kind == REG || kind == DIR) && node_gone[f_node[f]] && !node_open(f_node[f])) { free_node(f_node[f]); }
+        let n = f_node[f];
+        if ((kind == REG || kind == DIR) && !node_open(n)) {
+            if (node_gone[n]) {
+                if (node_fs[n] != 0) { ext2.release(node_fs[n] as usize - 1, node_ino[n]); }
+                free_node(n);
+            } else if (kind == REG && node_fs[n] != 0) {
+                _ = flush(n);
+                unload(n);
+            }
+        }
     }
     epoll_forget(f);
 }
@@ -1963,6 +2103,18 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
         l.err = EACCES;
         return l;
     }
+    let e = load(node);
+    if (e < 0) {
+        l.err = -e;
+        return l;
+    }
+    l = load_image(node, text, starts, lens, argc);
+    unload(node);
+    return l;
+}
+
+fn load_image(node: usize, text: []u8, starts: []usize, lens: []usize, argc: usize) Loaded {
+    var l = Loaded{ err = 0, root = 0, entry = 0, sp = 0, brk = 0 };
     let space = mm.new_space();
     if (space == 0) {
         l.err = ENOMEM;
@@ -1977,13 +2129,14 @@ fn load_program(node: usize, text: []u8, starts: []usize, lens: []usize, argc: u
     var err = img.err;
     if (err == 0 && img.interp_len > 0) {
         let i = unsafe { find_node(raw_slice(int_to_ptr[u8](mm.DIRECT + start + img.interp_off), img.interp_len)) };
-        if (i == MAX_NODES || unsafe { node_kind[i] } != REG) {
+        if (i == MAX_NODES || unsafe { node_kind[i] } != REG || load(i) < 0) {
             unsafe { write_bytes(raw_slice(int_to_ptr[u8](mm.DIRECT + start + img.interp_off), img.interp_len), KERNEL); }
             say(": no such interpreter\n");
             l.err = ENOENT;
         } else {
             let interp = unsafe { elf.load(raw_slice(int_to_ptr[u8](mm.DIRECT + node_start[i]), node_end[i] - node_start[i]),
                                            space, INTERP_BASE) };
+            unload(i);
             base = INTERP_BASE;
             entry = interp.entry;
             err = interp.err;
@@ -2198,6 +2351,8 @@ fn copy_strings(list: usize, text: []mut u8, starts: []mut usize, lens: []mut us
 // not a script), or -errno.
 fn interpreter(node: usize, text: []mut u8, starts: []mut usize, lens: []mut usize) i64 {
     if (unsafe { node_kind[node] } != REG) { return 0; }
+    let loaded = load(node);
+    if (loaded < 0) { return loaded; }
     let size = min_u(node_size(node), 255);
     let at = unsafe { node_start[node] };
     if (size < 3 || byte_at(at + 0) != 35 || byte_at(at + 1) != 33) { return 0; }
@@ -3022,6 +3177,7 @@ fn interrupt(vector: u64, from_user: bool) {
         }
         return;
     }
+    ext2.set_now(wall_seconds() as u32);
     unsafe {
         ticks += 1;
         outb(0x20, 0x20);
@@ -3072,7 +3228,8 @@ fn ksyscall(frame: usize) {
         1 => sys_write(a, b, c),
         2 => sys_openat(AT_FDCWD, a, b, c),
         3 => sys_close(a),
-        4, 6 => sys_stat(AT_FDCWD, a, b),                   // stat, lstat: no links here
+        4 => sys_stat(AT_FDCWD, a, b, true),
+        6 => sys_stat(AT_FDCWD, a, b, false),               // lstat
         5 => sys_fstat(a, b),
         7 => sys_poll(a, b, deadline_ms(c)),
         8 => sys_lseek(a, unsafe { bitcast[i64](b) }, c),
@@ -3102,7 +3259,7 @@ fn ksyscall(frame: usize) {
         32 => sys_dup(a, 0, false),
         33 => sys_dup2(a, b, 0),
         35 => sys_nanosleep(a),
-        230 => sys_clock_nanosleep(b, c),
+        230 => sys_clock_nanosleep(a, b, c),
         39 => unsafe { cur.tgid } as i64,                   // getpid
         186 => unsafe { cur.pid } as i64,                   // gettid
         218 => sys_set_tid_address(a),
@@ -3123,23 +3280,37 @@ fn ksyscall(frame: usize) {
         62 => sys_kill(a, b),
         63 => sys_uname(a),
         72 => sys_fcntl(a, b, c),
-        74, 75, 162 => 0,                                   // fsync, fdatasync, sync: it is all in memory
+        74, 75 => sys_fsync(a),
+        162 => {
+            sync_all();
+            0
+        },
+        306 => sys_syncfs(a),
+        165 => sys_mount(a, b, c, d),
+        166 => sys_umount(a),
+        137 => sys_statfs(a, b),
+        138 => sys_fstatfs(a, b),
         76 => sys_truncate(AT_FDCWD, a, b),
         77 => sys_ftruncate(a, b),
         82 => sys_renameat(AT_FDCWD, a, AT_FDCWD, b),
         83 => sys_mkdirat(AT_FDCWD, a, b),
         84 => sys_unlinkat(AT_FDCWD, a, AT_REMOVEDIR),     // rmdir
         85 => sys_openat(AT_FDCWD, a, O_CREAT | O_TRUNC | 1, b),   // creat
-        86, 88, 265, 266 => -EPERM,                         // link, symlink: not here
+        86 => sys_linkat(AT_FDCWD, a, AT_FDCWD, b, 0),
+        265 => sys_linkat(a, b, c, d, e),
+        88 => sys_symlinkat(a, AT_FDCWD, b),
+        266 => sys_symlinkat(a, b, c),
         87 => sys_unlinkat(AT_FDCWD, a, 0),
         90 => sys_chmod(AT_FDCWD, a, b),
         91 => sys_fchmod(a, b),
-        92, 93, 94 => 0,                                    // chown and the like: as if done
+        92 => sys_chown(AT_FDCWD, a, b, c, true),
+        93 => sys_fchown(a, b, c),
+        94 => sys_chown(AT_FDCWD, a, b, c, false),
         79 => sys_getcwd(a, b),
         80 => sys_chdir(a),
         81 => sys_fchdir(a),
-        89 => sys_readlink(AT_FDCWD, a),
-        267 => sys_readlink(a, b),
+        89 => sys_readlink(AT_FDCWD, a, b, c),
+        267 => sys_readlink(a, b, c, d),
         96 => sys_gettimeofday(a),
         102, 104, 107, 108 => 0,                            // the ids: root
         95 => sys_umask(a),
@@ -3181,8 +3352,8 @@ fn ksyscall(frame: usize) {
         264 => sys_renameat(a, b, c, d),
         316 => if (e != 0) -EINVAL else sys_renameat(a, b, c, d),   // renameat2
         268 => sys_chmod(a, b, c),                          // fchmodat
-        260 => 0,                                           // fchownat: as if done
-        280 => if (b == 0) 0 else sys_access(a, b),         // utimensat: no times kept, but the file must be there
+        260 => sys_chown(a, b, c, d, (e & 0x100) == 0),       // fchownat
+        280 => sys_utimensat(a, b, c, d),
         262 => sys_newfstatat(a, b, c, d),
         269, 439 => sys_access(a, b),                       // faccessat(2)
         270 => sys_select(a, b, c, d, deadline_ts(e)),      // pselect6
@@ -3205,6 +3376,7 @@ fn ksyscall(frame: usize) {
             -ENOSYS
         },
     };
+    _ = ext2.write_back();                                  // what the call changed on disks goes to them
     let restarting = result == -ERESTART;
     unsafe { (*f).rax = bitcast[u64](if (restarting) -EINTR else result); }   // -errno, as Linux returns it
     if (unsafe { tracing }) {
@@ -3293,6 +3465,12 @@ fn sys_write(fd: usize, buf: usize, len: usize) i64 {
     }
     if (kind == NULL || kind == ZERO || kind == RANDOM) { return len as i64; }
     if (kind == PIPE_W) { return pipe_write(f, buf, len); }
+    if (kind == BLK) {
+        if (unsafe { f_flags[f] & 3 } == 0) { return -EBADF; }
+        let r = blk_rw(unsafe { node_start[f_node[f]] }, unsafe { f_pos[f] }, buf, len, true);
+        if (r > 0) { unsafe { f_pos[f] += r as usize; } }
+        return r;
+    }
     if (kind == REG) {
         if (unsafe { f_flags[f] & 3 } == 0) { return -EBADF; }
         let n = unsafe { f_node[f] };
@@ -3334,6 +3512,7 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
     let f = file_of(fd);
     if (f == NONE) { return -EBADF; }
     let kind = unsafe { f_kind[f] };
+    if ((kind == REG || kind == BLK) && unsafe { f_flags[f] & 3 } == 1) { return -EBADF; }   // O_WRONLY
     if (kind == REG) {
         let r = sys_pread(fd, buf, len, unsafe { f_pos[f] });
         if (r > 0) { unsafe { f_pos[f] += r as usize; } }
@@ -3347,6 +3526,11 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
         return len as i64;
     }
     if (kind == DIR) { return -EISDIR; }
+    if (kind == BLK) {
+        let r = blk_rw(unsafe { node_start[f_node[f]] }, unsafe { f_pos[f] }, buf, len, false);
+        if (r > 0) { unsafe { f_pos[f] += r as usize; } }
+        return r;
+    }
     if (!user_ok(buf, len, true)) { return -EFAULT; }
     if (kind == PIPE_R) { return pipe_read(f, buf, len); }
     if (kind != CONSOLE) { return -EINVAL; }
@@ -3374,6 +3558,8 @@ fn sys_pread(fd: usize, buf: usize, len: usize, pos: usize) i64 {
     let kind = kind_of(fd);
     if (kind == 0) { return -EBADF; }
     if (kind == DIR) { return -EISDIR; }
+    if ((kind == REG || kind == BLK) && unsafe { f_flags[file_of(fd)] & 3 } == 1) { return -EBADF; }
+    if (kind == BLK) { return blk_rw(unsafe { node_start[node_of(fd)] }, pos, buf, len, false); }
     if (kind != REG) { return -ESPIPE; }
     if (!user_ok(buf, len, true)) { return -EFAULT; }
     let n = node_of(fd);
@@ -3399,7 +3585,7 @@ fn sys_lseek(fd: usize, off: i64, whence: usize) i64 {
         unsafe { f_pos[f] = 0; }
         return 0;
     }
-    if (kind != REG && kind != FB) { return -ESPIPE; }
+    if (kind != REG && kind != FB && kind != BLK) { return -ESPIPE; }
     let base: i64 = match (whence) {
         0 => 0,
         1 => unsafe { f_pos[f] as i64 },
@@ -3803,7 +3989,12 @@ fn user_strlen(addr: usize) i64 {
 
 // The node of a path from the program, from directory dirfd (AT_FDCWD:
 // the working directory) unless it begins with '/'; or -errno.
-fn user_path(dirfd: usize, path: usize) i64 {
+fn user_path(dirfd: usize, path: usize) i64 { return user_path_as(dirfd, path, true); }
+
+// The same, but a symbolic link at the end is the node itself.
+fn user_path_nofollow(dirfd: usize, path: usize) i64 { return user_path_as(dirfd, path, false); }
+
+fn user_path_as(dirfd: usize, path: usize, follow: bool) i64 {
     let n = user_strlen(path);
     if (n < 0) { return -EFAULT; }
     if (n == 0) { return -ENOENT; }
@@ -3814,7 +4005,7 @@ fn user_path(dirfd: usize, path: usize) i64 {
         if (kind != DIR) { return -ENOTDIR; }
         base = node_of(dirfd);
     }
-    let node = unsafe { resolve(base, raw_slice(int_to_ptr[u8](path), n as usize)) };
+    let node = unsafe { resolve_as(base, raw_slice(int_to_ptr[u8](path), n as usize), follow) };
     return if (node == MAX_NODES) -ENOENT else node as i64;
 }
 
@@ -3828,6 +4019,21 @@ fn sys_openat(dirfd: usize, path: usize, flags: usize, mode: usize) i64 {
     let writing = (flags & 3) != 0;
     if ((flags & 0x10000) != 0 && kind != DIR) { return -ENOTDIR; }   // O_DIRECTORY
     if (writing && kind == DIR) { return -EISDIR; }
+    if (kind == SPECIAL || kind == LNK) { return -ENXIO; }
+    if (node == unsafe { proc_mounts } || node == unsafe { proc_filesystems }) { proc_text(node); }
+    if (kind == REG && unsafe { node_fs[node] } != 0) {
+        let m = unsafe { node_fs[node] } as usize - 1;
+        if (writing && ext2.read_only(m)) { return -EROFS; }
+        if (writing && (flags & O_TRUNC) != 0 && !unsafe { node_loaded[node] }) {
+            unsafe {                                        // what it had doesn't matter
+                node_dirty[node] = ext2.size(m, node_ino[node]) > 0;
+                node_loaded[node] = true;
+            }
+        } else {
+            let e = load(node);
+            if (e < 0) { return e; }
+        }
+    }
     if (writing && kind == REG && (flags & O_TRUNC) != 0) {
         let t = truncate_node(node, 0);
         if (t < 0) { return t; }
@@ -3868,7 +4074,96 @@ fn free_node(n: usize) {
         node_end[n] = 0;
         node_gone[n] = false;
         node_mode[n] = 0;
+        node_fs[n] = 0;
+        node_ino[n] = 0;
+        node_loaded[n] = false;
+        node_dirty[n] = false;
     }
+}
+
+// ---- files on disks --------------------------------------------------------------
+
+// A disk file's bytes into memory, unless they are there: 0, or -errno.
+fn load(n: usize) i64 {
+    unsafe {
+        if (node_fs[n] == 0 || node_kind[n] != REG || node_loaded[n]) { return 0; }
+        let m = node_fs[n] as usize - 1;
+        let size = ext2.size(m, node_ino[n]) as usize;
+        if (size > (mm.PAGE << MAX_FILE_ORDER)) { return -EFBIG; }
+        if (size > 0) {
+            if (!make_room(n, size)) { return -ENOMEM; }
+            let r = ext2.read_file(m, node_ino[n], node_start[n], size);
+            if (r < 0) {
+                mm.free_pages(node_start[n], node_block[n] - 1);
+                node_block[n] = 0;
+                node_start[n] = 0;
+                node_end[n] = 0;
+                return r;
+            }
+        }
+        node_end[n] = node_start[n] + size;
+        node_loaded[n] = true;
+    }
+    return 0;
+}
+
+// Lets a disk file's bytes go from memory when nothing has it open and
+// they are on the disk.
+fn unload(n: usize) {
+    unsafe {
+        if (node_fs[n] == 0 || !node_loaded[n] || node_dirty[n] || node_open(n)) { return; }
+        if (node_block[n] != 0) { mm.free_pages(node_start[n], node_block[n] - 1); }
+        node_block[n] = 0;
+        node_start[n] = 0;
+        node_end[n] = 0;
+        node_loaded[n] = false;
+    }
+}
+
+// Writes a changed disk file back: 0, or -errno.
+fn flush(n: usize) i64 {
+    unsafe {
+        if (node_fs[n] == 0 || !node_dirty[n] || node_gone[n]) { return 0; }
+        node_dirty[n] = false;
+        let r = ext2.write_file(node_fs[n] as usize - 1, node_ino[n], node_start[n], node_end[n] - node_start[n]);
+        return if (r < 0) r else 0;
+    }
+}
+
+fn sys_fsync(fd: usize) i64 {
+    let kind = kind_of(fd);
+    if (kind == 0) { return -EBADF; }
+    if (kind != REG && kind != DIR) { return 0; }
+    let n = node_of(fd);
+    let r = flush(n);
+    if (unsafe { node_fs[n] } != 0 && !ext2.sync(unsafe { node_fs[n] } as usize - 1)) { return -EIO; }
+    return r;
+}
+
+// syncfs: everything written; -EIO if a write to that disk failed.
+fn sys_syncfs(fd: usize) i64 {
+    let kind = kind_of(fd);
+    if (kind == 0) { return -EBADF; }
+    sync_all();
+    let n = if (kind == REG || kind == DIR) node_of(fd) else 0;
+    if (unsafe { node_fs[n] } != 0 && ext2.failed(unsafe { node_fs[n] } as usize - 1)) { return -EIO; }
+    return 0;
+}
+
+fn sync_all() {
+    for (k in 0..unsafe { node_count }) { _ = flush(k); }
+    for (m in 0..ext2.MAX_MOUNTS) {
+        if (unsafe { mnt_used[m] }) { _ = ext2.sync(m); }
+    }
+}
+
+fn dirty(n: usize) {
+    unsafe { if (node_fs[n] != 0) { node_dirty[n] = true; } }
+}
+
+// A node on a read-only disk.
+fn read_only_node(n: usize) bool {
+    return unsafe { node_fs[n] != 0 } && ext2.read_only(unsafe { node_fs[n] } as usize - 1);
 }
 
 // Room in node n's own block for size bytes, keeping what it has up to
@@ -3897,6 +4192,8 @@ fn make_room(n: usize, size: usize) bool {
 // -errno.
 fn write_node(n: usize, pos: usize, buf: usize, len: usize) i64 {
     if (len == 0) { return 0; }
+    if (read_only_node(n)) { return -EROFS; }
+    dirty(n);
     let size = node_size(n);
     let end = pos + len;
     if (!make_room(n, max_u(end, size))) { return if (end > (mm.PAGE << MAX_FILE_ORDER)) -EFBIG else -ENOSPC; }
@@ -3911,7 +4208,11 @@ fn write_node(n: usize, pos: usize, buf: usize, len: usize) i64 {
 
 fn truncate_node(n: usize, len: usize) i64 {
     if (unsafe { node_kind[n] } != REG) { return -EINVAL; }
+    if (read_only_node(n)) { return -EROFS; }
+    let e = load(n);
+    if (e < 0) { return e; }
     let size = node_size(n);
+    if (len != size) { dirty(n); }
     if (len == size) { return 0; }
     if (!make_room(n, len)) { return -EFBIG; }
     unsafe {
@@ -3939,6 +4240,14 @@ fn user_new_path(dirfd: usize, path: usize, buf: []mut u8) i64 {
     return len as i64;
 }
 
+fn last_slash(path: []u8) usize {
+    var cut: usize = 0;
+    for (k in 0..path.len()) {
+        if (path[k] == 47) { cut = k; }
+    }
+    return cut;
+}
+
 // The directory a new path would be in: its node, or -errno.
 fn parent_of(path: []u8) i64 {
     var cut: usize = 0;
@@ -3958,9 +4267,21 @@ fn create_node(dirfd: usize, path: usize, kind: u8, mode: usize) i64 {
     if (len < 0) { return len; }
     if (len == 0) { return -EEXIST; }
     let l = len as usize;
-    if (find_node(buf[..l]) != MAX_NODES) { return -EEXIST; }
+    if (find_node_nofollow(buf[..l]) != MAX_NODES) { return -EEXIST; }
     let p = parent_of(buf[..l]);
     if (p < 0) { return p; }
+    if (unsafe { node_fs[p as usize] } != 0) {
+        let m = unsafe { node_fs[p as usize] } as usize - 1;
+        let cut = last_slash(buf[..l]);
+        let perm = ((mode & ~unsafe { umask_now }) & 0xFFF) as u32;
+        let r = if (kind == DIR) ext2.mkdir(m, unsafe { node_ino[p as usize] }, buf[cut + 1..l], perm)
+                else ext2.create(m, unsafe { node_ino[p as usize] }, buf[cut + 1..l], ext2.S_IFREG | perm);
+        if (r < 0) { return r; }
+        let d = disk_node(buf[..l], m, r as u32);
+        if (d == MAX_NODES) { return -ENOSPC; }
+        unsafe { node_loaded[d] = kind == REG; }
+        return d as i64;
+    }
     let n = add_node(buf[..l], kind, 0, 0);
     if (n == MAX_NODES) { return -ENOSPC; }
     unsafe { node_mode[n] = ((mode & ~umask_now) & 0xFFF) as u32 | 0x1000; }
@@ -4009,14 +4330,48 @@ fn removable(n: usize, dir: bool) i64 {
         return 0;
     }
     if (kind == DIR) { return -EISDIR; }
-    if (kind != REG) { return -EPERM; }
+    if (kind != REG && unsafe { node_fs[n] } == 0) { return -EPERM; }
     return 0;
 }
 
+// Takes a disk's node n, and its name on the disk, away: 0 or -errno.
+fn disk_unlink(n: usize, dir: bool) i64 {
+    if (is_mount_root(n)) { return -EBUSY; }
+    if (dir && is_cwd(n)) { return -EBUSY; }
+    let (m, p) = unsafe { (node_fs[n] as usize - 1, node_parent[n]) };
+    let s = name_start(n);
+    let r = unsafe { ext2.unlink(m, node_ino[p], raw_slice(ptr_of(node_path[PATH_MAX * n + s]), node_len[n] - s), dir) };
+    if (r < 0) { return r; }
+    if (node_open(n)) {
+        unsafe {
+            node_gone[n] = true;
+            node_len[n] = 0;
+            node_parent[n] = NONE;
+            node_dirty[n] = false;
+        }
+    } else {
+        ext2.release(m, unsafe { node_ino[n] });
+        free_node(n);
+    }
+    return 0;
+}
+
+fn is_mount_root(n: usize) bool {
+    let fs = unsafe { node_fs[n] } as usize;
+    return fs != 0 && unsafe { mnt_used[fs - 1] && mnt_node[fs - 1] == n };
+}
+
 fn sys_unlinkat(dirfd: usize, path: usize, flags: usize) i64 {
-    let r = user_path(dirfd, path);
+    let r = user_path_nofollow(dirfd, path);
     if (r < 0) { return r; }
     let n = r as usize;
+    if (unsafe { node_fs[n] } != 0) {
+        let kind = unsafe { node_kind[n] };
+        let dir = (flags & AT_REMOVEDIR) != 0;
+        if (dir && kind != DIR) { return -ENOTDIR; }
+        if (!dir && kind == DIR) { return -EISDIR; }
+        return disk_unlink(n, dir);
+    }
     let ok = removable(n, (flags & AT_REMOVEDIR) != 0);
     if (ok < 0) { return ok; }
     remove_node(n);
@@ -4024,7 +4379,7 @@ fn sys_unlinkat(dirfd: usize, path: usize, flags: usize) i64 {
 }
 
 fn sys_renameat(olddir: usize, old: usize, newdir: usize, new: usize) i64 {
-    let r = user_path(olddir, old);
+    let r = user_path_nofollow(olddir, old);
     if (r < 0) { return r; }
     let n = r as usize;
     if (n == 0) { return -EBUSY; }
@@ -4033,7 +4388,7 @@ fn sys_renameat(olddir: usize, old: usize, newdir: usize, new: usize) i64 {
     if (len < 0) { return len; }
     if (len == 0) { return -EBUSY; }
     let l = len as usize;
-    let target = find_node(buf[..l]);
+    let target = find_node_nofollow(buf[..l]);
     if (target == n) { return 0; }
     let p = parent_of(buf[..l]);
     if (p < 0) { return p; }
@@ -4048,7 +4403,23 @@ fn sys_renameat(olddir: usize, old: usize, newdir: usize, new: usize) i64 {
     for (k in 0..unsafe { node_count }) {
         if (k != n && below(k, n) && unsafe { node_len[k] } - old_len + l >= PATH_MAX) { return -ENAMETOOLONG; }
     }
-    if (target != MAX_NODES) { remove_node(target); }
+    let (fs, pfs) = unsafe { (node_fs[n], node_fs[p as usize]) };
+    if (fs != 0 || pfs != 0) {                              // on a disk: there first
+        if (fs != pfs) { return -EXDEV; }
+        if (is_mount_root(n) || (target != MAX_NODES && is_mount_root(target))) { return -EBUSY; }
+        if (target != MAX_NODES) {
+            let gone = disk_unlink(target, is_dir);
+            if (gone < 0) { return gone; }
+        }
+        let m = fs as usize - 1;
+        let s = name_start(n);
+        let cut = last_slash(buf[..l]);
+        let moved = unsafe { ext2.rename(m, node_ino[node_parent[n]], raw_slice(ptr_of(node_path[PATH_MAX * n + s]), old_len - s),
+                                         node_ino[p as usize], buf[cut + 1..l]) };
+        if (moved < 0) { return moved; }
+    } else if (target != MAX_NODES) {
+        remove_node(target);
+    }
     for (k in 0..unsafe { node_count }) {
         if (k != n && below(k, n)) { repath(k, buf[..l], old_len); }
     }
@@ -4071,7 +4442,7 @@ fn below(k: usize, n: usize) bool {
 
 // Node k's path with its first cut bytes replaced by prefix.
 fn repath(k: usize, prefix: []u8, cut: usize) {
-    var tail = [96]u8{};
+    var tail = [160]u8{};
     unsafe {
         let rest = node_len[k] - cut;
         for (i in 0..rest) { tail[i] = node_path[PATH_MAX * k + cut + i]; }
@@ -4084,21 +4455,74 @@ fn repath(k: usize, prefix: []u8, cut: usize) {
 fn sys_chmod(dirfd: usize, path: usize, mode: usize) i64 {
     let r = user_path(dirfd, path);
     if (r < 0) { return r; }
-    unsafe { node_mode[r as usize] = (mode & 0xFFF) as u32 | 0x1000; }   // 0x1000: set, even to 0
+    return chmod_node(r as usize, mode);
+}
+
+fn chmod_node(n: usize, mode: usize) i64 {
+    if (unsafe { node_fs[n] } != 0) { return ext2.set_mode(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }, (mode & 0xFFF) as u32); }
+    unsafe { node_mode[n] = (mode & 0xFFF) as u32 | 0x1000; }   // 0x1000: set, even to 0
     return 0;
 }
 
 fn sys_fchmod(fd: usize, mode: usize) i64 {
     let f = file_of(fd);
     if (f == NONE) { return -EBADF; }
-    unsafe { node_mode[f_node[f]] = (mode & 0xFFF) as u32 | 0x1000; }
-    return 0;
+    return chmod_node(unsafe { f_node[f] }, mode);
+}
+
+// chown and the like: kept on disks, as if done in memory.
+fn sys_chown(dirfd: usize, path: usize, uid: usize, gid: usize, follow: bool) i64 {
+    let r = user_path_as(dirfd, path, follow);
+    if (r < 0) { return r; }
+    return chown_node(r as usize, uid, gid);
+}
+
+fn chown_node(n: usize, uid: usize, gid: usize) i64 {
+    if (unsafe { node_fs[n] } == 0) { return 0; }
+    return ext2.set_owner(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }, uid & 0xFFFFFFFF, gid & 0xFFFFFFFF);
+}
+
+fn sys_fchown(fd: usize, uid: usize, gid: usize) i64 {
+    let f = file_of(fd);
+    if (f == NONE) { return -EBADF; }
+    return chown_node(unsafe { f_node[f] }, uid, gid);
+}
+
+// utimensat: the times, on disks; in memory none are kept, but the file
+// must be there.
+fn sys_utimensat(dirfd: usize, path: usize, times: usize, flags: usize) i64 {
+    var r: i64 = 0;
+    if (path == 0) {
+        let f = file_of(dirfd);
+        r = if (f == NONE) -EBADF else unsafe { f_node[f] } as i64;
+    } else {
+        r = user_path_as(dirfd, path, (flags & 0x100) == 0);
+    }
+    if (r < 0) { return r; }
+    let n = r as usize;
+    if (unsafe { node_fs[n] } == 0) { return 0; }
+    var t = [2]usize{ ext2.TIME_NOW, ext2.TIME_NOW };
+    if (times != 0) {
+        if (!user_ok(times, 32, false)) { return -EFAULT; }
+        for (i in 0..(2 as usize)) {
+            let (sec, nsec) = unsafe { (*int_to_ptr[u64](times + 16 * i) as usize, *int_to_ptr[u64](times + 16 * i + 8)) };
+            t[i] = if (nsec == 0x3FFFFFFF) ext2.TIME_NOW else if (nsec == 0x3FFFFFFE) ext2.TIME_OMIT else sec;
+        }
+    }
+    return ext2.set_times(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }, t[0], t[1]);
 }
 
 fn sys_truncate(dirfd: usize, path: usize, len: usize) i64 {
     let r = user_path(dirfd, path);
     if (r < 0) { return r; }
-    return truncate_node(r as usize, len);
+    let n = r as usize;
+    var t = truncate_node(n, len);
+    if (!node_open(n)) {
+        let f = flush(n);
+        if (t == 0) { t = f; }
+        unload(n);
+    }
+    return t;
 }
 
 fn sys_ftruncate(fd: usize, len: usize) i64 {
@@ -4121,6 +4545,24 @@ fn fill_stat(st: usize, n: usize) i64 {
             *int_to_ptr[u32](st + 24) = 0x0180;
             return 0;
         }
+        if (node_fs[n] != 0) {
+            let m = node_fs[n] as usize - 1;
+            let ino = node_ino[n];
+            let (links, uid, gid, blocks, at, mt, ct) = ext2.stat(m, ino);
+            *int_to_ptr[u64](st) = disk_rdev(ext2.device(m));
+            *int_to_ptr[u64](st + 8) = ino as u64;
+            *int_to_ptr[u64](st + 16) = links as u64;
+            *int_to_ptr[u32](st + 24) = ext2.mode(m, ino);
+            *int_to_ptr[u32](st + 28) = uid as u32;
+            *int_to_ptr[u32](st + 32) = gid as u32;
+            *int_to_ptr[u64](st + 48) = node_size(n) as u64;
+            *int_to_ptr[u64](st + 56) = ext2.block_size(m) as u64;
+            *int_to_ptr[u64](st + 64) = blocks as u64;
+            *int_to_ptr[u64](st + 72) = at as u64;
+            *int_to_ptr[u64](st + 88) = mt as u64;
+            *int_to_ptr[u64](st + 104) = ct as u64;
+            return 0;
+        }
         let (mode, rdev): (u32, u64) = match (node_kind[n]) {
             1 => (0x81ED, 0),                               // a file, rwxr-xr-x
             2 => (0x41ED, 0),                               // a directory
@@ -4128,11 +4570,12 @@ fn fill_stat(st: usize, n: usize) i64 {
             4 => (0x21B6, 0x0103),                          // null, rw-rw-rw-
             10 => (0x21B6, 0x0105),                         // zero
             11 => (0x21B6, 0x0109),                         // urandom
+            12 => (0x61B0, disk_rdev(node_start[n])),        // a disk, rw-rw----
             _ => (0x21B0, 0x1D00),                          // fb0, rw-rw----
         };
         *int_to_ptr[u32](st + 24) = if (node_mode[n] != 0) (mode & 0xF000) | (node_mode[n] & 0xFFF) else mode;
         *int_to_ptr[u64](st + 40) = rdev;
-        let size = node_size(n) as u64;
+        let size = if (node_kind[n] == BLK) 0 else node_size(n) as u64;
         *int_to_ptr[u64](st + 48) = size;
         *int_to_ptr[u64](st + 64) = (size + 511) / 512;
     }
@@ -4150,15 +4593,15 @@ fn sys_fstat(fd: usize, st: usize) i64 {
     return fill_stat(st, if (kind == PIDFD || kind == EPOLL) MAX_NODES else node_of(fd));
 }
 
-fn sys_stat(dirfd: usize, path: usize, st: usize) i64 {
-    let r = user_path(dirfd, path);
+fn sys_stat(dirfd: usize, path: usize, st: usize, follow: bool) i64 {
+    let r = user_path_as(dirfd, path, follow);
     if (r < 0) { return r; }
     return fill_stat(st, r as usize);
 }
 
 fn sys_newfstatat(dirfd: usize, path: usize, st: usize, flags: usize) i64 {
     if ((flags & 0x1000) != 0 && user_strlen(path) == 0) { return sys_fstat(dirfd, st); }   // AT_EMPTY_PATH
-    return sys_stat(dirfd, path, st);
+    return sys_stat(dirfd, path, st, (flags & 0x100) == 0);                                 // AT_SYMLINK_NOFOLLOW
 }
 
 fn sys_access(dirfd: usize, path: usize) i64 {
@@ -4166,9 +4609,239 @@ fn sys_access(dirfd: usize, path: usize) i64 {
     return if (r < 0) r else 0;
 }
 
-fn sys_readlink(dirfd: usize, path: usize) i64 {
-    let r = user_path(dirfd, path);
-    return if (r < 0) r else -EINVAL;                       // no links
+fn sys_readlink(dirfd: usize, path: usize, buf: usize, size: usize) i64 {
+    let r = user_path_nofollow(dirfd, path);
+    if (r < 0) { return r; }
+    let n = r as usize;
+    if (unsafe { node_kind[n] } != LNK) { return -EINVAL; }
+    if (!user_ok(buf, size, true)) { return -EFAULT; }
+    var t = [256]u8{};
+    let len = ext2.readlink(unsafe { node_fs[n] } as usize - 1, unsafe { node_ino[n] }, mut t[..]);
+    if (len < 0) { return len; }
+    let c = min_u(len as usize, size);
+    for (k in 0..c) { unsafe { *int_to_ptr[u8](buf + k) = t[k]; } }
+    return c as i64;
+}
+
+// symlink: on disks only.
+fn sys_symlinkat(target: usize, dirfd: usize, path: usize) i64 {
+    let tl = user_strlen(target);
+    if (tl < 0) { return -EFAULT; }
+    if (tl == 0) { return -ENOENT; }
+    if (tl > 255) { return -ENAMETOOLONG; }
+    var buf = [256]u8{};
+    let len = user_new_path(dirfd, path, mut buf[..]);
+    if (len < 0) { return len; }
+    if (len == 0) { return -EEXIST; }
+    let l = len as usize;
+    if (find_node_nofollow(buf[..l]) != MAX_NODES) { return -EEXIST; }
+    let p = parent_of(buf[..l]);
+    if (p < 0) { return p; }
+    if (unsafe { node_fs[p as usize] } == 0) { return -EPERM; }
+    var t = [256]u8{};
+    for (k in 0..(tl as usize)) { t[k] = unsafe { *int_to_ptr[u8](target + k) }; }
+    let cut = last_slash(buf[..l]);
+    let r = ext2.symlink(unsafe { node_fs[p as usize] } as usize - 1, unsafe { node_ino[p as usize] }, buf[cut + 1..l], t[..tl as usize]);
+    return if (r < 0) r else 0;
+}
+
+// link: on disks only, within one. (The two names are two nodes: a file
+// written through both at once keeps what was closed last.)
+fn sys_linkat(olddir: usize, old: usize, newdir: usize, new: usize, flags: usize) i64 {
+    let r = user_path_as(olddir, old, (flags & 0x400) != 0);    // AT_SYMLINK_FOLLOW
+    if (r < 0) { return r; }
+    let n = r as usize;
+    if (unsafe { node_kind[n] } == DIR) { return -EPERM; }
+    var buf = [256]u8{};
+    let len = user_new_path(newdir, new, mut buf[..]);
+    if (len < 0) { return len; }
+    if (len == 0) { return -EEXIST; }
+    let l = len as usize;
+    if (find_node_nofollow(buf[..l]) != MAX_NODES) { return -EEXIST; }
+    let p = parent_of(buf[..l]);
+    if (p < 0) { return p; }
+    let (fs, pfs) = unsafe { (node_fs[n], node_fs[p as usize]) };
+    if (fs == 0 && pfs == 0) { return -EPERM; }
+    if (fs != pfs) { return -EXDEV; }
+    let e = flush(n);
+    if (e < 0) { return e; }
+    let cut = last_slash(buf[..l]);
+    let k = ext2.link(fs as usize - 1, unsafe { node_ino[n] }, unsafe { node_ino[p as usize] }, buf[cut + 1..l]);
+    return if (k < 0) k else 0;
+}
+
+// struct statfs of the file system node n is on.
+fn fill_statfs(n: usize, buf: usize) i64 {
+    if (!user_ok(buf, 120, true)) { return -EFAULT; }
+    unsafe {
+        for (i in 0..(15 as usize)) { *int_to_ptr[u64](buf + 8 * i) = 0; }
+        if (node_fs[n] != 0) {
+            let m = node_fs[n] as usize - 1;
+            let (bs, blocks, free, avail, inodes, ifree) = ext2.usage(m);
+            *int_to_ptr[u64](buf) = 0xEF53;
+            *int_to_ptr[u64](buf + 8) = bs as u64;
+            *int_to_ptr[u64](buf + 16) = blocks as u64;
+            *int_to_ptr[u64](buf + 24) = free as u64;
+            *int_to_ptr[u64](buf + 32) = avail as u64;
+            *int_to_ptr[u64](buf + 40) = inodes as u64;
+            *int_to_ptr[u64](buf + 48) = ifree as u64;
+            *int_to_ptr[u64](buf + 56) = ext2.device(m) as u64;
+            *int_to_ptr[u64](buf + 72) = bs as u64;
+            *int_to_ptr[u64](buf + 80) = if (ext2.read_only(m)) 1 else 0;
+        } else {                                            // memory, like tmpfs
+            *int_to_ptr[u64](buf) = 0x01021994;
+            *int_to_ptr[u64](buf + 8) = 4096;
+            *int_to_ptr[u64](buf + 16) = mm.total_page_count() as u64;
+            *int_to_ptr[u64](buf + 24) = mm.free_page_count() as u64;
+            *int_to_ptr[u64](buf + 32) = mm.free_page_count() as u64;
+            *int_to_ptr[u64](buf + 40) = MAX_NODES as u64;
+            var free_nodes = MAX_NODES - node_count;
+            for (k in 0..node_count) {
+                if (node_kind[k] == 0) { free_nodes += 1; }
+            }
+            *int_to_ptr[u64](buf + 48) = free_nodes as u64;
+            *int_to_ptr[u64](buf + 72) = 4096;
+        }
+        *int_to_ptr[u64](buf + 64) = 255;
+    }
+    return 0;
+}
+
+fn sys_statfs(path: usize, buf: usize) i64 {
+    let r = user_path(AT_FDCWD, path);
+    if (r < 0) { return r; }
+    return fill_statfs(r as usize, buf);
+}
+
+fn sys_fstatfs(fd: usize, buf: usize) i64 {
+    let kind = kind_of(fd);
+    if (kind == 0) { return -EBADF; }
+    return fill_statfs(if (kind == PIPE_R || kind == PIPE_W || kind == EPOLL || kind == PIDFD) 0 else node_of(fd), buf);
+}
+
+// ---- mounts --------------------------------------------------------------------------
+
+// What is mounted where: ext2's mount m on directory node mnt_node[m],
+// from the device of node mnt_dev[m].
+var mnt_used: [4]bool;
+var mnt_node: [4]usize;
+var mnt_dev: [4]usize;
+var proc_mounts: usize;
+var proc_filesystems: usize;
+
+// mount(2): an ext2 file system (read-only with MS_RDONLY) on an empty
+// directory in memory.
+fn sys_mount(source: usize, target: usize, fstype: usize, flags: usize) i64 {
+    if ((flags & 32) != 0) { return -EINVAL; }              // MS_REMOUNT: not here
+    if (fstype != 0) {
+        let n = user_strlen(fstype);
+        if (n < 0) { return -EFAULT; }
+        if (!unsafe { same(raw_slice(int_to_ptr[u8](fstype), n as usize), "ext2") }) { return -ENODEV; }
+    }
+    let s = user_path(AT_FDCWD, source);
+    if (s < 0) { return s; }
+    if (unsafe { node_kind[s as usize] } != BLK) { return -ENOTBLK; }
+    let t = user_path(AT_FDCWD, target);
+    if (t < 0) { return t; }
+    let tn = t as usize;
+    if (unsafe { node_kind[tn] } != DIR) { return -ENOTDIR; }
+    if (tn == 0 || unsafe { node_fs[tn] } != 0 || has_children(tn)) { return -EBUSY; }
+    let dev = unsafe { node_start[s as usize] };
+    for (m in 0..ext2.MAX_MOUNTS) {
+        if (unsafe { mnt_used[m] } && ext2.device(m) == dev) { return -EBUSY; }
+    }
+    let r = ext2.mount(dev, (flags & 1) != 0);
+    if (r < 0) { return r; }
+    let m = r as usize;
+    unsafe {
+        mnt_used[m] = true;
+        mnt_node[m] = tn;
+        mnt_dev[m] = s as usize;
+        node_fs[tn] = (m + 1) as u8;
+        node_ino[tn] = ext2.ROOT;
+    }
+    return 0;
+}
+
+// umount2(2): busy while anything on it is open or a working directory.
+fn sys_umount(target: usize) i64 {
+    let t = user_path(AT_FDCWD, target);
+    if (t < 0) { return t; }
+    let tn = t as usize;
+    if (!is_mount_root(tn)) { return -EINVAL; }
+    let m = unsafe { node_fs[tn] } as usize - 1;
+    for (k in 0..unsafe { node_count }) {
+        if (unsafe { node_fs[k] } as usize == m + 1 && (node_open(k) || is_cwd(k))) { return -EBUSY; }
+    }
+    return if (unmount(m)) 0 else -EIO;
+}
+
+// Lets mount m go, its files written back: whether every write since it
+// was mounted reached the disk.
+fn unmount(m: usize) bool {
+    let tn = unsafe { mnt_node[m] };
+    for (k in 0..unsafe { node_count }) {
+        if (unsafe { node_fs[k] } as usize == m + 1 && k != tn) {
+            _ = flush(k);
+            free_node(k);
+        }
+    }
+    let ok = ext2.umount(m);
+    unsafe {
+        node_fs[tn] = 0;
+        node_ino[tn] = 0;
+        mnt_used[m] = false;
+    }
+    return ok;
+}
+
+// At halt: everything written, every disk clean.
+fn unmount_all() {
+    sync_all();
+    for (m in 0..ext2.MAX_MOUNTS) {
+        if (unsafe { mnt_used[m] } && !unmount(m)) { say("unmount: write errors: the disk is not marked clean\n"); }
+    }
+}
+
+// /proc/mounts and /proc/filesystems, made afresh at each open, for
+// mount, umount and df.
+fn proc_text(n: usize) {
+    var text = [1024]u8{};
+    var len: usize = 0;
+    if (n == unsafe { proc_filesystems }) {
+        for (c in "nodev\trootfs\n\text2\n".bytes()) {
+            text[len] = c;
+            len += 1;
+        }
+    } else {
+        for (c in "rootfs / rootfs rw 0 0\n".bytes()) {
+            text[len] = c;
+            len += 1;
+        }
+        for (m in 0..ext2.MAX_MOUNTS) {
+            if (!unsafe { mnt_used[m] }) { continue; }
+            let (d, mp) = unsafe { (mnt_dev[m], mnt_node[m]) };
+            for (k in 0..unsafe { node_len[d] }) {
+                text[len] = unsafe { node_path[PATH_MAX * d + k] };
+                len += 1;
+            }
+            text[len] = 32;
+            len += 1;
+            for (k in 0..unsafe { node_len[mp] }) {
+                text[len] = unsafe { node_path[PATH_MAX * mp + k] };
+                len += 1;
+            }
+            for (c in (if (ext2.read_only(m)) " ext2 ro 0 0\n" else " ext2 rw 0 0\n").bytes()) {
+                text[len] = c;
+                len += 1;
+            }
+        }
+    }
+    if (!make_room(n, len)) { return; }
+    unsafe {
+        for (k in 0..len) { *int_to_ptr[u8](mm.DIRECT + node_start[n] + k) = text[k]; }
+        node_end[n] = node_start[n] + len;
+    }
 }
 
 fn sys_chdir(path: usize) i64 {
@@ -4208,6 +4881,7 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
     if (!user_ok(buf, count, true)) { return -EFAULT; }
     let dir = node_of(fd);
     let f = file_of(fd);
+    if (unsafe { node_fs[dir] } != 0) { return disk_getdents(f, dir, buf, count); }
     var pos = unsafe { f_pos[f] };
     var w: usize = 0;
     while (true) {
@@ -4236,11 +4910,123 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
             *int_to_ptr[u64](at) = (n + 1) as u64;
             *int_to_ptr[u64](at + 8) = next as u64;
             *int_to_ptr[u16](at + 16) = reclen as u16;
-            *int_to_ptr[u8](at + 18) = match (node_kind[n]) { 1 => 8, 2 => 4, _ => 2 };   // DT_REG, DT_DIR, DT_CHR
+            *int_to_ptr[u8](at + 18) = match (node_kind[n]) { 1 => 8, 2 => 4, 12 => 6, _ => 2 };   // DT_REG, DT_DIR, DT_BLK, DT_CHR
             for (k in 0..name_len) {
                 *int_to_ptr[u8](at + 19 + k) = if (pos < 2) 46 else node_path[PATH_MAX * n + name_start(n) + k];
             }
             *int_to_ptr[u8](at + 19 + name_len) = 0;
+        }
+        w += reclen;
+        pos = next;
+    }
+    unsafe { f_pos[f] = pos; }
+    return w as i64;
+}
+
+// ---- disks --------------------------------------------------------------------------
+
+// The disks blk finds, and their partitions, as /dev/hda, /dev/hda1, ...
+fn disks_init() {
+    blk.init();
+    for (d in 0..blk.count()) { blk_node(d); }
+}
+
+fn blk_node(d: usize) {
+    var path = [16]u8{};
+    var len: usize = 0;
+    for (c in "/dev/".bytes()) {
+        path[len] = c;
+        len += 1;
+    }
+    len += blk.name(d, mut path[5..]);
+    _ = add_node(path[..len], BLK, d, 0);
+    write_bytes(path[5..len], KERNEL);
+    say(": ");
+    if (blk.disk(d) == d && blk.driver(d) == blk.ATA) {
+        var model = [40]u8{};
+        let m = blk.model(blk.unit(d), mut model[..]);
+        write_bytes(model[..m], KERNEL);
+        say(", ");
+    }
+    say_u64(blk.size(d) / 2048);
+    say(" MiB\n");
+}
+
+// Linux's numbers for IDE disks: major 3 (hda, hdb) or 22 (hdc, hdd),
+// minor 64 per drive plus the partition.
+fn disk_rdev(d: usize) u64 {
+    let u = blk.unit(blk.disk(d));
+    let major: u64 = if (u < 2) 3 else 22;
+    var part: u64 = 0;
+    if (blk.disk(d) != d) {                                 // the number after the disk's name
+        var label = [8]u8{};
+        let len = blk.name(d, mut label[..]);
+        var k = len;
+        while (k > 0 && label[k - 1] >= 48 && label[k - 1] <= 57) { k -= 1; }
+        for (i in k..len) { part = part * 10 + (label[i] - 48) as u64; }
+    }
+    return (major << 8) | ((u % 2) as u64 * 64 + part);
+}
+
+// Reads (or writes) len bytes at byte pos of device d from (to) the
+// program's buf, a page of sectors at a time: how many, or -errno.
+fn blk_rw(d: usize, pos: usize, buf: usize, len: usize, write: bool) i64 {
+    if (!user_ok(buf, len, !write)) { return -EFAULT; }
+    let size = (blk.size(d) * 512) as usize;
+    if (pos >= size) { return if (write && len > 0) -ENOSPC else 0; }
+    let total = min_u(len, size - pos);
+    let page = mm.alloc_page();
+    if (page == 0) { return -ENOMEM; }
+    var done: usize = 0;
+    var r: i64 = 0;
+    while (done < total) {
+        let at = pos + done;
+        let first = at & ~(mm.PAGE - 1);                    // the page of the disk at is in
+        let off = at - first;
+        let n = min_u(total - done, mm.PAGE - off);
+        let sectors = min_u(mm.PAGE, size - first) / 512;
+        let whole = write && off == 0 && n == sectors * 512;
+        if (!whole && !blk.io(d, (first / 512) as u64, sectors, page, false)) { r = -EIO; break; }
+        unsafe {
+            if (write) {
+                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + page + off), n), raw_slice(int_to_ptr[u8](buf + done), n));
+            } else {
+                copy_bytes(mut raw_slice_mut(int_to_ptr[u8](buf + done), n), raw_slice(int_to_ptr[u8](mm.DIRECT + page + off), n));
+            }
+        }
+        if (write && !blk.io(d, (first / 512) as u64, sectors, page, true)) { r = -EIO; break; }
+        done += n;
+    }
+    mm.free_pages(page, 0);
+    return if (done > 0) done as i64 else r;
+}
+
+// The entries of a directory on a disk, as they are there. The position is
+// the offset in the directory.
+fn disk_getdents(f: usize, dir: usize, buf: usize, count: usize) i64 {
+    let m = unsafe { node_fs[dir] } as usize - 1;
+    var pos = unsafe { f_pos[f] };
+    var w: usize = 0;
+    var name = [256]u8{};
+    while (true) {
+        let (ino, dt, len, next) = ext2.next_entry(m, unsafe { node_ino[dir] }, pos, mut name[..]);
+        if (next == ext2.END) {
+            pos = 0x7FFFFFFF;
+            break;
+        }
+        let reclen = (19 + len + 1 + 7) & ~(7 as usize);
+        if (w + reclen > count) {
+            if (w == 0) { return -EINVAL; }
+            break;
+        }
+        let at = buf + w;
+        unsafe {
+            *int_to_ptr[u64](at) = ino as u64;
+            *int_to_ptr[u64](at + 8) = next as u64;
+            *int_to_ptr[u16](at + 16) = reclen as u16;
+            *int_to_ptr[u8](at + 18) = dt;
+            for (k in 0..len) { *int_to_ptr[u8](at + 19 + k) = name[k]; }
+            *int_to_ptr[u8](at + 19 + len) = 0;
         }
         w += reclen;
         pos = next;
@@ -4532,13 +5318,96 @@ fn sys_uname(buf: usize) i64 {
     return 0;
 }
 
-fn nanos() u64 {
-    unsafe { return (rdtsc() - boot_tsc) * 1000000 / tsc_ms; }
+fn nanos() u64 { return unsafe { ticks_to_nanos(rdtsc() - boot_tsc, tsc_ms) }; }
+
+// TSC ticks, per_ms to the millisecond, in nanoseconds: whole milliseconds
+// and the rest apart, so that nothing overflows for centuries (ticks *
+// 1000000 would, after under two hours at 3 GHz).
+fn ticks_to_nanos(ticks: u64, per_ms: u64) u64 {
+    return (ticks / per_ms) * 1000000 + (ticks % per_ms) * 1000000 / per_ms;
 }
+
+// Checked at boot: the conversion on both sides of where the old one
+// overflowed, at 3 GHz.
+fn check_clock() bool {
+    let per_ms: u64 = 3000000;
+    let edge: u64 = 0xFFFFFFFFFFFFFFFF / 1000000;          // the old overflow point, in ticks
+    let a = ticks_to_nanos(edge - 1, per_ms);
+    let b = ticks_to_nanos(edge + 1, per_ms);
+    let c = ticks_to_nanos(edge * 1000, per_ms);
+    return a < b && b < c && b / 1000000000 == (edge + 1) / per_ms / 1000 && ticks_to_nanos(per_ms, per_ms) == 1000000;
+}
+
+// The wall clock: the CMOS clock's time at boot, read once, plus nanos().
+var boot_epoch: u64;
+
+fn wall_nanos() u64 { return unsafe { boot_epoch } * 1000000000 + nanos(); }
+fn wall_seconds() u64 { return unsafe { boot_epoch } + nanos() / 1000000000; }
+
+fn is_wall_clock(clock: usize) bool { return clock == 0 || clock == 5 || clock == 8 || clock == 11; }   // REALTIME and kin
+
+fn cmos(reg: u8) u8 {
+    unsafe {
+        outb(0x70, reg);
+        return inb(0x71);
+    }
+}
+
+// Days since 1970-01-01 of a date (Howard Hinnant's days_from_civil).
+fn days_from_civil(y_in: i64, m: i64, d: i64) i64 {
+    let y = if (m <= 2) y_in - 1 else y_in;
+    let era = (if (y >= 0) y else y - 399) / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if (m > 2) m - 3 else m + 9) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// The CMOS clock (UTC under QEMU), read twice the same between updates.
+fn rtc_init() {
+    var t = [6]i64{};
+    var again = true;
+    var tries: usize = 0;
+    while (again) {
+        tries += 1;
+        if (tries > 10) {                                   // never the same twice: the clock counts from boot
+            say("rtc: no steady reading; the clock starts at 1970\n");
+            return;
+        }
+        var spins: usize = 0;
+        while ((cmos(0x0A) & 0x80) != 0 && spins < 10000000) {   // an update takes under 2 ms
+            cpu_relax_now();
+            spins += 1;
+        }
+        var u = [6]i64{};
+        let regs = [6]u8{ 0x00, 0x02, 0x04, 0x07, 0x08, 0x09 };
+        for (i in 0..(6 as usize)) { u[i] = cmos(regs[i]) as i64; }
+        again = false;
+        for (i in 0..(6 as usize)) {
+            if (u[i] != t[i]) { again = true; }
+            t[i] = u[i];
+        }
+    }
+    let b = cmos(0x0B);
+    let pm = (t[2] & 0x80) != 0;
+    t[2] &= 0x7F;
+    if ((b & 4) == 0) {                                     // BCD
+        for (i in 0..(6 as usize)) { t[i] = (t[i] >> 4) * 10 + (t[i] & 15); }
+    }
+    if ((b & 2) == 0) {                                     // 12-hour
+        if (t[2] == 12) { t[2] = 0; }
+        if (pm) { t[2] += 12; }
+    }
+    let days = days_from_civil(2000 + t[5], t[4], t[3]);
+    let secs = days * 86400 + t[2] * 3600 + t[1] * 60 + t[0];
+    unsafe { boot_epoch = if (secs > 0) secs as u64 - nanos() / 1000000000 else 0; }
+}
+
+fn cpu_relax_now() { unsafe { cpu_relax(); } }
 
 fn sys_clock_gettime(clock: usize, ts: usize) i64 {
     if (!user_ok(ts, 16, true)) { return -EFAULT; }
-    let ns = nanos();
+    let ns = if (is_wall_clock(clock)) wall_nanos() else nanos();
     unsafe {
         *int_to_ptr[u64](ts) = ns / 1000000000;
         *int_to_ptr[u64](ts + 8) = ns % 1000000000;
@@ -4549,7 +5418,7 @@ fn sys_clock_gettime(clock: usize, ts: usize) i64 {
 fn sys_gettimeofday(tv: usize) i64 {
     if (tv == 0) { return 0; }
     if (!user_ok(tv, 16, true)) { return -EFAULT; }
-    let ns = nanos();
+    let ns = wall_nanos();
     unsafe {
         *int_to_ptr[u64](tv) = ns / 1000000000;
         *int_to_ptr[u64](tv + 8) = ns % 1000000000 / 1000;
@@ -4558,7 +5427,7 @@ fn sys_gettimeofday(tv: usize) i64 {
 }
 
 fn sys_time(at: usize) i64 {
-    let s = nanos() / 1000000000;
+    let s = wall_seconds();
     if (at != 0) {
         if (!user_ok(at, 8, true)) { return -EFAULT; }
         unsafe { *int_to_ptr[u64](at) = s; }
@@ -4566,12 +5435,16 @@ fn sys_time(at: usize) i64 {
     return s as i64;
 }
 
-// clock_nanosleep: every clock counts from boot, so TIMER_ABSTIME's time
-// is a deadline on the same clock as nanos().
-fn sys_clock_nanosleep(flags: usize, req: usize) i64 {
+// clock_nanosleep: TIMER_ABSTIME's time is a deadline on the clock, which
+// counts from boot unless it is the wall clock.
+fn sys_clock_nanosleep(clock: usize, flags: usize, req: usize) i64 {
     if ((flags & 1) == 0) { return sys_nanosleep(req); }
     if (!user_ok(req, 16, false)) { return -EFAULT; }
-    let at = unsafe { *int_to_ptr[u64](req) * 1000000000 + *int_to_ptr[u64](req + 8) };
+    var at = unsafe { *int_to_ptr[u64](req) * 1000000000 + *int_to_ptr[u64](req + 8) };
+    if (is_wall_clock(clock)) {
+        let off = unsafe { boot_epoch } * 1000000000;
+        at = if (at > off) at - off else 0;
+    }
     return if (sleep_until(at)) 0 else -EINTR;
 }
 
@@ -4598,6 +5471,10 @@ fn sys_futex(addr: usize, op: usize, val: usize, timeout: usize, val3: usize) i6
         if (!user_ok(timeout, 16, false)) { return -EFAULT; }
         let ns = unsafe { *int_to_ptr[u64](timeout) * 1000000000 + *int_to_ptr[u64](timeout + 8) };
         deadline = if (cmd == 0) nanos() + ns else ns;
+        if (cmd != 0 && (op & 256) != 0) {                  // FUTEX_CLOCK_REALTIME
+            let off = unsafe { boot_epoch } * 1000000000;
+            deadline = if (deadline > off) deadline - off else 1;
+        }
         if (deadline <= nanos()) { return -ETIMEDOUT; }
     }
     _ = val3;
@@ -4900,6 +5777,7 @@ fn monitor() {
 // Runs a command line; false to halt.
 fn command(cmd: []u8, text: []u8, starts: []usize, lens: []usize) bool {
     if (same(cmd, "halt")) {
+        unmount_all();
         return false;
     } else if (same(cmd, "help")) {
         say("Type a program's path (or name in /bin) and its arguments. Also: files, mem, keymap us|fi, strace PROGRAM ARGS, halt.\n");
@@ -5027,6 +5905,9 @@ fn kmain(info_phys: usize) {
         _ = add_node("/dev/urandom".bytes(), RANDOM, 0, 0);
         _ = add_node("/tmp".bytes(), DIR, 0, 0);
         _ = add_node("/root".bytes(), DIR, 0, 0);
+        _ = add_node("/mnt".bytes(), DIR, 0, 0);
+        proc_mounts = add_node("/proc/mounts".bytes(), REG, 0, 0);
+        proc_filesystems = add_node("/proc/filesystems".bytes(), REG, 0, 0);
     }
     read_memory(info_phys);
     mm.init();
@@ -5037,7 +5918,11 @@ fn kmain(info_phys: usize) {
         current = 0;
     }
     timer_init();
+    if (!check_clock()) { say("clock: the tick conversion is wrong\n"); }
+    rtc_init();
+    ext2.set_now(wall_seconds() as u32);
     say_memory();
+    disks_init();
     if (unsafe { init_len } == 0) {
         for (b in "/bin/sh".bytes()) {
             unsafe {
