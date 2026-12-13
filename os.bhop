@@ -1685,6 +1685,8 @@ fn new_task() usize {
             t_pending[k] = 0;
             t_killed[k] = false;
             t_vfork_parent[k] = NONE;
+            t_stopped[k] = false;
+            t_report[k] = 0;
             t_chan[k] = 0;
             t_deadline[k] = 0;
             t_status[k] = 0;
@@ -1840,6 +1842,11 @@ fn exit_thread() {
             *int_to_ptr[u32](cur.clear_tid) = 0;
             _ = wake_n(futex_chan(cur.space, cur.clear_tid), 1);
         }
+        if (pid == tgid && t_stopped[me]) {                // killed while stopped
+            t_stopped[me] = false;
+            t_report[me] = 0;
+            stopped_count -= 1;
+        }
         release_table(cur.fdt);
         release_sighand(cur.sighand);
         cur.sighand = 0;
@@ -1881,27 +1888,37 @@ fn exit_thread() {
 // A child of the running process that pid names (any, for pid <= 0): the
 // task of one that has ended if there is one, else MAX_TASKS if one is
 // running, else NONE.
-fn find_child(pid: i64) usize {
+// A child that pid names (> 0 a process, 0 the caller's process group,
+// -1 any, < -1 a process group) that has ended, or stopped or continued
+// if options ask for that (WUNTRACED, WCONTINUED); MAX_TASKS if there are
+// such children but none has, NONE if there are none.
+fn find_child(pid: i64, options: usize) usize {
     var found = NONE;
     for (k in (1 as usize)..MAX_TASKS) {
         unsafe {
             if (k == current || t_state[k] == FREE || t_state[k] == DEAD) { continue; }
             let p = proc_of(k);
-            if (p.pid != p.tgid || p.ppid != cur.tgid || (pid > 0 && p.tgid as i64 != pid)) { continue; }
+            if (p.pid != p.tgid || p.ppid != cur.tgid) { continue; }
+            if (pid > 0 && p.tgid as i64 != pid || pid == 0 && p.pgid != cur.pgid || pid < -1 && p.pgid as i64 != -pid) { continue; }
             if (t_state[k] == ZOMBIE && !group_alive(p.tgid)) { return k; }
+            if ((options & WUNTRACED) != 0 && t_report[k] == REPORT_STOPPED) { return k; }
+            if ((options & WCONTINUED) != 0 && t_report[k] == REPORT_CONTINUED) { return k; }
             found = MAX_TASKS;
         }
     }
     return found;
 }
 
-// Waits for a child to end, unless nohang: its task, MAX_TASKS if none has
-// ended (nohang), NONE if there is no such child, INTERRUPTED for a signal.
+// Waits for a child as find_child finds it, unless WNOHANG: its task,
+// MAX_TASKS if none has ended (WNOHANG), NONE if there is no such child,
+// INTERRUPTED for a signal.
 let INTERRUPTED: usize = 0xFFFFFFFE;
-fn wait_child(pid: i64, nohang: bool) usize {
+let WUNTRACED: usize = 2;
+let WCONTINUED: usize = 8;
+fn wait_child(pid: i64, options: usize) usize {
     while (true) {
-        let k = find_child(pid);
-        if (k != MAX_TASKS || nohang) { return k; }
+        let k = find_child(pid, options);
+        if (k != MAX_TASKS || (options & 1) != 0) { return k; }
         block(CH_CHILD + unsafe { cur.tgid });
         if (interrupted()) { return INTERRUPTED; }
     }
@@ -2027,6 +2044,7 @@ fn run(node: usize, cwd: usize, text: []u8, starts: []usize, lens: []usize, argc
     p.pgid = p.pid;
     p.sid = p.pid;
     p.sighand = new_sighand();
+    for (sig in (20 as usize)..23) { unsafe { sh_handler[p.sighand * 64 + sig - 1] = 1; } }   // the monitor has no job control
     p.cwd = cwd;
     p.space = space;
     p.fdt = table;
@@ -2040,7 +2058,7 @@ fn run(node: usize, cwd: usize, text: []u8, starts: []usize, lens: []usize, argc
         t_blocked[k] = 0;
     }
     var child = INTERRUPTED;
-    while (child == INTERRUPTED) { child = wait_child(p.pid as i64, false); }
+    while (child == INTERRUPTED) { child = wait_child(p.pid as i64, 0); }
     let status = unsafe { t_status[child] };
     free_task(child);
     return status;
@@ -2312,12 +2330,20 @@ fn wait_status(status: i64) u32 {
 }
 
 fn sys_wait4(pid_in: usize, wstatus: usize, options: usize, rusage: usize) i64 {
-    let k = wait_child(sign32(pid_in), (options & 1) != 0);         // WNOHANG
+    let k = wait_child(sign32(pid_in), options);
     if (k == INTERRUPTED) { return -ERESTART; }
     if (k == NONE) { return -ECHILD; }
     if (k == MAX_TASKS) { return 0; }
     let pid = proc_of(k).tgid;
     unsafe {
+        if (t_state[k] != ZOMBIE) {                        // stopped or continued, not ended
+            if (wstatus != 0) {
+                if (!user_ok(wstatus, 4, true)) { return -EFAULT; }
+                *int_to_ptr[u32](wstatus) = if (t_report[k] == REPORT_STOPPED) 0x7F | ((t_stop_sig[k] as u32) << 8) else 0xFFFF;
+            }
+            t_report[k] = 0;
+            return pid as i64;
+        }
         if (wstatus != 0) {
             if (!user_ok(wstatus, 4, true)) { return -EFAULT; }
             *int_to_ptr[u32](wstatus) = wait_status(t_status[k]);
@@ -2333,12 +2359,26 @@ fn sys_wait4(pid_in: usize, wstatus: usize, options: usize, rusage: usize) i64 {
 // waitid(P_ALL or P_PID, ...): as wait4, with WNOWAIT to leave the child
 // to wait for again.
 fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
-    let pid: i64 = if (idtype == 1) sign32(id) else -1;
-    if (idtype > 1) { return -EINVAL; }
+    let pid: i64 = if (idtype == 1) sign32(id) else if (idtype == 2) -sign32(id) else -1;   // P_PID, P_PGID
+    if (idtype > 2) { return -EINVAL; }
     if (info != 0 && !user_ok(info, 128, true)) { return -EFAULT; }
-    let k = wait_child(pid, (options & 1) != 0);
+    let k = wait_child(pid, options & (1 | WUNTRACED | WCONTINUED));   // WSTOPPED is WUNTRACED
     if (k == INTERRUPTED) { return -ERESTART; }
     if (k == NONE) { return -ECHILD; }
+    if (k != MAX_TASKS && unsafe { t_state[k] } != ZOMBIE) {
+        unsafe {
+            if (info != 0) {
+                for (i in (0 as usize)..16) { *int_to_ptr[u64](info + 8 * i) = 0; }
+                let stopped = t_report[k] == REPORT_STOPPED;
+                *int_to_ptr[u32](info) = 17;
+                *int_to_ptr[u32](info + 8) = if (stopped) 5 else 6;   // CLD_STOPPED, CLD_CONTINUED
+                *int_to_ptr[u32](info + 16) = proc_of(k).tgid as u32;
+                *int_to_ptr[u32](info + 24) = if (stopped) t_stop_sig[k] as u32 else 18;
+            }
+            if ((options & 0x01000000) == 0) { t_report[k] = 0; }
+        }
+        return 0;
+    }
     if (info != 0) {
         unsafe {
             for (i in (0 as usize)..16) { *int_to_ptr[u64](info + 8 * i) = 0; }
@@ -2468,9 +2508,81 @@ fn release_sighand(h: usize) {
 fn handler_of(k: usize, sig: usize) u64 { return unsafe { sh_handler[proc_of(k).sighand * 64 + sig - 1] }; }
 
 // What a signal does by default when that is nothing: SIGCHLD, SIGCONT,
-// SIGURG, SIGWINCH, and the stop signals, as nothing stops here.
+// SIGURG, SIGWINCH.
 fn default_ignores(sig: usize) bool {
-    return sig == 17 || sig == 18 || sig == 23 || sig == 28 || (sig >= 19 && sig <= 22);
+    return sig == 17 || sig == 18 || sig == 23 || sig == 28;
+}
+
+// SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU: by default, they stop the process
+// (all its threads, in the kernel, until SIGCONT), and its parent hears of
+// it from SIGCHLD and wait (WUNTRACED), and of its continuing too
+// (WCONTINUED).
+fn is_stop(sig: usize) bool { return sig >= 19 && sig <= 22; }
+
+let REPORT_STOPPED: u8 = 1;
+let REPORT_CONTINUED: u8 = 2;
+let CH_STOP: usize = 0x300000000;       // + tgid: that process to be continued
+var t_stopped: [32]bool;                // at a process's first thread: stopped
+var t_report: [32]u8;                   // and what its parent has yet to hear from wait
+var t_stop_sig: [32]usize;
+var stopped_count: usize;               // processes stopped: none, mostly
+
+fn leader_task(tgid: usize) usize {
+    for (k in (1 as usize)..MAX_TASKS) {
+        unsafe {
+            if (t_state[k] != FREE && t_state[k] != DEAD && proc_of(k).pid == tgid) { return k; }
+        }
+    }
+    return NONE;
+}
+
+fn tell_parent(l: usize) {
+    let parent = proc_of(l).ppid;
+    wake(CH_CHILD + parent);
+    if (parent != 0 && parent != NONE) { _ = send_signal(parent, 17); }
+}
+
+fn stop_process(sig: usize) {
+    let l = leader_task(unsafe { cur.tgid });
+    if (l == NONE) { return; }
+    unsafe {
+        if (t_stopped[l]) { return; }
+        t_stopped[l] = true;
+        stopped_count += 1;
+        t_stop_sig[l] = sig;
+        t_report[l] = REPORT_STOPPED;
+    }
+    tell_parent(l);
+}
+
+fn continue_process(tgid: usize) {
+    let l = leader_task(tgid);
+    if (l == NONE) { return; }
+    for (k in (1 as usize)..MAX_TASKS) {                    // stop signals still pending go
+        unsafe {
+            if (t_state[k] != FREE && proc_of(k).tgid == tgid) { t_pending[k] &= ~(bit(19) | bit(20) | bit(21) | bit(22)); }
+        }
+    }
+    unsafe {
+        if (!t_stopped[l]) { return; }
+        t_stopped[l] = false;
+        stopped_count -= 1;
+        t_report[l] = REPORT_CONTINUED;
+    }
+    wake(CH_STOP + tgid);
+    tell_parent(l);
+}
+
+// Waits while the running task's process is stopped (not if it is being
+// killed).
+fn wait_while_stopped() {
+    if (unsafe { stopped_count } == 0) { return; }
+    let tgid = unsafe { cur.tgid };
+    let l = leader_task(tgid);
+    while (l != NONE && unsafe { t_stopped[l] }) {
+        if (unsafe { t_killed[current] || (t_pending[current] & bit(9)) != 0 }) { return; }
+        block(CH_STOP + tgid);
+    }
 }
 
 // Whether sig would do anything to task k's process.
@@ -2497,7 +2609,14 @@ fn send_signal(tgid: usize, sig: usize) bool {
         if (first == NONE) { first = k; }
         if (target == NONE && (unsafe { t_blocked[k] } & bit(sig)) == 0) { target = k; }
     }
-    if (first == NONE || !acts(first, sig)) { return false; }
+    if (first == NONE) { return false; }
+    if (sig == 18) { continue_process(tgid); }
+    if (is_stop(sig)) {
+        for (k in (1 as usize)..MAX_TASKS) {               // a pending SIGCONT goes
+            unsafe { if (t_state[k] != FREE && proc_of(k).tgid == tgid) { t_pending[k] &= ~bit(18); } }
+        }
+    }
+    if (!acts(first, sig)) { return sig == 18; }
     post(if (target == NONE) first else target, sig);
     return true;
 }
@@ -2523,6 +2642,8 @@ fn signal_pgrp(pgid: usize, sig: usize) bool {
 fn check_signals() {
     let me = unsafe { current };
     if (unsafe { t_killed[me] }) { exit_thread(); }
+    wait_while_stopped();
+    if (unsafe { t_killed[me] }) { exit_thread(); }
     let pending = unsafe { t_pending[me] & ~(t_blocked[me] & ~unblockable()) };
     if (pending == 0) { return; }
     for (sig in (1 as usize)..65) {
@@ -2530,6 +2651,11 @@ fn check_signals() {
         let h = handler_of(me, sig);
         if (sig != 9 && (h == 1 || (h == 0 && default_ignores(sig)))) {
             unsafe { t_pending[me] &= ~bit(sig); }
+        } else if (sig != 9 && h == 0 && is_stop(sig)) {
+            unsafe { t_pending[me] &= ~bit(sig); }
+            stop_process(sig);
+            wait_while_stopped();
+            if (unsafe { t_killed[me] }) { exit_thread(); }
         } else if (h == 0 || sig == 9) {
             do_exit(SIGNALLED + sig as i64);
         }
@@ -2693,7 +2819,7 @@ fn deliver(c: mut UCtx, fx: usize, nr: u64, restarting: bool) bool {
 // The end of a system call: signals, and its restart.
 fn syscall_signals(frame: usize, nr: u64, restarting: bool) {
     let me = unsafe { current };
-    if (!restarting && unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] }) { return; }
+    if (!restarting && unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] && stopped_count == 0 }) { return; }
     var c = from_sysframe(frame);
     if (deliver(mut c, frame - 520, nr, restarting)) { to_sysframe(frame, c, unsafe { full_pending }); }
 }
@@ -2701,7 +2827,7 @@ fn syscall_signals(frame: usize, nr: u64, restarting: bool) {
 // The end of an interrupt or exception in a program: signals.
 fn interrupt_signals(frame: usize) {
     let me = unsafe { current };
-    if (unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] }) { return; }
+    if (unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] && stopped_count == 0 }) { return; }
     var c = from_intframe(frame);
     if (deliver(mut c, (frame & ~(15 as usize)) - 512, 0, false)) { to_intframe(frame, c); }
 }
@@ -2971,6 +3097,7 @@ fn ksyscall(frame: usize) {
         32 => sys_dup(a, 0, false),
         33 => sys_dup2(a, b, 0),
         35 => sys_nanosleep(a),
+        230 => sys_clock_nanosleep(b, c),
         39 => unsafe { cur.tgid } as i64,                   // getpid
         186 => unsafe { cur.pid } as i64,                   // gettid
         218 => sys_set_tid_address(a),
@@ -4437,6 +4564,15 @@ fn sys_time(at: usize) i64 {
         unsafe { *int_to_ptr[u64](at) = s; }
     }
     return s as i64;
+}
+
+// clock_nanosleep: every clock counts from boot, so TIMER_ABSTIME's time
+// is a deadline on the same clock as nanos().
+fn sys_clock_nanosleep(flags: usize, req: usize) i64 {
+    if ((flags & 1) == 0) { return sys_nanosleep(req); }
+    if (!user_ok(req, 16, false)) { return -EFAULT; }
+    let at = unsafe { *int_to_ptr[u64](req) * 1000000000 + *int_to_ptr[u64](req + 8) };
+    return if (sleep_until(at)) 0 else -EINTR;
 }
 
 fn sys_nanosleep(req: usize) i64 {

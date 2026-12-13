@@ -468,7 +468,10 @@ pub fn main() {
     let argv = os.args() catch List[str].new();
     if (argv.len() >= 2) { script(argv); }
     unsafe { interactive = true; }
-    unsafe { _ = signal(2, 1); }                            // SIGINT: SIG_IGN; its programs get SIGINT
+    unsafe {
+        _ = signal(2, 1);                                   // SIGINT: SIG_IGN; its programs get SIGINT
+        _ = signal(20, 1);                                  // SIGTSTP: no job control here, and nor for them
+    }
     let motd = fs.read_to_str("/etc/motd") catch "";
     io.print("{}", motd);
     var input = io.Reader[io.Stdin].new(io.stdin(), 512);

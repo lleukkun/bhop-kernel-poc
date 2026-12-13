@@ -4,7 +4,7 @@
 # taken out: the files in memory (redirection, appending, mkdir, mv, rm,
 # a hole, copy-on-write of a module's file), scripts with #! and without,
 # pipelines of busybox programs, a background job, Ctrl-C for the program
-# in the foreground, and the history file. Needs build/os.bin and
+# in the foreground, job control (Ctrl-Z, bg, fg), and the history file. Needs build/os.bin and
 # build/root with zsh and busybox (user/build.sh).
 set -u
 cd "$(dirname "$0")"
@@ -33,7 +33,19 @@ done
 sleep 1
 printf '\003'
 sleep 1
-for line in 'echo after $?' 'fc -l -3 | wc -l; [[ -s /root/.zsh_history ]] && echo history kept' 'exit'; do
+printf '%s\r' 'echo after $?'
+sleep 1.5
+printf '%s\r' 'spin z 100'                 # Ctrl-Z, then bg and fg
+sleep 2
+printf '\032'
+sleep 1
+for line in 'jobs' 'bg' 'fg'; do
+    printf '%s\r' "$line"
+    sleep 1.5
+done
+printf '\003'
+sleep 1
+for line in 'sleep 0.3; echo slept' 'fc -l -3 | wc -l; [[ -s /root/.zsh_history ]] && echo history kept' 'exit'; do
     printf '%s\r' "$line"
     sleep 1.5
 done
@@ -63,6 +75,10 @@ check 'waited'
 check 'fg 1 ('
 check '^C'
 check 'after 130'
+check 'zsh: suspended  spin z 100'
+check '[1]  + suspended  spin z 100'
+check '[1]  + continued  spin z 100'
+check 'slept'
 check 'history kept'
 check 'kernel> mem'
 if [ $status != 0 ]; then echo '--- transcript'; cat "$out"; fi
