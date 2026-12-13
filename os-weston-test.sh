@@ -2,7 +2,7 @@
 # Weston on the OS kernel, with no screen (user/weston.sh puts it in the
 # tree): it starts and makes its socket, weston-simple-shm draws frames
 # through it for three seconds (counted in its protocol log: the frame
-# callbacks Weston answers), Weston quits on SIGTERM, and every page comes
+# callbacks Weston answers), so does wlbunny (it counts them itself), Weston quits on SIGTERM, and every page comes
 # back; then on the screen, through its drm backend. Skipped when the
 # tree has no Weston.
 set -u
@@ -21,6 +21,8 @@ printf '%s\n' 'weston-headless --log=/tmp/weston.log &'
 sleep 8
 printf '%s\n' 'ls /run/user/0'
 printf '%s\n' 'WAYLAND_DEBUG=1 timeout 3 wl weston-simple-shm 2>&1 | grep -c "wl_callback.*done" | sed "s/^/frames: /"'
+sleep 6
+printf '%s\n' 'wl wlbunny 3'
 sleep 6
 printf '%s\n' 'kill %1; wait'
 sleep 2
@@ -44,6 +46,12 @@ if [ -n "$frames" ] && [ "$frames" -ge 30 ]; then
     echo "ok    weston-simple-shm: $frames frames in 3 s"
 else
     echo "FAIL  weston-simple-shm: ${frames:-no} frames"; status=1
+fi
+bunny=$(sed -n 's/^wlbunny: \([0-9]*\) frames in [0-9]* ms$/\1/p' "$out" | head -1)
+if [ -n "$bunny" ] && [ "$bunny" -ge 30 ]; then
+    echo "ok    wlbunny (BunnyHopper's own Wayland client): $bunny frames in 3 s"
+else
+    echo "FAIL  wlbunny: ${bunny:-no} frames"; status=1
 fi
 check 'caught signal 15'
 first=$(grep '^memory:' "$out" | head -1)

@@ -1,0 +1,506 @@
+// Wayland for BunnyHopper programs: the wire protocol itself, over the
+// compositor's Unix socket, without libwayland.
+//
+// A connection (Conn, from connect_display()) puts requests into a buffer and sends them, with the
+// descriptors they pass, at flush(); next_event() gives what the compositor
+// sends, one event at a time, its arguments read with u32_at() and the
+// like (they are there until the next call), and keeps the descriptors that
+// came with them for take_fd(). Object ids are handed out in order, as the
+// compositor wants them, by the requests that make objects.
+//
+// Below that, the requests of the core protocol and xdg-shell that a
+// client drawing into shared memory needs, by name, and the opcodes of the
+// events it gets; globals() binds the usual globals in one roundtrip, and
+// shm_file() makes the memory a wl_shm pool shares. A message is
+// (object id, size << 16 | opcode, arguments in 32-bit words); a string
+// is its length with the NUL, then its bytes padded to 4; an fd goes
+// alongside, in SCM_RIGHTS.
+
+import "std/os";
+
+extern fn socket(domain: c_int, kind: c_int, proto: c_int) c_int;
+extern fn connect(fd: c_int, addr: usize, len: u32) c_int;
+extern fn sendmsg(fd: c_int, msg: usize, flags: c_int) isize;
+extern fn recvmsg(fd: c_int, msg: usize, flags: c_int) isize;
+extern fn memfd_create(name: cstr, flags: u32) c_int;
+extern fn ftruncate(fd: c_int, len: c_long) c_int;
+extern fn mmap(addr: usize, len: c_size_t, prot: c_int, flags: c_int, fd: c_int, off: c_long) usize;
+extern fn close(fd: c_int) c_int;
+
+
+let BUF: usize = 65536;                 // for each direction
+let OUT: usize = 0;                     // offsets into Conn.mem
+let IN: usize = 65536;
+let MSG: usize = 131072;                // struct msghdr, its iovec and control
+let NONE: usize = 0xFFFFFFFF;
+
+pub struct Conn: Plain {
+    sock: c_int;
+    mem: usize;                         // the buffers, mapped
+    out_len: usize;
+    req: usize;                         // where the request being put starts, NONE: none
+    in_len: usize;
+    in_at: usize;                       // the next event
+    next_id: u32;
+    out_fds: [16]c_int;                 // to go with the next flush
+    out_nfds: usize;
+    in_fds: [32]c_int;                  // that came, for take_fd
+    in_nfds: usize;
+}
+
+// An event: its object, opcode, and where its arguments are.
+pub struct Event: Plain {
+    pub obj: u32;
+    pub op: u32;
+    pub at: usize;                          // the message
+    pub size: usize;
+}
+
+// The display, always object 1.
+pub let DISPLAY: u32 = 1;
+
+// Event opcodes, by interface.
+pub let DISPLAY_ERROR: u32 = 0;         // object, code, message
+pub let DISPLAY_DELETE_ID: u32 = 1;     // id
+pub let REGISTRY_GLOBAL: u32 = 0;       // name, interface, version
+pub let REGISTRY_GLOBAL_REMOVE: u32 = 1;
+pub let CALLBACK_DONE: u32 = 0;         // data
+pub let BUFFER_RELEASE: u32 = 0;
+pub let SHM_FORMAT: u32 = 0;
+pub let SEAT_CAPABILITIES: u32 = 0;     // capabilities: POINTER, KEYBOARD
+pub let POINTER_ENTER: u32 = 0;         // serial, surface, x, y (fixed)
+pub let POINTER_LEAVE: u32 = 1;
+pub let POINTER_MOTION: u32 = 2;        // time, x, y (fixed)
+pub let POINTER_BUTTON: u32 = 3;        // serial, time, button, state
+pub let POINTER_AXIS: u32 = 4;
+pub let KEYBOARD_KEYMAP: u32 = 0;       // format, size: its fd comes alongside
+pub let KEYBOARD_ENTER: u32 = 1;
+pub let KEYBOARD_LEAVE: u32 = 2;
+pub let KEYBOARD_KEY: u32 = 3;          // serial, time, key (evdev's code), state
+pub let KEYBOARD_MODIFIERS: u32 = 4;
+pub let WM_BASE_PING: u32 = 0;          // serial: answer with pong
+pub let XDG_SURFACE_CONFIGURE: u32 = 0; // serial: answer with ack_configure
+pub let TOPLEVEL_CONFIGURE: u32 = 0;    // width, height, states
+pub let TOPLEVEL_CLOSE: u32 = 1;
+
+pub let POINTER: u32 = 1;               // seat capabilities
+pub let KEYBOARD: u32 = 2;
+pub let PRESSED: u32 = 1;               // button and key states
+pub let BTN_LEFT: u32 = 0x110;
+pub let ARGB8888: u32 = 0;              // shm formats
+pub let XRGB8888: u32 = 1;
+
+// ---- the connection ----------------------------------------------------------------------------
+
+// To $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY (wayland-0 if unset), or null.
+pub fn connect_display() ?Conn {
+    let dir = os.env("XDG_RUNTIME_DIR") ?? "";
+    let display = os.env("WAYLAND_DISPLAY") ?? "wayland-0";
+    if (dir.len() == 0 || dir.len() + display.len() + 2 > 108) { return null; }
+    unsafe {
+        let mem = mmap(0, 3 * BUF, 3, 0x22, -1, 0);         // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+        if (mem == 0 || mem == ~(0 as usize)) { return null; }
+        let sock = socket(1, 0x80001, 0);                   // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+        if (sock < 0) { return null; }
+        let addr = mem + MSG + 1024;                        // struct sockaddr_un
+        *int_to_ptr[u16](addr) = 1;
+        var n: usize = 2;
+        for (b in dir.bytes()) { *int_to_ptr[u8](addr + n) = b; n += 1; }
+        *int_to_ptr[u8](addr + n) = 47;
+        n += 1;
+        for (b in display.bytes()) { *int_to_ptr[u8](addr + n) = b; n += 1; }
+        *int_to_ptr[u8](addr + n) = 0;
+        if (connect(sock, addr, (n + 1) as u32) != 0) {
+            _ = close(sock);
+            return null;
+        }
+        return Conn{
+            sock = sock, mem = mem, out_len = 0, req = NONE, in_len = 0, in_at = 0, next_id = 2,
+            out_fds = [16]c_int{}, out_nfds = 0, in_fds = [32]c_int{}, in_nfds = 0,
+        };
+    }
+}
+
+// An id for a new object.
+pub fn new_id(c: mut Conn) u32 {
+    let id = c.next_id;
+    c.next_id += 1;
+    return id;
+}
+
+fn end_request(c: mut Conn) {
+    if (c.req == NONE) { return; }
+    unsafe {
+        let p = int_to_ptr[u32](c.mem + OUT + c.req + 4);
+        *p = (*p & 0xFFFF) | (((c.out_len - c.req) as u32) << 16);
+    }
+    c.req = NONE;
+}
+
+// A request: obj's opcode op, its arguments put next. What would not fit
+// is sent first.
+pub fn request(c: mut Conn, obj: u32, op: u32) {
+    end_request(mut c);
+    if (c.out_len > BUF - 4096) { _ = flush(mut c); }
+    c.req = c.out_len;
+    put_u32(mut c, obj);
+    put_u32(mut c, op);
+}
+
+pub fn put_u32(c: mut Conn, v: u32) {
+    unsafe { *int_to_ptr[u32](c.mem + OUT + c.out_len) = v; }
+    c.out_len += 4;
+}
+
+pub fn put_i32(c: mut Conn, v: i32) { put_u32(mut c, unsafe { bitcast[u32](v) }); }
+
+pub fn put_str(c: mut Conn, s: str) {
+    put_u32(mut c, (s.len() + 1) as u32);
+    let padded = (s.len() + 4) & ~(3 as usize);
+    unsafe {
+        for (k in 0..padded) { *int_to_ptr[u8](c.mem + OUT + c.out_len + k) = if (k < s.len()) s.bytes()[k] else 0; }
+    }
+    c.out_len += padded;
+}
+
+// A descriptor argument: it goes alongside, in the next flush.
+pub fn put_fd(c: mut Conn, fd: c_int) {
+    if (c.out_nfds < 16) {
+        c.out_fds[c.out_nfds] = fd;
+        c.out_nfds += 1;
+    }
+}
+
+// What has been put goes to the compositor: whether it could.
+pub fn flush(c: mut Conn) bool {
+    end_request(mut c);
+    if (c.out_len == 0) { return true; }
+    unsafe {
+        let msg = c.mem + MSG;
+        let iov = msg + 64;
+        let cmsg = msg + 128;
+        for (k in 0..(16 as usize)) { *int_to_ptr[u64](msg + 8 * k) = 0; }
+        *int_to_ptr[u64](iov) = (c.mem + OUT) as u64;
+        *int_to_ptr[u64](iov + 8) = c.out_len as u64;
+        *int_to_ptr[u64](msg + 16) = iov as u64;            // msg_iov, msg_iovlen
+        *int_to_ptr[u64](msg + 24) = 1;
+        if (c.out_nfds > 0) {
+            let len = 16 + 4 * c.out_nfds;
+            *int_to_ptr[u64](cmsg) = len as u64;            // cmsg_len
+            *int_to_ptr[i32](cmsg + 8) = 1;                 // SOL_SOCKET
+            *int_to_ptr[i32](cmsg + 12) = 1;                // SCM_RIGHTS
+            for (k in 0..c.out_nfds) { *int_to_ptr[i32](cmsg + 16 + 4 * k) = c.out_fds[k]; }
+            *int_to_ptr[u64](msg + 32) = cmsg as u64;       // msg_control, msg_controllen
+            *int_to_ptr[u64](msg + 40) = ((len + 7) & ~(7 as usize)) as u64;
+        }
+        let n = sendmsg(c.sock, msg, 0x4000);               // MSG_NOSIGNAL
+        c.out_nfds = 0;
+        let sent = n == c.out_len as isize;
+        c.out_len = 0;
+        return sent;
+    }
+}
+
+// More from the compositor, waiting for it: whether any came.
+fn receive(c: mut Conn) bool {
+    unsafe {
+        let left = c.in_len - c.in_at;                      // what is left of the last, to the start
+        for (k in 0..left) { *int_to_ptr[u8](c.mem + IN + k) = *int_to_ptr[u8](c.mem + IN + c.in_at + k); }
+        c.in_len = left;
+        c.in_at = 0;
+        let msg = c.mem + MSG;
+        let iov = msg + 64;
+        let cmsg = msg + 128;
+        for (k in 0..(16 as usize)) { *int_to_ptr[u64](msg + 8 * k) = 0; }
+        *int_to_ptr[u64](iov) = (c.mem + IN + c.in_len) as u64;
+        *int_to_ptr[u64](iov + 8) = (BUF - c.in_len) as u64;
+        *int_to_ptr[u64](msg + 16) = iov as u64;
+        *int_to_ptr[u64](msg + 24) = 1;
+        *int_to_ptr[u64](msg + 32) = cmsg as u64;
+        *int_to_ptr[u64](msg + 40) = 256;
+        let n = recvmsg(c.sock, msg, 0x40000000);           // MSG_CMSG_CLOEXEC
+        if (n <= 0) { return false; }
+        c.in_len += n as usize;
+        let control = *int_to_ptr[u64](msg + 40) as usize;
+        if (control >= 20 && *int_to_ptr[i32](cmsg + 8) == 1 && *int_to_ptr[i32](cmsg + 12) == 1) {
+            let count = (*int_to_ptr[u64](cmsg) as usize - 16) / 4;
+            for (k in 0..count) {
+                let fd = *int_to_ptr[i32](cmsg + 16 + 4 * k);
+                if (c.in_nfds < 32) {
+                    c.in_fds[c.in_nfds] = fd;
+                    c.in_nfds += 1;
+                } else {
+                    _ = close(fd);
+                }
+            }
+        }
+        return true;
+    }
+}
+
+// The next event, waiting for one; null once the compositor has gone.
+pub fn next_event(c: mut Conn) ?Event {
+    while (true) {
+        let left = c.in_len - c.in_at;
+        if (left >= 8) {
+            let at = c.mem + IN + c.in_at;
+            let size = (unsafe { *int_to_ptr[u32](at + 4) } >> 16) as usize;
+            if (size < 8) { return null; }                  // nonsense: give up on it
+            if (left >= size) {
+                c.in_at += size;
+                return Event{ obj = unsafe { *int_to_ptr[u32](at) }, op = unsafe { *int_to_ptr[u32](at + 4) } & 0xFFFF, at = at, size = size };
+            }
+        }
+        if (!receive(mut c)) { return null; }
+    }
+    return null;
+}
+
+// A descriptor that came with an event (a keymap's), or -1.
+pub fn take_fd(c: mut Conn) c_int {
+    if (c.in_nfds == 0) { return -1; }
+    let fd = c.in_fds[0];
+    for (k in 1..c.in_nfds) { c.in_fds[k - 1] = c.in_fds[k]; }
+    c.in_nfds -= 1;
+    return fd;
+}
+
+pub fn close_fd(fd: c_int) { _ = unsafe { close(fd) }; }
+
+// ---- an event's arguments, by 32-bit word -------------------------------------------------------
+
+pub fn u32_at(e: Event, k: usize) u32 {
+    if (8 + 4 * k + 4 > e.size) { return 0; }
+    return unsafe { *int_to_ptr[u32](e.at + 8 + 4 * k) };
+}
+
+pub fn i32_at(e: Event, k: usize) i32 { return unsafe { bitcast[i32](u32_at(e, k)) }; }
+
+// A fixed-point argument (24.8), as a float.
+pub fn fixed_at(e: Event, k: usize) f64 { return (i32_at(e, k) as f64) / 256.0; }
+
+// The words a string (or array) at word k takes, its length's included:
+// the next argument is that many words on.
+pub fn words_at(e: Event, k: usize) usize { return 1 + ((u32_at(e, k) as usize + 3) / 4); }
+
+// Whether the string at word k is s.
+pub fn str_is(e: Event, k: usize, s: str) bool {
+    let len = u32_at(e, k) as usize;
+    if (len != s.len() + 1 || 8 + 4 * (k + 1) + len > e.size) { return false; }
+    for (i in 0..s.len()) { if (unsafe { *int_to_ptr[u8](e.at + 12 + 4 * k + i) } != s.bytes()[i]) { return false; } }
+    return true;
+}
+
+// The string at word k, copied into buf (as much as fits): its length.
+pub fn str_copy(e: Event, k: usize, buf: []mut u8) usize {
+    let len = u32_at(e, k) as usize;
+    if (len == 0 || 8 + 4 * (k + 1) + len > e.size) { return 0; }
+    var n = len - 1;
+    if (n > buf.len()) { n = buf.len(); }
+    for (i in 0..n) { buf[i] = unsafe { *int_to_ptr[u8](e.at + 12 + 4 * k + i) }; }
+    return n;
+}
+
+// ---- requests, by interface --------------------------------------------------------------------
+
+// wl_display
+pub fn sync(c: mut Conn) u32 {
+    let id = new_id(mut c);
+    request(mut c, DISPLAY, 0);
+    put_u32(mut c, id);
+    return id;
+}
+
+pub fn get_registry(c: mut Conn) u32 {
+    let id = new_id(mut c);
+    request(mut c, DISPLAY, 1);
+    put_u32(mut c, id);
+    return id;
+}
+
+// wl_registry
+pub fn bind(c: mut Conn, registry: u32, name: u32, iface: str, version: u32) u32 {
+    let id = new_id(mut c);
+    request(mut c, registry, 0);
+    put_u32(mut c, name);
+    put_str(mut c, iface);
+    put_u32(mut c, version);
+    put_u32(mut c, id);
+    return id;
+}
+
+// wl_compositor
+pub fn create_surface(c: mut Conn, compositor: u32) u32 {
+    let id = new_id(mut c);
+    request(mut c, compositor, 0);
+    put_u32(mut c, id);
+    return id;
+}
+
+// wl_shm: a pool of fd's memory, size bytes of it.
+pub fn create_pool(c: mut Conn, shm: u32, fd: c_int, size: usize) u32 {
+    let id = new_id(mut c);
+    request(mut c, shm, 0);
+    put_u32(mut c, id);
+    put_fd(mut c, fd);
+    put_u32(mut c, size as u32);
+    return id;
+}
+
+// wl_shm_pool
+pub fn create_buffer(c: mut Conn, pool: u32, offset: usize, width: usize, height: usize, stride: usize, format: u32) u32 {
+    let id = new_id(mut c);
+    request(mut c, pool, 0);
+    put_u32(mut c, id);
+    put_u32(mut c, offset as u32);
+    put_u32(mut c, width as u32);
+    put_u32(mut c, height as u32);
+    put_u32(mut c, stride as u32);
+    put_u32(mut c, format);
+    return id;
+}
+
+pub fn destroy_pool(c: mut Conn, pool: u32) { request(mut c, pool, 1); }
+
+// wl_buffer
+pub fn destroy_buffer(c: mut Conn, buffer: u32) { request(mut c, buffer, 0); }
+
+// wl_surface
+pub fn attach(c: mut Conn, surface: u32, buffer: u32, x: i32, y: i32) {
+    request(mut c, surface, 1);
+    put_u32(mut c, buffer);
+    put_i32(mut c, x);
+    put_i32(mut c, y);
+}
+
+pub fn frame(c: mut Conn, surface: u32) u32 {           // a callback, done when it is time to draw again
+    let id = new_id(mut c);
+    request(mut c, surface, 3);
+    put_u32(mut c, id);
+    return id;
+}
+
+pub fn commit(c: mut Conn, surface: u32) { request(mut c, surface, 6); }
+
+pub fn damage_buffer(c: mut Conn, surface: u32, x: i32, y: i32, width: i32, height: i32) {   // wl_surface 4
+    request(mut c, surface, 9);
+    put_i32(mut c, x);
+    put_i32(mut c, y);
+    put_i32(mut c, width);
+    put_i32(mut c, height);
+}
+
+// wl_seat
+pub fn get_pointer(c: mut Conn, seat: u32) u32 {
+    let id = new_id(mut c);
+    request(mut c, seat, 0);
+    put_u32(mut c, id);
+    return id;
+}
+
+pub fn get_keyboard(c: mut Conn, seat: u32) u32 {
+    let id = new_id(mut c);
+    request(mut c, seat, 1);
+    put_u32(mut c, id);
+    return id;
+}
+
+// xdg_wm_base
+pub fn get_xdg_surface(c: mut Conn, wm_base: u32, surface: u32) u32 {
+    let id = new_id(mut c);
+    request(mut c, wm_base, 2);
+    put_u32(mut c, id);
+    put_u32(mut c, surface);
+    return id;
+}
+
+pub fn pong(c: mut Conn, wm_base: u32, serial: u32) {
+    request(mut c, wm_base, 3);
+    put_u32(mut c, serial);
+}
+
+// xdg_surface
+pub fn get_toplevel(c: mut Conn, xdg_surface: u32) u32 {
+    let id = new_id(mut c);
+    request(mut c, xdg_surface, 1);
+    put_u32(mut c, id);
+    return id;
+}
+
+pub fn ack_configure(c: mut Conn, xdg_surface: u32, serial: u32) {
+    request(mut c, xdg_surface, 4);
+    put_u32(mut c, serial);
+}
+
+// xdg_toplevel
+pub fn set_title(c: mut Conn, toplevel: u32, title: str) {
+    request(mut c, toplevel, 2);
+    put_str(mut c, title);
+}
+
+pub fn set_app_id(c: mut Conn, toplevel: u32, app_id: str) {
+    request(mut c, toplevel, 3);
+    put_str(mut c, app_id);
+}
+
+pub fn start_move(c: mut Conn, toplevel: u32, seat: u32, serial: u32) {   // xdg_toplevel.move: with the pointer, from a button press
+    request(mut c, toplevel, 5);
+    put_u32(mut c, seat);
+    put_u32(mut c, serial);
+}
+
+// ---- the usual globals ---------------------------------------------------------------------------
+
+// The objects globals() binds: 0 for one the compositor lacks.
+pub struct Globals: Plain {
+    pub registry: u32;
+    pub compositor: u32;                    // wl_compositor 4
+    pub shm: u32;                           // wl_shm 1
+    pub wm_base: u32;                       // xdg_wm_base 1
+    pub seat: u32;                          // wl_seat 1, the first
+}
+
+// The registry, and the globals bound, in one roundtrip.
+pub fn globals(c: mut Conn) ?Globals {
+    var g = Globals{ registry = 0, compositor = 0, shm = 0, wm_base = 0, seat = 0 };
+    g.registry = get_registry(mut c);
+    let done = sync(mut c);
+    if (!flush(mut c)) { return null; }
+    while (true) {
+        let e = next_event(mut c) ?? return null;
+        if (e.obj == done && e.op == CALLBACK_DONE) { break; }
+        if (e.obj == DISPLAY && e.op == DISPLAY_ERROR) { return null; }
+        if (e.obj != g.registry || e.op != REGISTRY_GLOBAL) { continue; }
+        let name = u32_at(e, 0);
+        let version = u32_at(e, 1 + words_at(e, 1));
+        if (str_is(e, 1, "wl_compositor") && version >= 4 && g.compositor == 0) { g.compositor = bind(mut c, g.registry, name, "wl_compositor", 4); }
+        if (str_is(e, 1, "wl_shm") && g.shm == 0) { g.shm = bind(mut c, g.registry, name, "wl_shm", 1); }
+        if (str_is(e, 1, "xdg_wm_base") && g.wm_base == 0) { g.wm_base = bind(mut c, g.registry, name, "xdg_wm_base", 1); }
+        if (str_is(e, 1, "wl_seat") && g.seat == 0) { g.seat = bind(mut c, g.registry, name, "wl_seat", 1); }
+    }
+    if (!flush(mut c)) { return null; }
+    return g;
+}
+
+// Shared memory for a wl_shm pool: a memfd of size bytes, and where it is
+// mapped; (-1, 0) if there is none. The fd can be closed once the pool is
+// made (and flushed).
+pub fn shm_file(size: usize) (c_int, usize) {
+    unsafe {
+        let fd = memfd_create(c"wl_shm", 1);                // MFD_CLOEXEC
+        if (fd < 0) { return (-1, 0); }
+        if (ftruncate(fd, size as c_long) != 0) {
+            _ = close(fd);
+            return (-1, 0);
+        }
+        let at = mmap(0, size, 3, 1, fd, 0);                // MAP_SHARED
+        if (at == 0 || at == ~(0 as usize)) {
+            _ = close(fd);
+            return (-1, 0);
+        }
+        return (fd, at);
+    }
+}
+
+// The message of a protocol error (a DISPLAY_ERROR event), into buf: its length.
+pub fn error_message(e: Event, buf: []mut u8) usize { return str_copy(e, 2, mut buf); }

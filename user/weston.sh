@@ -122,11 +122,13 @@ exec /usr/bin/weston --backend=drm --renderer=pixman --shell=desktop --socket=wa
 SH
 cat > "$root/bin/wl" <<'SH'
 #!/bin/ash
-# A Wayland client of /usr/bin, for the compositor on wayland-0: wl weston-simple-shm
+# A Wayland client (of /usr/bin, else of $PATH), for the compositor on
+# wayland-0: wl weston-simple-shm, wl wlbunny
 export XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-0 PATH=/bin:/usr/bin SHELL=/bin/ash HOME=/root
 p=$1
 shift
-exec "/usr/bin/$p" "$@"
+if [ -x "/usr/bin/$p" ]; then p=/usr/bin/$p; fi
+exec "$p" "$@"
 SH
 chmod +x "$root/bin/weston-headless" "$root/bin/weston-drm" "$root/bin/weston-desktop" "$root/bin/wl"
 echo "weston: $(find "$root/usr" -type f | wc -l) files, $(du -sh "$root" | cut -f1) in the tree"

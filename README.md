@@ -526,6 +526,7 @@ weston-desktop &               # on the screen: its desktop shell, a terminal on
 weston-drm &                   # or its kiosk shell: one client, fullscreen
 weston-headless &              # or with no screen: clients draw into memory
 wl weston-simple-shm           # a client, on /run/user/0/wayland-0
+wl wlbunny                     # the bunny, in a window of its own
 ```
 
 Click into QEMU's window to give the OS the mouse (Ctrl+Alt+G takes it
@@ -534,8 +535,34 @@ keyboard is a US one whatever `KEYMAP` says (that is the console's), and
 there are no Compose files: the warnings about them are harmless. `kill
 %1` in the console stops Weston, and the text screen comes back.
 
+#### wlbunny: the bunny as a Wayland client
+
+`wlbunny.bhop` is `fbbunny` in a window: `hop/hop.bhop` renders each frame
+as before, and `wayland/wayland.bhop`, a Wayland library in BunnyHopper,
+shows it. The library speaks the wire protocol itself, with no libwayland:
+it connects to `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, puts requests together
+and sends them with `sendmsg` (a descriptor, such as a `wl_shm` pool's
+memfd, goes alongside in `SCM_RIGHTS`), and reads events back one at a time
+with `recvmsg`, keeping the descriptors that come with them (a keyboard's
+keymap). It has the requests of the core protocol and xdg-shell that a
+client drawing into shared memory needs (`create_surface`, `create_pool`,
+`create_buffer`, `attach`, `damage_buffer`, `frame`, `commit`,
+`get_xdg_surface`, `get_toplevel`, `set_title`, `ack_configure`, `pong`,
+`get_pointer`, `get_keyboard`, ...), the event opcodes, `globals()`, which
+binds `wl_compositor`, `wl_shm`, `xdg_wm_base` and `wl_seat` in one
+roundtrip, and `shm_file()` for the shared memory.
+
+`wlbunny` puts two 640x400 buffers in one pool, the 320x200 picture doubled
+into them, and draws a frame each time Weston's frame callback says it is
+time: about 60 a second. A button press on it starts a move
+(`xdg_toplevel.move`); Esc or q, or closing it, ends it, and `wlbunny
+SECONDS` stops after that long and prints its frame count.
+
+![wlbunny: the bunny in a window under Weston's desktop shell](docs/os-wlbunny.png)
+
 `os-weston-test.sh` counts the frames `weston-simple-shm` gets through
-headless Weston in three seconds (about 110), checks that Weston quits on
+headless Weston in three seconds (about 110), and the ones `wlbunny` draws,
+checks that Weston quits on
 `SIGTERM` (through its `signalfd`) and that every page comes back; then
 runs it on the screen and checks the screenshot, and gives
 `weston-clickdot` a click and two keys through QEMU's PS/2 mouse and

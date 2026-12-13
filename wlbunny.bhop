@@ -1,0 +1,151 @@
+// The hopping bunny as a Wayland client: hop/hop.bhop renders each frame,
+// as in the kernel demo and fbbunny, and wayland/wayland.bhop (Wayland's
+// wire protocol in BunnyHopper, no libwayland) shows it in a window of its
+// own: a wl_shm pool with two buffers in it, a frame drawn each time the
+// compositor's frame callback says it is time. The window is 640x400, the
+// 320x200 picture doubled; dragging it moves it; Esc or q, or closing it,
+// ends it.
+//
+// wlbunny [SECONDS]: runs for that long (until closed, by default), then
+// prints its frame rate.
+
+import "std/io";
+import "std/os";
+import "std/time";
+import "hop";
+import "wayland";
+
+let W: usize = 640;
+let H: usize = 400;
+let STRIDE: usize = 2560;               // W * 4: XRGB8888
+let BUF_SIZE: usize = 1024000;          // STRIDE * H
+
+fn fail_with(what: str) {
+    io.eprint("wlbunny: {}\n", what);
+    os.exit(1);
+}
+
+// The picture, doubled, into the buffer at base, its colours from hop's
+// 6-bit palette.
+fn draw(base: usize, back: []u8, rgb: []u8) {
+    var lut = [256]u32{};
+    for (i in (0 as usize)..256) {
+        let (r, g, b) = (rgb[3 * i] as u32, rgb[3 * i + 1] as u32, rgb[3 * i + 2] as u32);
+        lut[i] = ((r << 2 | r >> 4) << 16) | ((g << 2 | g >> 4) << 8) | (b << 2 | b >> 4);
+    }
+    unsafe {
+        for (y in (0 as usize)..200) {
+            let row = base + 2 * y * STRIDE;
+            for (x in (0 as usize)..320) {
+                let c = lut[back[320 * y + x] as usize];
+                let p = row + 8 * x;
+                *int_to_ptr[u32](p) = c;
+                *int_to_ptr[u32](p + 4) = c;
+                *int_to_ptr[u32](p + STRIDE) = c;
+                *int_to_ptr[u32](p + STRIDE + 4) = c;
+            }
+        }
+    }
+}
+
+pub fn main() {
+    var seconds: f64 = 0.0;                                 // 0: until closed
+    if let (a = os.arg(1)) { seconds = parse_float[f64](a.bytes()) catch 0.0; }
+    var conn = wayland.connect_display();
+    if (conn == null) { fail_with("no compositor: is XDG_RUNTIME_DIR set, Weston running?"); }
+    var c = conn!;
+    let found = wayland.globals(mut c);
+    if (found == null) { fail_with("the compositor went away"); }
+    let g = found!;
+    if (g.compositor == 0 || g.shm == 0 || g.wm_base == 0) { fail_with("the compositor lacks wl_compositor 4, wl_shm or xdg_wm_base"); }
+
+    // Two buffers in one pool of shared memory.
+    let (fd, pixels) = wayland.shm_file(2 * BUF_SIZE);
+    if (fd < 0) { fail_with("no shared memory"); }
+    let pool = wayland.create_pool(mut c, g.shm, fd, 2 * BUF_SIZE);
+    if (!wayland.flush(mut c)) { fail_with("the compositor went away"); }
+    wayland.close_fd(fd);
+    var buffers = [2]u32{};
+    var busy = [2]bool{};
+    for (b in (0 as usize)..2) { buffers[b] = wayland.create_buffer(mut c, pool, b * BUF_SIZE, W, H, STRIDE, wayland.XRGB8888); }
+
+    // The window.
+    let surface = wayland.create_surface(mut c, g.compositor);
+    let xdg_surface = wayland.get_xdg_surface(mut c, g.wm_base, surface);
+    let toplevel = wayland.get_toplevel(mut c, xdg_surface);
+    wayland.set_title(mut c, toplevel, "BunnyHopper");
+    wayland.set_app_id(mut c, toplevel, "wlbunny");
+    wayland.commit(mut c, surface);                         // no buffer yet: for the first configure
+    if (!wayland.flush(mut c)) { fail_with("the compositor went away"); }
+
+    var rgb = [768]u8{};
+    hop.palette(mut rgb[..]);
+    let mesh = hop.new_mesh();
+    let stars = hop.new_stars();
+    var proj = hop.new_proj();
+    var back = [64000]u8{};
+    var zbuf = [64000]f64{};
+    let start = time.now();
+    var frames: u64 = 0;
+    var configured = false;
+    var frame_due = false;
+    var callback: u32 = 0;
+    var pointer: u32 = 0;
+    var keyboard: u32 = 0;
+    var quit = false;
+    while (!quit) {
+        let s = ((start.elapsed() as i64) as f64) / 1e9;
+        if (seconds > 0.0 && s >= seconds) { break; }
+        if (frame_due) {
+            var b: usize = 2;
+            for (k in (0 as usize)..2) { if (b == 2 && !busy[k]) { b = k; } }
+            if (b < 2) {
+                _ = hop.render(mesh, mut proj, mut zbuf[..], mut back[..], stars, hop.wrap(s), "ON WAYLAND, IN A WINDOW");
+                let title = hop.title_rgb(hop.wrap(s));
+                for (k in (0 as usize)..3) { rgb[3 * (hop.TITLE as usize) + k] = title[k]; }
+                draw(pixels + b * BUF_SIZE, back[..], rgb[..]);
+                busy[b] = true;
+                frame_due = false;
+                wayland.attach(mut c, surface, buffers[b], 0, 0);
+                wayland.damage_buffer(mut c, surface, 0, 0, W as i32, H as i32);
+                callback = wayland.frame(mut c, surface);
+                wayland.commit(mut c, surface);
+                frames += 1;
+            }
+        }
+        if (!wayland.flush(mut c)) { break; }
+        let e = wayland.next_event(mut c) ?? break;
+        if (e.obj == wayland.DISPLAY && e.op == wayland.DISPLAY_ERROR) {
+            var text = [256]u8{};
+            let n = wayland.error_message(e, mut text[..]);
+            io.eprint("wlbunny: protocol error {}: {}\n", wayland.u32_at(e, 1), str.from_utf8(text[..n]) catch "?");
+            os.exit(1);
+        }
+        if (e.obj == g.wm_base && e.op == wayland.WM_BASE_PING) { wayland.pong(mut c, g.wm_base, wayland.u32_at(e, 0)); }
+        if (e.obj == xdg_surface && e.op == wayland.XDG_SURFACE_CONFIGURE) {
+            wayland.ack_configure(mut c, xdg_surface, wayland.u32_at(e, 0));
+            if (!configured) {
+                configured = true;
+                frame_due = true;
+            }
+        }
+        if (e.obj == toplevel && e.op == wayland.TOPLEVEL_CLOSE) { quit = true; }
+        if (e.obj == callback && e.op == wayland.CALLBACK_DONE) { frame_due = true; }
+        for (k in (0 as usize)..2) { if (e.obj == buffers[k] && e.op == wayland.BUFFER_RELEASE) { busy[k] = false; } }
+        if (e.obj == g.seat && e.op == wayland.SEAT_CAPABILITIES) {
+            let caps = wayland.u32_at(e, 0);
+            if ((caps & wayland.POINTER) != 0 && pointer == 0) { pointer = wayland.get_pointer(mut c, g.seat); }
+            if ((caps & wayland.KEYBOARD) != 0 && keyboard == 0) { keyboard = wayland.get_keyboard(mut c, g.seat); }
+        }
+        if (e.obj == pointer && e.op == wayland.POINTER_BUTTON && wayland.u32_at(e, 3) == wayland.PRESSED) {
+            wayland.start_move(mut c, toplevel, g.seat, wayland.u32_at(e, 0));   // dragged, it moves
+        }
+        if (e.obj == keyboard && e.op == wayland.KEYBOARD_KEYMAP) { wayland.close_fd(wayland.take_fd(mut c)); }
+        if (e.obj == keyboard && e.op == wayland.KEYBOARD_KEY && wayland.u32_at(e, 3) == wayland.PRESSED) {
+            let key = wayland.u32_at(e, 2);
+            if (key == 1 || key == 16) { quit = true; }     // Esc, q
+        }
+    }
+    let ms = (start.elapsed() as i64) / 1000000;
+    io.print("wlbunny: {} frames in {} ms\n", frames, ms);
+}
