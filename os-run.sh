@@ -18,7 +18,7 @@ mods=$(cd build/root && { find . -type l -printf 'L %h/%l %p\n'; find . -type f 
     awk '$1 == "L" { links[$2] = links[$2] " " substr($3, 2); next }
          { p = substr($2, 2); m = m (m == "" ? "" : ",") "build/root" p " " p links[$2] }
          END { print m }')
-set -- -append "keymap=${KEYMAP:-us}${INIT:+ init=$INIT}" \
+set -- -append "keymap=${KEYMAP:-us}${INIT:+ init=$INIT}${KARGS:+ $KARGS}" \
     ${DISK:+-drive "file=$DISK,format=raw,if=ide,index=0"} ${DISK2:+-drive "file=$DISK2,format=raw,if=ide,index=1"} \
     ${DISK3:+-drive "file=$DISK3,format=raw,if=ide,index=2"} ${DISK4:+-drive "file=$DISK4,format=raw,if=ide,index=3"} "$@"
 if [ -n "${SATA:-}" ]; then

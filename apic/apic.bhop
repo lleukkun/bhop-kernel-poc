@@ -1,0 +1,141 @@
+// The x86 interrupt controllers past the 8259: this CPU's local APIC,
+// which takes MSIs and ends interrupts, and the IO-APICs, which take the
+// pins of the PC's own devices (the timer, the keyboard) and send them on
+// as vectors, set up from ACPI's MADT. arm64's GIC would do both, with
+// its distributor for pins and its ITS for MSIs.
+
+import "mm";
+import "acpi";
+
+extern fn rdmsr(msr: u32) u64;
+extern fn wrmsr(msr: u32, value: u64);
+
+var lapic: usize;                       // its registers, mapped
+var lapic_id: usize;
+
+fn lapic_r(off: usize) u32 { return unsafe { volatile_load(int_to_ptr[u32](lapic + off)) }; }
+fn lapic_w(off: usize, v: u32) { unsafe { volatile_store(int_to_ptr[u32](lapic + off), v); } }
+
+// The local APIC on, its spurious interrupts to spurious, with the 8259's
+// still coming through LINT0 (virtual wire) until the IO-APICs take over.
+pub fn init(spurious: u32) bool {
+    let msr = unsafe { rdmsr(0x1B) };                       // IA32_APIC_BASE
+    let base = (msr & 0xFFFFF000) as usize;
+    let a = mm.map_device(base, mm.PAGE);
+    if (a == 0) { return false; }
+    unsafe {
+        wrmsr(0x1B, msr | 0x800);                           // globally enabled
+        lapic = a;
+    }
+    lapic_w(0x350, 0x700);                                  // LINT0: ExtINT, the 8259
+    lapic_w(0x360, 0x400);                                  // LINT1: NMI
+    lapic_w(0x80, 0);                                       // TPR: everything
+    lapic_w(0xF0, 0x100 | spurious);                        // software enabled
+    unsafe { lapic_id = (lapic_r(0x20) >> 24) as usize; }
+    return true;
+}
+
+pub fn present() bool { return unsafe { lapic } != 0; }
+
+// Where a device writes its MSI to reach this CPU.
+pub fn msi_address() usize { return 0xFEE00000 | (unsafe { lapic_id } << 12); }
+
+// The end of the interrupt being handled.
+pub fn eoi() { lapic_w(0xB0, 0); }
+
+// ---- IO-APICs --------------------------------------------------------------------
+
+let MAX_IOAPICS: usize = 4;
+var io_base: [4]usize;                  // mapped
+var io_gsi: [4]usize;                   // its first input
+var io_inputs: [4]usize;
+var io_count: usize;
+var isa_gsi: [16]usize;                 // ISA IRQ n's input, after the MADT's overrides
+var isa_flags: [16]usize;               // its polarity (bits 0-1) and trigger (2-3), 0: the bus's
+
+fn io_r(k: usize, reg: usize) u32 {
+    let b = unsafe { io_base[k] };
+    unsafe {
+        volatile_store(int_to_ptr[u32](b), reg as u32);
+        return volatile_load(int_to_ptr[u32](b + 0x10));
+    }
+}
+
+fn io_w(k: usize, reg: usize, v: u32) {
+    let b = unsafe { io_base[k] };
+    unsafe {
+        volatile_store(int_to_ptr[u32](b), reg as u32);
+        volatile_store(int_to_ptr[u32](b + 0x10), v);
+    }
+}
+
+// The IO-APICs and ISA overrides from the MADT, every input masked:
+// whether there is one.
+pub fn ioapic_init() bool {
+    if (unsafe { lapic } == 0) { return false; }
+    let madt = acpi.table("APIC".bytes());
+    if (madt == 0) { return false; }
+    for (n in 0..(16 as usize)) {
+        unsafe {
+            isa_gsi[n] = n;
+            isa_flags[n] = 0;
+        }
+    }
+    let end = madt + acpi.u32_at(madt + 4);
+    var e = madt + 44;
+    while (e + 2 <= end) {
+        let kind = acpi.u8_at(e);
+        let len = acpi.u8_at(e + 1);
+        if (len < 2) { break; }
+        if (kind == 1 && unsafe { io_count } < MAX_IOAPICS) {          // an IO-APIC
+            let b = mm.map_device(acpi.u32_at(e + 4), mm.PAGE);
+            if (b != 0) {
+                let k = unsafe { io_count };
+                unsafe {
+                    io_base[k] = b;
+                    io_gsi[k] = acpi.u32_at(e + 8);
+                    io_count = k + 1;
+                    io_inputs[k] = ((io_r(k, 1) >> 16) & 0xFF) as usize + 1;
+                }
+            }
+        } else if (kind == 2 && acpi.u8_at(e + 2) == 0 && acpi.u8_at(e + 3) < 16) {   // an ISA override
+            let irq = acpi.u8_at(e + 3);
+            unsafe {
+                isa_gsi[irq] = acpi.u32_at(e + 4);
+                isa_flags[irq] = acpi.u16_at(e + 8);
+            }
+        }
+        e += len;
+    }
+    for (k in 0..unsafe { io_count }) {
+        for (i in 0..unsafe { io_inputs[k] }) { io_w(k, 0x10 + 2 * i, 0x10000); }   // masked
+    }
+    return unsafe { io_count } > 0;
+}
+
+pub fn ioapic_count() usize { return unsafe { io_count }; }
+pub fn ioapic_inputs(k: usize) usize { return unsafe { io_inputs[k] }; }
+pub fn isa_input(irq: usize) usize { return unsafe { isa_gsi[irq] }; }
+
+// Input gsi to vector on this CPU, active low and level-triggered or not:
+// whether an IO-APIC has it.
+pub fn route(gsi: usize, vector: u32, low: bool, level: bool) bool {
+    for (k in 0..unsafe { io_count }) {
+        let first = unsafe { io_gsi[k] };
+        if (gsi < first || gsi >= first + unsafe { io_inputs[k] }) { continue; }
+        let i = gsi - first;
+        io_w(k, 0x11 + 2 * i, (unsafe { lapic_id } << 24) as u32);
+        io_w(k, 0x10 + 2 * i, vector | (if (low) 0x2000 as u32 else 0) | (if (level) 0x8000 as u32 else 0));
+        return true;
+    }
+    return false;
+}
+
+// ISA IRQ irq to vector, as the overrides say (ISA's own: high, edge).
+pub fn route_isa(irq: usize, vector: u32) bool {
+    let f = unsafe { isa_flags[irq] };
+    return route(unsafe { isa_gsi[irq] }, vector, (f & 3) == 3, ((f >> 2) & 3) == 3);
+}
+
+// With the IO-APICs taking the pins, LINT0 (the 8259's) masked.
+pub fn lint0_off() { lapic_w(0x350, 0x10000); }

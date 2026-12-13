@@ -30,12 +30,31 @@ var dev_disk: [32]usize;                // the whole disk of a partition, else i
 var dev_bsize: [32]usize;               // its disk's logical block size: 512, 4096, ...
 var dev_name: [256]u8;                  // 8 bytes each
 var dev_name_len: [32]usize;
-var dev_count: usize;
+var dev_count: usize;                   // devices ever made: below it, each LIVE, GONE or FREE
+var dev_state: [32]u8;
+let LIVE: u8 = 0;
+let GONE: u8 = 1;                       // its disk was unplugged: requests fail
+let FREE: u8 = 2;                       // and nothing refers to it: for the next one
 
 var ata_lba48: [4]bool;
 var ata_model: [160]u8;                 // 40 bytes each, padded with spaces
 
 pub fn count() usize { return unsafe { dev_count }; }
+pub fn live(d: usize) bool { return d < unsafe { dev_count } && unsafe { dev_state[d] } == LIVE; }
+pub fn exists(d: usize) bool { return d < unsafe { dev_count } && unsafe { dev_state[d] } != FREE; }
+pub fn gone(d: usize) bool { return d < unsafe { dev_count } && unsafe { dev_state[d] } == GONE; }
+
+// Disk d unplugged: it and its partitions gone, their requests failing.
+pub fn remove_disk(d: usize) {
+    for (k in 0..unsafe { dev_count }) {
+        if (unsafe { dev_disk[k] } == d && unsafe { dev_state[k] } == LIVE) { unsafe { dev_state[k] = GONE; } }
+    }
+}
+
+// A gone device nothing refers to any more: free for the next.
+pub fn release(d: usize) {
+    if (gone(d)) { unsafe { dev_state[d] = FREE; } }
+}
 pub fn size(d: usize) u64 { return unsafe { dev_size[d] }; }
 pub fn driver(d: usize) u8 { return unsafe { dev_driver[d] }; }
 pub fn unit(d: usize) usize { return unsafe { dev_unit[d] }; }
@@ -73,8 +92,15 @@ pub fn model(u: usize, buf: []mut u8) usize {
 // A new device; its index, or MAX_DEVS when there is no room.
 pub fn add(drv: u8, u: usize, first: u64, sectors: u64, disk_of: usize, label: []u8) usize {
     unsafe {
-        let d = dev_count;
+        var d = dev_count;
+        for (k in 0..dev_count) {
+            if (dev_state[k] == FREE) {
+                d = k;
+                break;
+            }
+        }
         if (d == MAX_DEVS) { return MAX_DEVS; }
+        dev_state[d] = LIVE;
         dev_driver[d] = drv;
         dev_unit[d] = u;
         dev_start[d] = first;
@@ -84,7 +110,7 @@ pub fn add(drv: u8, u: usize, first: u64, sectors: u64, disk_of: usize, label: [
         let len = if (label.len() > 8) 8 else label.len();
         for (k in 0..len) { dev_name[8 * d + k] = label[k]; }
         dev_name_len[d] = len;
-        dev_count = d + 1;
+        if (d == dev_count) { dev_count = d + 1; }
         return d;
     }
 }
@@ -209,7 +235,7 @@ fn ata_flush(u: usize) bool {
 // count sectors from sector lba of device d into (write: from) physical
 // memory at pa: whether it worked.
 pub fn io(d: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
-    if (d >= unsafe { dev_count } || lba + count as u64 > size(d)) { return false; }
+    if (!live(d) || lba + count as u64 > size(d)) { return false; }
     let at = start(d) + lba;
     let k = (block_size(d) / 512) as u64;
     if (k == 1) { return blocks(d, at, count, pa, write); }
@@ -272,7 +298,7 @@ fn blocks(d: usize, b: u64, n: usize, pa: usize, write: bool) bool {
 
 // Makes the disk of device d keep what it was given: whether it did.
 pub fn flush(d: usize) bool {
-    if (d >= unsafe { dev_count }) { return false; }
+    if (!live(d)) { return false; }
     if (unsafe { dev_driver[d] } == USB) { return usb.storage_flush(unsafe { dev_unit[d] }); }
     if (unsafe { dev_driver[d] } == SATA) { return ahci.flush(unsafe { dev_unit[d] }); }
     if (unsafe { dev_driver[d] } != ATA) { return true; }

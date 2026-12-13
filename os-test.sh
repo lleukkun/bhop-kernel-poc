@@ -111,4 +111,5 @@ if [ -n "$first" ] && [ "$first" = "$last" ]; then echo "ok    no memory lost: $
 ./os-ext2-test.sh || status=1
 ./os-usb-test.sh || status=1
 ./os-sata-test.sh || status=1
+./os-hotplug-test.py || status=1
 exit $status

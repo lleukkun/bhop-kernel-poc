@@ -64,13 +64,24 @@ var ring_done: [32]bool;                // an event came for it
 var ring_code: [32]usize;               // its completion code
 var ring_left: [32]usize;               // bytes not transferred
 var ring_count: usize;
+var ring_used: [32]bool;
 var cmd_slot: usize;                    // the slot a command completion names
 var ep_ring: [512]u8;                   // [slot * 32 + endpoint (DCI)]: its ring
 
 fn trbs() usize { return mm.PAGE / 16; }
 
+// A ring: one a device that went left, cleared, or a new page.
 fn new_ring() usize {
     unsafe {
+        for (r in 1..ring_count) {
+            if (!ring_used[r]) {
+                mm.zero(ring_pa[r], mm.PAGE);
+                ring_idx[r] = 0;
+                ring_cycle[r] = 1;
+                ring_used[r] = true;
+                return r;
+            }
+        }
         if (ring_count == MAX_RINGS) { return MAX_RINGS; }
         let pa = mm.alloc_page();
         if (pa == 0) { return MAX_RINGS; }
@@ -78,6 +89,7 @@ fn new_ring() usize {
         ring_pa[r] = pa;
         ring_idx[r] = 0;
         ring_cycle[r] = 1;
+        ring_used[r] = true;
         ring_count = r + 1;
         return r;
     }
@@ -111,6 +123,7 @@ var er_pa: usize;
 var er_idx: usize;
 var er_cycle: u32;
 var busy: bool;                         // a request is waiting: tick leaves the events to it
+var port_changes: u64;                  // ports whose status changed: bit p
 
 // Takes the events the controller has written: completions for what waits
 // on them, keyboard reports.
@@ -128,12 +141,16 @@ fn poll() {
                 ring_done[0] = true;
                 ring_code[0] = status >> 24;
                 cmd_slot = control >> 24;
+            } else if (kind == 34) {                        // a port's status changed
+                let p = (m32(t) as usize >> 24) & 0xFF;
+                if (p < 64) { port_changes |= (1 as u64) << p; }
             } else if (kind == 32) {                        // transfer
                 let slot = control >> 24;
                 let dci = (control >> 16) & 31;
                 let r = ep_ring[(slot * 32 + dci) & 511] as usize;
-                if (r != 0 && r == kb_ring_of(slot)) {
-                    keyboard_report(slot, status >> 24);
+                let kb = kb_of(slot);
+                if (r != 0 && kb != MAX_KBD && r == kb_ring[kb]) {
+                    keyboard_report(kb, status >> 24);
                 } else if (r != 0) {
                     ring_done[r] = true;
                     ring_code[r] = status >> 24;
@@ -233,14 +250,16 @@ fn min_u(a: usize, b: usize) usize { return if (a < b) a else b; }
 
 // ---- devices ------------------------------------------------------------------------
 
-let MAX_DEVS: usize = 8;
+pub let MAX_DEVS: usize = 8;
 var d_slot: [8]usize;
 var d_port: [8]usize;
 var d_speed: [8]usize;
 var d_vendor: [8]usize;
 var d_product: [8]usize;
 var d_class: [8]usize;                  // the interface's class << 16 | subclass << 8 | protocol
+var d_unit: [8]usize;                   // a stick's storage unit, else MAX_STORAGE
 var d_count: usize;
+var slot_out: [16]usize;                // physical: each slot's output context
 var input_ctx: usize;                   // physical: the one input context, used for one command at a time
 var buf: usize;                         // physical: a page for descriptors and the like
 
@@ -249,6 +268,7 @@ pub fn vendor(i: usize) usize { return unsafe { d_vendor[i] }; }
 pub fn product(i: usize) usize { return unsafe { d_product[i] }; }
 pub fn class(i: usize) usize { return unsafe { d_class[i] }; }
 pub fn port(i: usize) usize { return unsafe { d_port[i] }; }
+pub fn storage_unit(i: usize) usize { return unsafe { d_unit[i] }; }
 
 fn ctx(k: usize) usize { return unsafe { input_ctx + csz * k }; }   // 0: control, 1: slot, 1 + dci: endpoints
 
@@ -275,10 +295,40 @@ fn endpoint(slot: usize, dci: usize, kind: usize, mps: usize, interval: usize) b
 fn attach(p: usize, speed: usize) usize {
     if (unsafe { d_count } == MAX_DEVS) { return MAX_DEVS; }
     let (code, slot) = command(0, 0, 9 << 10);              // Enable Slot
-    if (!ok(code) || slot == 0 || slot >= unsafe { slots } + 1 || slot >= 16) { return MAX_DEVS; }
+    if (!ok(code) || slot == 0) { return MAX_DEVS; }
+    if (slot >= unsafe { slots } + 1 || slot >= 16) {
+        _ = command(0, 0, (10 << 10) | (slot << 24));
+        return MAX_DEVS;
+    }
     let out = mm.alloc_page();
-    if (out == 0) { return MAX_DEVS; }
+    if (out == 0) {
+        free_slot(slot);
+        return MAX_DEVS;
+    }
+    unsafe { slot_out[slot] = out; }
     set64(unsafe { dcbaa } + 8 * slot, out);
+    let i = attach_slot(p, speed, slot);
+    if (i == MAX_DEVS) { free_slot(slot); }
+    return i;
+}
+
+// Slot's device gone, or never set up: the slot disabled, its rings and
+// its context free again.
+fn free_slot(slot: usize) {
+    _ = command(0, 0, (10 << 10) | (slot << 24));          // Disable Slot
+    unsafe {
+        for (dci in 1..(32 as usize)) {
+            let r = ep_ring[slot * 32 + dci] as usize;
+            if (r != 0) { ring_used[r] = false; }
+            ep_ring[slot * 32 + dci] = 0;
+        }
+        set64(dcbaa + 8 * slot, 0);
+        if (slot_out[slot] != 0) { mm.free_pages(slot_out[slot], 0); }
+        slot_out[slot] = 0;
+    }
+}
+
+fn attach_slot(p: usize, speed: usize, slot: usize) usize {
     // Address it, endpoint 0 with the packet size its speed starts with.
     var mps0: usize = if (speed == 4) 512 else if (speed == 3) 64 else 8;
     clear_input();
@@ -308,6 +358,7 @@ fn attach(p: usize, speed: usize) usize {
         d_vendor[i] = m8(b + 8) | (m8(b + 9) << 8);
         d_product[i] = m8(b + 10) | (m8(b + 11) << 8);
         d_class[i] = 0;
+        d_unit[i] = MAX_STORAGE;
         d_count = i + 1;
     }
     // The configuration: 9 bytes for its length, then all of it.
@@ -386,6 +437,111 @@ fn attach(p: usize, speed: usize) usize {
     if (cls == KEYBOARD) { keyboard_start(i, slot, iface, in_ep); }
     if (cls == STORAGE) { storage_start(i, slot, in_ep, out_ep); }
     return i;
+}
+
+// ---- hotplug -------------------------------------------------------------------------
+
+// A port whose status changed since it was last looked at, or 0.
+pub fn next_change() usize {
+    unsafe {
+        poll();
+        if (port_changes == 0) { return 0; }
+        for (p in 1..min_u(ports + 1, 64)) {
+            if ((port_changes & ((1 as u64) << p)) != 0) {
+                port_changes &= ~((1 as u64) << p);
+                return p;
+            }
+        }
+        port_changes = 0;
+        return 0;
+    }
+}
+
+pub fn changes() bool { return unsafe { present && port_changes != 0 }; }
+
+// The device on port p, or MAX_DEVS.
+pub fn device_on(p: usize) usize {
+    for (i in 0..unsafe { d_count }) {
+        if (unsafe { d_port[i] } == p) { return i; }
+    }
+    return MAX_DEVS;
+}
+
+// Port p as it is now: (whether something is plugged in, whether that
+// was plugged in or out since it was last seen), its change bits cleared.
+pub fn port_status(p: usize) (bool, bool) {
+    if (!unsafe { present } || p == 0 || p > unsafe { ports }) { return (false, false); }
+    let sc = portsc(p);
+    let v = r32(sc) as usize;
+    w32(sc, ((v & 0x0E00C3E0) | (v & 0x00FE0000)) as u32);  // the change bits it has cleared
+    return ((v & 1) != 0, (v & 0x20000) != 0);
+}
+
+// What was plugged into port p: reset if it has to be, and attached. Its
+// device index, or MAX_DEVS.
+pub fn connect(p: usize) usize {
+    unsafe { busy = true; }
+    var i = MAX_DEVS;
+    let sc = portsc(p);
+    var v = r32(sc) as usize;
+    if ((v & 1) != 0 && (v & 2) == 0) {                     // not enabled: reset it (a USB 2 port)
+        w32(sc, ((v & 0x0E00C3E0) | 0x10) as u32);
+        var n: usize = 0;
+        while ((r32(sc) & 0x200000) == 0 && n < 100) {
+            clock.delay_us(1000);
+            n += 1;
+        }
+        clock.delay_us(10000);
+        v = r32(sc) as usize;
+        w32(sc, ((v & 0x0E00C3E0) | 0x00FE0000) as u32);
+    }
+    if ((v & 3) == 3) { i = attach(p, (v >> 10) & 15); }
+    unsafe { busy = false; }
+    return i;
+}
+
+// The device on port p gone: a keyboard's keys let go, a stick's unit
+// marked gone (its requests fail until storage_release), its slot freed.
+// The stick's unit, or MAX_STORAGE.
+pub fn disconnect(p: usize) usize {
+    let i = device_on(p);
+    if (i == MAX_DEVS) { return MAX_STORAGE; }
+    unsafe { busy = true; }
+    let slot = unsafe { d_slot[i] };
+    let u = unsafe { d_unit[i] };
+    let kb = kb_of(slot);
+    if (kb != MAX_KBD) {                                    // its keys let go
+        unsafe {
+            for (bit in 0..(8 as usize)) {
+                if (((kb_last[8 * kb] >> bit) & 1) != 0) { key_event(0xE0 + bit, false); }
+            }
+            for (k in 2..(8 as usize)) {
+                if (kb_last[8 * kb + k] > 3) { key_event(kb_last[8 * kb + k] as usize, false); }
+            }
+            for (k in 0..(8 as usize)) { kb_last[8 * kb + k] = 0; }
+            kb_slot[kb] = 0;
+        }
+    }
+    if (u != MAX_STORAGE) {
+        unsafe {
+            st_state[u] = GONE;
+            st_slot[u] = 0;
+        }
+    }
+    free_slot(slot);
+    unsafe {                                                // the last entry in its place
+        let last = d_count - 1;
+        d_slot[i] = d_slot[last];
+        d_port[i] = d_port[last];
+        d_speed[i] = d_speed[last];
+        d_vendor[i] = d_vendor[last];
+        d_product[i] = d_product[last];
+        d_class[i] = d_class[last];
+        d_unit[i] = d_unit[last];
+        d_count = last;
+        busy = false;
+    }
+    return u;
 }
 
 // ---- the controller -----------------------------------------------------------------
@@ -522,37 +678,54 @@ pub fn tick() {
 let KEYBOARD: usize = 0x030101;         // HID, boot interface, keyboard
 let STORAGE: usize = 0x080650;          // mass storage, SCSI, bulk-only
 
-var kb_slot: usize;
-var kb_dci: usize;
-var kb_ring: usize;
-var kb_last: [8]u8;                     // the last report
+// Keyboards, all typing into the one queue of key events.
+let MAX_KBD: usize = 4;
+var kb_slot: [4]usize;                  // 0: none
+var kb_dci: [4]usize;
+var kb_ring: [4]usize;
+var kb_last: [32]u8;                    // each one's last report
+var kb_page: usize;                     // physical: their reports, 64 bytes apart
 var keys: [64]u16;                      // usage | 0x100 when pressed
 var keys_head: usize;
 var keys_len: usize;
 
-fn kb_ring_of(slot: usize) usize {
-    return unsafe { if (kb_slot != 0 && slot == kb_slot) kb_ring else 0 };
+// The keyboard on slot, or MAX_KBD.
+fn kb_of(slot: usize) usize {
+    for (k in 0..MAX_KBD) {
+        if (slot != 0 && unsafe { kb_slot[k] } == slot) { return k; }
+    }
+    return MAX_KBD;
 }
 
-fn kb_report_pa() usize { return unsafe { buf } + mm.PAGE - 64; }
+fn kb_report_pa(kb: usize) usize { return unsafe { kb_page } + 64 * kb; }
 
 fn keyboard_start(i: usize, slot: usize, iface: usize, dci: usize) {
     _ = i;
-    if (unsafe { kb_slot } != 0) { return; }               // one keyboard
+    var free = MAX_KBD;
+    for (k in 0..MAX_KBD) {
+        if (free == MAX_KBD && unsafe { kb_slot[k] } == 0) { free = k; }
+    }
+    if (free == MAX_KBD) { return; }
+    if (unsafe { kb_page } == 0) {
+        let page = mm.alloc_page();
+        if (page == 0) { return; }
+        unsafe { kb_page = page; }
+    }
     _ = control(slot, 0x21, 0x0B, 0, iface, 0, 0);          // SET_PROTOCOL: boot
     _ = control(slot, 0x21, 0x0A, 0, iface, 0, 0);          // SET_IDLE: a report when something changes
     unsafe {
-        kb_slot = slot;
-        kb_dci = dci;
-        kb_ring = ep_ring[slot * 32 + dci] as usize;
+        kb_slot[free] = slot;
+        kb_dci[free] = dci;
+        kb_ring[free] = ep_ring[slot * 32 + dci] as usize;
+        for (k in 0..(8 as usize)) { kb_last[8 * free + k] = 0; }
     }
-    keyboard_queue();
+    keyboard_queue(free);
 }
 
-fn keyboard_queue() {
+fn keyboard_queue(kb: usize) {
     unsafe {
-        _ = push(kb_ring, kb_report_pa(), 8, (1 << 10) | (1 << 5) | (1 << 2));   // Normal, IOC, ISP
-        ring(kb_slot, kb_dci);
+        _ = push(kb_ring[kb], kb_report_pa(kb), 8, (1 << 10) | (1 << 5) | (1 << 2));   // Normal, IOC, ISP
+        ring(kb_slot[kb], kb_dci[kb]);
     }
 }
 
@@ -572,13 +745,13 @@ fn has(report: []u8, usage: u8) bool {
 }
 
 // A report: the keys pressed and let go since the last, as events.
-fn keyboard_report(slot: usize, code: usize) {
-    _ = slot;
+fn keyboard_report(kb: usize, code: usize) {
     if (ok(code)) {
         var now = [8]u8{};
-        for (k in 0..(8 as usize)) { now[k] = m8(kb_report_pa() + k) as u8; }
+        for (k in 0..(8 as usize)) { now[k] = m8(kb_report_pa(kb) + k) as u8; }
         if (now[2] != 1) {                                  // not "too many keys"
-            let last = unsafe { kb_last };
+            var last = [8]u8{};
+            for (k in 0..(8 as usize)) { last[k] = unsafe { kb_last[8 * kb + k] }; }
             for (bit in 0..(8 as usize)) {
                 let was = (last[0] >> bit) & 1;
                 let pressed = (now[0] >> bit) & 1;
@@ -590,10 +763,10 @@ fn keyboard_report(slot: usize, code: usize) {
             for (k in 2..(8 as usize)) {
                 if (now[k] > 3 && !has(last[..], now[k])) { key_event(now[k] as usize, true); }
             }
-            unsafe { kb_last = now; }
+            for (k in 0..(8 as usize)) { unsafe { kb_last[8 * kb + k] = now[k]; } }
         }
     }
-    keyboard_queue();
+    keyboard_queue(kb);
 }
 
 // The next key event: (its HID usage, whether pressed), or usage 0.
@@ -617,8 +790,23 @@ var st_sectors: [4]u64;                 // in 512-byte sectors
 var st_bsize: [4]usize;                 // its logical block size
 var st_page: [4]usize;                  // physical: the CBW at 0, the CSW at 64, replies at 128
 var st_name: [128]u8;                   // vendor and product, 32 bytes each
-var st_count: usize;
+var st_count: usize;                    // units ever used: below it, each FREE, LIVE or GONE
+var st_state: [4]u8;
 var st_tag: u32;
+let FREE: u8 = 0;
+let LIVE: u8 = 1;
+let GONE: u8 = 2;                       // unplugged: its block devices still about
+
+// A gone unit no longer referred to: free for the next stick.
+pub fn storage_release(u: usize) {
+    if (u < MAX_STORAGE && unsafe { st_state[u] } == GONE) {
+        unsafe {
+            st_state[u] = FREE;
+            if (st_page[u] != 0) { mm.free_pages(st_page[u], 0); }
+            st_page[u] = 0;
+        }
+    }
+}
 
 pub fn storage_count() usize { return unsafe { st_count }; }
 pub fn storage_sectors(u: usize) u64 { return unsafe { st_sectors[u] }; }
@@ -659,9 +847,14 @@ fn scsi(u: usize, cdb: []u8, pa: usize, len: usize, input: bool) bool {
 }
 
 fn storage_start(i: usize, slot: usize, in_ep: usize, out_ep: usize) {
-    _ = i;
-    if (unsafe { st_count } == MAX_STORAGE) { return; }
-    let u = unsafe { st_count };
+    var u = unsafe { st_count };
+    for (k in 0..unsafe { st_count }) {
+        if (unsafe { st_state[k] } == FREE) {
+            u = k;
+            break;
+        }
+    }
+    if (u == MAX_STORAGE) { return; }
     let page = mm.alloc_page();
     if (page == 0) { return; }
     unsafe {
@@ -671,7 +864,10 @@ fn storage_start(i: usize, slot: usize, in_ep: usize, out_ep: usize) {
         st_page[u] = page;
     }
     let reply = page + 128;
-    if (!scsi(u, [6]u8{ 0x12, 0, 0, 0, 36, 0 }[..], reply, 36, true)) { return; }   // INQUIRY
+    if (!scsi(u, [6]u8{ 0x12, 0, 0, 0, 36, 0 }[..], reply, 36, true)) {   // INQUIRY
+        drop_unit(u);
+        return;
+    }
     for (k in 0..(32 as usize)) { unsafe { st_name[32 * u + k] = 32; } }
     for (k in 0..(8 as usize)) { unsafe { st_name[32 * u + k] = m8(reply + 8 + k) as u8; } }
     for (k in 0..(16 as usize)) { unsafe { st_name[32 * u + 9 + k] = m8(reply + 16 + k) as u8; } }
@@ -683,23 +879,44 @@ fn storage_start(i: usize, slot: usize, in_ep: usize, out_ep: usize) {
         }
         clock.delay_us(100000);
     }
-    if (!ready) { return; }
+    if (!ready) {
+        drop_unit(u);
+        return;
+    }
     // READ CAPACITY (10): the last block and the block size, big-endian.
-    if (!scsi(u, [10]u8{ 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 }[..], reply, 8, true)) { return; }
+    if (!scsi(u, [10]u8{ 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 }[..], reply, 8, true)) {
+        drop_unit(u);
+        return;
+    }
     let last = (m8(reply) << 24) | (m8(reply + 1) << 16) | (m8(reply + 2) << 8) | m8(reply + 3);
     let size = (m8(reply + 4) << 24) | (m8(reply + 5) << 16) | (m8(reply + 6) << 8) | m8(reply + 7);
-    if (size < 512 || size > mm.PAGE || (size & (size - 1)) != 0) { return; }   // 512 bytes to a page
+    if (size < 512 || size > mm.PAGE || (size & (size - 1)) != 0) {   // 512 bytes to a page
+        drop_unit(u);
+        return;
+    }
     unsafe {
         st_bsize[u] = size;
         st_sectors[u] = (last as u64 + 1) * (size / 512) as u64;
-        st_count = u + 1;
+        st_state[u] = LIVE;
+        if (u == st_count) { st_count = u + 1; }
+        d_unit[i] = u;
     }
 }
+
+fn drop_unit(u: usize) {
+    unsafe {
+        mm.free_pages(st_page[u], 0);
+        st_page[u] = 0;
+        st_slot[u] = 0;
+    }
+}
+
+pub fn storage_live(u: usize) bool { return u < MAX_STORAGE && unsafe { st_state[u] } == LIVE; }
 
 // count of unit u's blocks from block lba to or from physical memory at
 // pa, 64 KiB at a time: whether it worked.
 pub fn storage_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
-    if (u >= storage_count()) { return false; }
+    if (!storage_live(u)) { return false; }
     unsafe { busy = true; }
     let bs = unsafe { st_bsize[u] };
     var done: usize = 0;
@@ -719,7 +936,7 @@ pub fn storage_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool
 
 // SYNCHRONIZE CACHE (10): whether unit u has what it was given.
 pub fn storage_flush(u: usize) bool {
-    if (u >= storage_count()) { return false; }
+    if (!storage_live(u)) { return false; }
     unsafe { busy = true; }
     let r = scsi(u, [10]u8{ 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 }[..], 0, 0, false);
     unsafe { busy = false; }

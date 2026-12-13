@@ -26,6 +26,8 @@ import "ext2";
 import "pages";
 import "clock";
 import "pci";
+import "acpi";
+import "apic";
 import "usb";
 import "ahci";
 
@@ -38,6 +40,7 @@ extern fn read_cr3() usize;
 extern fn write_cr3(root: usize);
 extern fn wrmsr(msr: u32, value: u64);
 extern fn rdmsr(msr: u32) u64;
+extern fn kernel_task_address() usize;
 extern fn ltr(selector: u16);
 extern fn lidt(base: usize, limit: u16);
 extern fn cpu_relax();
@@ -1856,6 +1859,7 @@ var t_fs: [32]u64;              // its thread pointer
 var t_chan: [32]usize;          // what it waits for, if blocked
 var t_iowait: [32]bool;         // blocked for its disk: keeps the kernel lock
 var t_relock: [32]bool;         // gave the kernel lock up to block: takes it back
+var t_kernel: [32]bool;         // a kernel task: no program, no signals
 var t_deadline: [32]u64;        // and until when (nanos), or 0
 var t_status: [32]i64;          // a process's status, at its first thread, once ended
 var t_pending: [32]u64;         // the signals sent to it that will end it
@@ -1901,6 +1905,7 @@ fn new_task() usize {
             t_deadline[k] = 0;
             t_status[k] = 0;
             t_fs[k] = 0;
+            t_kernel[k] = false;
             t_state[k] = DEAD;          // claimed: freed again if it never starts
             return k;
         }
@@ -2719,7 +2724,7 @@ fn sys_kill(pid_in: usize, signal: usize) i64 {
     var exists = false;
     for (k in (1 as usize)..MAX_TASKS) {
         let st = unsafe { t_state[k] };
-        if (st == FREE || st == DEAD) { continue; }
+        if (st == FREE || st == DEAD || unsafe { t_kernel[k] }) { continue; }
         let p = proc_of(k);
         let hit = if (pid > 0) p.tgid as i64 == pid
                   else if (pid == 0) p.pgid == unsafe { cur.pgid }
@@ -3327,7 +3332,7 @@ fn interrupt(vector: u64, from_user: bool) {
     }
     if (vector == 33) {
         keyboard_interrupt();
-        unsafe { outb(0x20, 0x20); }
+        pin_eoi();
         poll_keys();
         return;
     }
@@ -3343,13 +3348,16 @@ fn interrupt(vector: u64, from_user: bool) {
     ext2.set_now(wall_seconds() as u32);
     unsafe {
         ticks += 1;
-        outb(0x20, 0x20);
+        pin_eoi();
         let now = nanos();
         for (k in 0..MAX_TASKS) {
             if (t_state[k] == BLOCKED && t_deadline[k] != 0 && now >= t_deadline[k]) { t_state[k] = READY; }
         }
     }
-    if (!unsafe { usb_irq }) { usb_keys(); }
+    if (!unsafe { usb_irq }) {
+        usb_keys();
+        if (usb.changes()) { wake(CH_HOTPLUG); }
+    }
     poll_keys();
     _ = from_user;
 }
@@ -5001,11 +5009,10 @@ fn sys_fstatfs(fd: usize, buf: usize) i64 {
 
 // ---- mounts --------------------------------------------------------------------------
 
-// What is mounted where: ext2's mount m on directory node mnt_node[m],
-// from the device of node mnt_dev[m].
+// What is mounted where: ext2's mount m on directory node mnt_node[m]
+// (from block device ext2.device(m)).
 var mnt_used: [4]bool;
 var mnt_node: [4]usize;
-var mnt_dev: [4]usize;
 var proc_mounts: usize;
 var proc_filesystems: usize;
 
@@ -5036,7 +5043,6 @@ fn sys_mount(source: usize, target: usize, fstype: usize, flags: usize) i64 {
     unsafe {
         mnt_used[m] = true;
         mnt_node[m] = tn;
-        mnt_dev[m] = s as usize;
         node_fs[tn] = (m + 1) as u8;
         node_ino[tn] = ext2.ROOT;
     }
@@ -5100,9 +5106,15 @@ fn proc_text(n: usize) {
         }
         for (m in 0..ext2.MAX_MOUNTS) {
             if (!unsafe { mnt_used[m] }) { continue; }
-            let (d, mp) = unsafe { (mnt_dev[m], mnt_node[m]) };
-            for (k in 0..unsafe { node_len[d] }) {
-                text[len] = unsafe { node_path[PATH_MAX * d + k] };
+            let mp = unsafe { mnt_node[m] };
+            for (c in "/dev/".bytes()) {                    // the device's own name: its node may be gone
+                text[len] = c;
+                len += 1;
+            }
+            var name = [8]u8{};
+            let n = blk.name(ext2.device(m), mut name[..]);
+            for (k in 0..n) {
+                text[len] = name[k];
                 len += 1;
             }
             text[len] = 32;
@@ -5205,42 +5217,58 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
 // The disks blk finds, and their partitions, as /dev/hda, /dev/hda1, ...
 // ---- device interrupts --------------------------------------------------------------
 
-// The local APIC, which takes devices' MSIs: enabled, with the 8259's
-// interrupts still coming through LINT0 as external ones (virtual wire).
-// This, the MSI address and the end of an interrupt are all that is x86
-// here; an arm64 kernel would have its GIC's (ITS) instead.
+// The local APIC takes devices' MSIs and the IO-APIC the timer's and the
+// keyboard's pins, both set up by apic/ from ACPI's tables; without an
+// IO-APIC (or with noioapic) the 8259 keeps the pins and comes through the
+// local APIC's LINT0, and without a local APIC the drivers poll. apic/ is
+// the x86 part; an arm64 kernel would have its GIC's instead.
 let IRQ_USB: u64 = 48;
 let IRQ_SATA: u64 = 49;
 let SPURIOUS: u64 = 63;
-var lapic: usize;
-var lapic_id: usize;
+var ioapic: bool;                       // the IO-APIC has the timer and the keyboard
+var no_ioapic: bool;                    // the noioapic option
 var usb_irq: bool;
 var sata_irq: bool;
 var irq_count: [2]u64;                  // interrupts taken: USB, SATA
 
-fn lapic_r(off: usize) u32 { return unsafe { volatile_load(int_to_ptr[u32](lapic + off)) }; }
-fn lapic_w(off: usize, v: u32) { unsafe { volatile_store(int_to_ptr[u32](lapic + off), v); } }
-
 fn apic_init() {
-    let msr = unsafe { rdmsr(0x1B) };                       // IA32_APIC_BASE
-    let base = (msr & 0xFFFFF000) as usize;
-    let at = mm.map_device(base, mm.PAGE);
-    if (at == 0) { return; }
-    unsafe {
-        wrmsr(0x1B, msr | 0x800);                           // globally enabled
-        lapic = at;
+    if (!apic.init(SPURIOUS as u32)) {
+        say("interrupts: 8259, no local APIC\n");
+        return;
     }
-    lapic_w(0x350, 0x700);                                  // LINT0: ExtINT, the 8259
-    lapic_w(0x360, 0x400);                                  // LINT1: NMI
-    lapic_w(0x80, 0);                                       // TPR: everything
-    lapic_w(0xF0, 0x100 | SPURIOUS as u32);                 // software enabled
-    unsafe { lapic_id = (lapic_r(0x20) >> 24) as usize; }
+    if (unsafe { no_ioapic } || !acpi.init(acpi.find_rsdp()) || !apic.ioapic_init()
+        || !apic.route_isa(0, 32) || !apic.route_isa(1, 33)) {
+        say("interrupts: 8259 through the local APIC\n");
+        return;
+    }
+    unsafe {
+        outb(0x21, 0xFF);                                   // the 8259 masked: the IO-APIC has its pins
+        outb(0xA1, 0xFF);
+        ioapic = true;
+    }
+    apic.lint0_off();
+    say("interrupts: IO-APIC, ");
+    say_u64(apic.ioapic_inputs(0) as u64);
+    say(" inputs; the timer on ");
+    say_u64(apic.isa_input(0) as u64);
+    say(", the keyboard on ");
+    say_u64(apic.isa_input(1) as u64);
+    say("\n");
+}
+
+// The end of the timer's or the keyboard's interrupt, to whichever sent it.
+fn pin_eoi() {
+    if (unsafe { ioapic }) {
+        apic.eoi();
+    } else {
+        unsafe { outb(0x20, 0x20); }
+    }
 }
 
 // MSI for PCI device i, to vector on this CPU: whether it has one.
 fn msi(i: usize, vector: u64) bool {
-    if (unsafe { lapic } == 0) { return false; }
-    return pci.enable_msi(i, 0xFEE00000 | (unsafe { lapic_id } << 12), vector as u32);
+    if (!apic.present()) { return false; }
+    return pci.enable_msi(i, apic.msi_address(), vector as u32);
 }
 
 fn device_interrupt(vector: u64) {
@@ -5249,34 +5277,27 @@ fn device_interrupt(vector: u64) {
         unsafe { irq_count[0] += 1; }
         usb.interrupt();
         usb_keys();
+        if (usb.changes()) { wake(CH_HOTPLUG); }
     }
     if (vector == IRQ_SATA) {
         unsafe { irq_count[1] += 1; }
         ahci.interrupt();
     }
     wake(CH_DISK);
-    lapic_w(0xB0, 0);                                       // end of interrupt
+    apic.eoi();
 }
 
 fn disks_init() {
     blk.init();
+    for (d in 0..blk.count()) { blk_node(d); }                // the IDE disks
     pci.init();
-    var sd: u8 = 0;                                         // sda, sdb, ...: SATA disks, then USB sticks
     if (ahci.init()) {
         let i = pci.find(0x010601, 0);
         if (msi(i, IRQ_SATA)) {
             ahci.enable_interrupts();
             unsafe { sata_irq = true; }
         }
-        for (u in 0..ahci.count()) {
-            var label = [3]u8{ 115, 100, 97 + sd };
-            sd += 1;
-            let d = blk.add(blk.SATA, u, 0, ahci.sectors(u), blk.MAX_DEVS, label[..]);
-            if (d != blk.MAX_DEVS) {
-                blk.set_block_size(d, ahci.block_size(u));
-                blk.find_partitions(d);
-            }
-        }
+        for (u in 0..ahci.count()) { add_disk(blk.SATA, u, ahci.sectors(u), ahci.block_size(u)); }
     }
     let x = pci.find(0x0C0330, 0);
     if (x != pci.MAX && msi(x, IRQ_USB)) {                  // before init: the devices are found by interrupts too
@@ -5284,30 +5305,170 @@ fn disks_init() {
         unsafe { usb_irq = true; }
     }
     if (usb.init()) {
-        for (i in 0..usb.count()) {
-            say("usb: port ");
-            say_u64(usb.port(i) as u64);
-            say(", ");
-            say_hex4(usb.vendor(i));
-            say(":");
-            say_hex4(usb.product(i));
-            say(match (usb.class(i)) {
-                0x030101 => ", a keyboard\n",
-                0x080650 => ", storage\n",
-                _ => "\n",
-            });
+        for (i in 0..usb.count()) { usb_device(i); }
+        hotplug_start();
+    }
+}
+
+// Whole disk number u of driver drv, sdX with the first letter no device
+// has (an unplugged stick's partition, still mounted, keeps its own), and
+// its partitions: in blk, and in /dev.
+fn add_disk(drv: u8, u: usize, sectors: u64, bsize: usize) {
+    var letter: u8 = 97;
+    var taken = true;
+    while (taken && letter < 123) {
+        taken = false;
+        for (d in 0..blk.count()) {
+            var name = [8]u8{};
+            let n = blk.name(d, mut name[..]);
+            if (blk.exists(d) && n >= 3 && name[0] == 115 && name[1] == 100 && name[2] == letter) { taken = true; }
         }
-        for (u in 0..usb.storage_count()) {
-            var label = [3]u8{ 115, 100, 97 + sd };
-            sd += 1;
-            let d = blk.add(blk.USB, u, 0, usb.storage_sectors(u), blk.MAX_DEVS, label[..]);
-            if (d != blk.MAX_DEVS) {
-                blk.set_block_size(d, usb.storage_block_size(u));
-                blk.find_partitions(d);
-            }
+        if (taken) { letter += 1; }
+    }
+    var label = [3]u8{ 115, 100, letter };
+    let d = blk.add(drv, u, 0, sectors, blk.MAX_DEVS, label[..]);
+    if (d == blk.MAX_DEVS) { return; }
+    blk.set_block_size(d, bsize);
+    blk.find_partitions(d);
+    blk_node(d);
+    for (k in 0..blk.count()) {
+        if (k != d && blk.live(k) && blk.disk(k) == d) { blk_node(k); }
+    }
+}
+
+// What USB device i is; a stick's disk added.
+fn usb_device(i: usize) {
+    say("usb: port ");
+    say_u64(usb.port(i) as u64);
+    say(", ");
+    say_hex4(usb.vendor(i));
+    say(":");
+    say_hex4(usb.product(i));
+    say(match (usb.class(i)) {
+        0x030101 => ", a keyboard\n",
+        0x080650 => ", storage\n",
+        _ => "\n",
+    });
+    let u = usb.storage_unit(i);
+    if (usb.storage_live(u)) { add_disk(blk.USB, u, usb.storage_sectors(u), usb.storage_block_size(u)); }
+}
+
+// ---- USB hotplug ---------------------------------------------------------------------
+
+// A kernel task attaches what is plugged in and takes away what is
+// pulled out: woken by the controller's port change events, as attaching
+// waits for the device. A stick pulled out takes its disk and partitions
+// with it: their requests fail, their /dev nodes go, and once no mount
+// and no open file refers to them their numbers (and the stick's unit,
+// and its sdX) are free for the next.
+let CH_HOTPLUG: usize = 7;
+
+fn hotplug_start() {
+    let k = new_task();
+    if (k == NONE) { return; }
+    unsafe {
+        let sp = mm.DIRECT + t_kstack[k] + KSTACK_SIZE - 64 - 56;   // + 56: 16-byte aligned
+        for (i in (0 as usize)..6) { *int_to_ptr[u64](sp + 8 * i) = 0; }
+        *int_to_ptr[usize](sp + 48) = kernel_task_address();
+        t_rsp[k] = sp;
+        var p = new_proc();
+        p.pid = 0xFFFFFFFE;                                 // no program's: nothing signals or waits for it
+        p.tgid = 0xFFFFFFFE;
+        p.pgid = 0xFFFFFFFE;
+        p.sid = 0xFFFFFFFE;
+        for (c in "usb".bytes()) {
+            p.name[p.name_len] = c;
+            p.name_len += 1;
+        }
+        t_proc[k] = p;
+        t_kernel[k] = true;
+        t_state[k] = READY;
+    }
+}
+
+@export("kernel_task")
+fn kernel_task() {
+    lock_take();
+    while (true) {
+        hotplug();
+        let until = if (devices_held()) nanos() + 1000000000 else 0;   // until they are let go
+        if (!usb.changes()) { _ = block_until(CH_HOTPLUG, until); }
+    }
+}
+
+fn hotplug() {
+    reap_devices();                                         // a stick unmounted since: its sdX free
+    while (true) {
+        let p = usb.next_change();
+        if (p == 0) { break; }
+        let (plugged, changed) = usb.port_status(p);
+        if (usb.device_on(p) != usb.MAX_DEVS && (changed || !plugged)) { unplug(p); }
+        if (plugged && usb.device_on(p) == usb.MAX_DEVS) {
+            let i = usb.connect(p);
+            if (i != usb.MAX_DEVS) { usb_device(i); }
         }
     }
-    for (d in 0..blk.count()) { blk_node(d); }
+    reap_devices();
+}
+
+fn unplug(p: usize) {
+    let u = usb.disconnect(p);
+    say("usb: port ");
+    say_u64(p as u64);
+    say(" unplugged\n");
+    if (u == usb.MAX_STORAGE) { return; }
+    for (d in 0..blk.count()) {
+        if (blk.live(d) && blk.disk(d) == d && blk.driver(d) == blk.USB && blk.unit(d) == u) { blk.remove_disk(d); }
+    }
+    for (d in 0..blk.count()) {
+        if (!blk.gone(d)) { continue; }
+        let n = blk_node_of(d);
+        if (n != NONE && !unsafe { node_gone[n] }) {
+            var name = [8]u8{};
+            let len = blk.name(d, mut name[..]);
+            write_bytes(name[..len], KERNEL);
+            say(": gone\n");
+            remove_node(n);
+        }
+    }
+}
+
+// Device d's node in /dev, even taken out of it but still open, or NONE.
+fn blk_node_of(d: usize) usize {
+    for (k in 0..unsafe { node_count }) {
+        if (unsafe { node_kind[k] } == BLK && unsafe { node_start[k] } == d) { return k; }
+    }
+    return NONE;
+}
+
+fn mounted_from(d: usize) bool {
+    for (m in 0..ext2.MAX_MOUNTS) {
+        if (unsafe { mnt_used[m] } && ext2.device(m) == d) { return true; }
+    }
+    return false;
+}
+
+// Whether a gone device is still mounted or open.
+fn devices_held() bool {
+    for (d in 0..blk.count()) {
+        if (blk.gone(d)) { return true; }
+    }
+    return false;
+}
+
+// Gone devices nothing refers to any more freed, and then the units of
+// sticks none of whose devices are left.
+fn reap_devices() {
+    for (d in 0..blk.count()) {
+        if (blk.gone(d) && blk_node_of(d) == NONE && !mounted_from(d)) { blk.release(d); }
+    }
+    for (u in 0..usb.MAX_STORAGE) {
+        var held = false;
+        for (d in 0..blk.count()) {
+            if (blk.exists(d) && blk.driver(d) == blk.USB && blk.unit(d) == u) { held = true; }
+        }
+        if (!held) { usb.storage_release(u); }
+    }
 }
 
 // The block devices, their sizes, and for SATA disks their command queue;
@@ -5319,12 +5480,14 @@ fn say_disks() {
     if (unsafe { sata_irq }) { say_u64(unsafe { irq_count[1] }); } else { say("none, polled"); }
     say("\n");
     for (d in 0..blk.count()) {
+        if (!blk.exists(d)) { continue; }
         var name = [8]u8{};
         let n = blk.name(d, mut name[..]);
         write_bytes(name[..n], KERNEL);
         say(": ");
         say_u64(blk.size(d) / 2048);
         say(" MiB");
+        if (blk.gone(d)) { say(", unplugged, still held"); }
         if (blk.disk(d) == d && blk.driver(d) == blk.SATA) {
             say(", NCQ depth ");
             say_u64(ahci.queue_depth(blk.unit(d)) as u64);
@@ -6312,6 +6475,9 @@ fn kernel_options(info_phys: usize) {
                 var n: usize = 0;
                 while (*int_to_ptr[u8](line + i + 7 + n) > 32) { n += 1; }
                 if (!set_keymap(raw_slice(int_to_ptr[u8](line + i + 7), n))) { say("unknown keymap\n"); }
+            }
+            if (same(raw_slice(int_to_ptr[u8](line + i), 8), "noioapic") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
+                no_ioapic = true;
             }
             if (same(raw_slice(int_to_ptr[u8](line + i), 5), "init=") && (i == 0 || *int_to_ptr[u8](line + i - 1) == 32)) {
                 init_len = 0;

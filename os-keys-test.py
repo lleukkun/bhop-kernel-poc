@@ -66,12 +66,12 @@ def modules():
 USB = ['-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0']
 
 
-def run(keys, want, label, extra=()):
+def run(keys, want, label, extra=(), options=''):
     with tempfile.TemporaryDirectory() as tmp:
         sock = os.path.join(tmp, 'monitor')
         serial = os.path.join(tmp, 'serial')
         cmd = ['qemu-system-x86_64', '-accel', 'kvm', '-accel', 'tcg', '-cpu', 'max', '-m', '512',
-               '-kernel', 'build/os.bin', '-initrd', modules(), '-append', 'keymap=fi',
+               '-kernel', 'build/os.bin', '-initrd', modules(), '-append', 'keymap=fi' + options,
                '-serial', 'file:' + serial, '-display', 'none', '-no-reboot',
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04',
                '-monitor', f'unix:{sock},server,nowait', *extra]
@@ -113,7 +113,8 @@ def run(keys, want, label, extra=()):
 
 
 def main():
-    status = run(KEYS, WANT, 'keyboard')
+    status = run(KEYS, ['interrupts: IO-APIC'] + WANT, 'keyboard')
+    status |= run(KEYS, ['interrupts: 8259'] + WANT, 'keyboard, 8259', options=' noioapic')
     if os.path.exists(os.path.join(HERE, 'build/root/bin/zsh')):
         status |= run(ZSH_KEYS, ZSH_WANT, 'zsh')
     status |= run(KEYS, ['a keyboard'] + WANT, 'usb keyboard', USB)

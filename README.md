@@ -207,10 +207,17 @@ and `debugfs`.
 
 ### Interrupts and waiting for disks
 
+`apic/` enables the local APIC and, from ACPI's MADT (`acpi/` finds the
+tables), the IO-APIC, which then takes the timer's and the PS/2
+keyboard's pins instead of the 8259 (masked): ISA IRQ 0 is input 2 on
+QEMU's PC, as the MADT's override says. Without an IO-APIC, or with the
+kernel option `noioapic` (`KARGS=noioapic ./os-run.sh`), the 8259 keeps
+them and comes through the local APIC (virtual wire). `apic/` is the x86
+part; an arm64 kernel would have its GIC's distributor and ITS instead.
+
 The xHCI and AHCI controllers interrupt by MSI (or MSI-X), which
 `pci.enable_msi` sets up with an address and data the kernel gives it:
-here the local APIC's, which is enabled with the 8259's timer and
-keyboard still coming through it (virtual wire). A request to a disk
+here the local APIC's. A request to a disk
 sleeps, `io_sleep`, until its interrupt wakes it, and other tasks run
 meanwhile; without MSI the drivers poll. The USB keyboard's reports come
 by interrupt too. The kernel monitor's `disks` counts the interrupts.
@@ -246,10 +253,10 @@ memory regions; `mm.map_device` maps a device's registers, uncached, where
 the direct map would have them. `usb/` drives an xHCI controller: it is
 reset, given its command ring, event ring and device contexts, and the
 devices on its ports are reset, addressed, their descriptors read, and
-configured, all by polling (the timer takes the events when nothing
-waits for them). Two kinds of device are driven:
+configured. Its events come by interrupt (by the timer without MSI).
+Two kinds of device are driven:
 
-- keyboards, in the HID boot protocol: their reports become key presses
+- keyboards (up to four), in the HID boot protocol: their reports become key presses
   and releases, which go through the PS/2 keyboard's scancodes and so its
   keymaps (`keymap=fi`, AltGr, dead keys and all);
 - mass storage (USB sticks), bulk-only transport with SCSI commands
@@ -262,6 +269,16 @@ waits for them). Two kinds of device are driven:
   what isn't on whole blocks (ext2's superblock, file systems of 1 KiB
   blocks). The AHCI driver takes a disk's sector size from IDENTIFY as
   well, but QEMU's SATA disks have only 512-byte sectors to try it on.
+
+Devices can be plugged in and pulled out as it runs: the controller's
+port change events wake a kernel task (`usb`), which attaches what was
+plugged in (a stick gets the first `sdX` free, its partitions read and
+its nodes made in `/dev`) and takes away what was pulled out. A stick's
+disk and partitions go from `/dev` and their requests fail with EIO, a
+file system mounted from it included, until `umount` lets it go; once
+nothing refers to them their numbers and name are free for the next.
+`os-hotplug-test.py` plugs sticks and a keyboard in and out through
+QEMU's monitor (`device_add`, `device_del`).
 
 `USB=1 ./os-run.sh` adds QEMU's xHCI controller and USB keyboard,
 `USBDISK=FILE` a USB stick, `USBBS=4096` with 4 KiB sectors. `os-usb-test.sh` copies megabytes to a stick
@@ -290,6 +307,7 @@ KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
 ./os-ext2-test.sh                  # disks and ext2, checked with e2fsck
 ./os-usb-test.sh                   # a USB stick, checked with e2fsck
 ./os-sata-test.sh                  # a SATA disk: files, raw dd, NCQ
+./os-hotplug-test.py               # USB sticks and a keyboard plugged in and out
 SATA=disk.img ./os-run.sh          # disk.img on an AHCI controller, as /dev/sda
 USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
 DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
@@ -405,7 +423,8 @@ since QEMU loads only 32-bit ELF.
 | `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks, MBR and GPT partitions) and the ext2 file system on them |
-| `pci/pci.bhop`, `ahci/ahci.bhop`, `usb/usb.bhop`, `clock/clock.bhop` | the PCI bus; SATA (AHCI, DMA, NCQ); USB (xHCI, keyboards, sticks); the time since boot, for drivers' delays |
+| `pci/pci.bhop`, `ahci/ahci.bhop`, `usb/usb.bhop`, `clock/clock.bhop` | the PCI bus and MSI; SATA (AHCI, DMA, NCQ); USB (xHCI, keyboards, sticks, hotplug); the time since boot, for drivers' delays |
+| `acpi/acpi.bhop`, `apic/apic.bhop` | ACPI's tables; the local APIC and IO-APICs (x86) |
 | `pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |
 | `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
 | `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-ext2-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |

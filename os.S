@@ -55,7 +55,7 @@ kernel_end:     mov $_bss_end_phys, %eax; ret        /* physical */
  * program's own registers and FPU state are on its stack already
  * (syscall_entry, isr_common). A new task's stack is made to return to
  * syscall_return, with the frame of the program to start above. */
-    .global switch_stack, set_kernel_stack, syscall_return_address, idle_wait
+    .global switch_stack, set_kernel_stack, syscall_return_address, idle_wait, kernel_task_address
 switch_stack:
     push %rbx
     push %rbp
@@ -79,6 +79,14 @@ set_kernel_stack:                      /* the stack for syscall and, as RSP0, fo
     ret
 
 syscall_return_address: lea syscall_return(%rip), %rax; ret
+
+/* A kernel task starts here, from switch_stack's ret, its stack 16-byte
+ * aligned: kernel_task (os.bhop) runs and never returns. */
+kernel_task_address: lea kernel_task_start(%rip), %rax; ret
+kernel_task_start:
+    call kernel_task
+1:  hlt
+    jmp 1b
 
 idle_wait:                             /* until an interrupt: sti's shadow keeps it from slipping in before hlt */
     sti
