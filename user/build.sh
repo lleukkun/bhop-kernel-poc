@@ -9,8 +9,8 @@
 #   looks first);
 # - with $BHOPC set, BunnyHopper programs, built as usual (they link glibc
 #   dynamically): /bin/sh (bsh.bhop, the shell), /bin/bhello and
-#   /bin/fbbunny (../fbbunny.bhop, which shares the renderer with the
-#   kernel demo) and /bin/wlbunny (../wlbunny.bhop: the same, in a Wayland
+#   /bin/fbbunny (../src/fbbunny.bhop, which shares the renderer with the
+#   kernel demo) and /bin/wlbunny (../src/wlbunny.bhop: the same, in a Wayland
 #   window);
 # - /bin/zsh: this machine's zsh, with the libraries it needs beyond libc
 #   (libcap, libtinfo), the modules it loads (zle, completion, ...), the
@@ -41,8 +41,8 @@ if [ -n "${BHOPC:-}" ]; then
     "$BHOPC" build --opt=3 -o "$root/bin/sh" bsh.bhop
     "$BHOPC" build --opt=3 -o "$root/bin/bhello" bhello.bhop
     "$BHOPC" build --opt=3 -o "$root/bin/capture" capture.bhop
-    (cd .. && "$BHOPC" build --opt=3 -o build/root/bin/fbbunny fbbunny.bhop)
-    (cd .. && "$BHOPC" build --opt=3 -o build/root/bin/wlbunny wlbunny.bhop)
+    (cd .. && "$BHOPC" build --opt=3 -o build/root/bin/fbbunny src/fbbunny.bhop)
+    (cd .. && "$BHOPC" build --opt=3 -o build/root/bin/wlbunny src/wlbunny.bhop)
 fi
 zsh=$(command -v zsh || true)
 if [ -n "$zsh" ]; then

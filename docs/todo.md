@@ -2,8 +2,8 @@
 
 ## Split `os.bhop`
 
-The tree is organized (`arch/x86/`, `kernel/`, `drivers/`, `demos/`,
-`tests/`, `tools/`); `os.bhop` itself, at about 12 000 lines, is still one
+The tree is organized (`src/` with `arch/x86/`, `kernel/`, `drivers/`
+and `demos/` in it, and `tests/`, `tools/`); `src/os.bhop` itself, at about 12 000 lines, is still one
 module: the console and terminal, processes and signals, files and
 `/proc`/`/sys`, sockets and netlink, DRM and evdev, sound, the splash
 screen. Splitting it is more than moving text: imports must not form
@@ -17,4 +17,4 @@ sockets, DRM, evdev, `/dev/dsp`), each given its operations rather than
 called by name; the system call table on top.
 
 The x86-only code still in `os.bhop` (the PIT, the i8042 keyboard and
-mouse, CMOS, port I/O) belongs under `arch/x86/` too.
+mouse, CMOS, port I/O) belongs under `src/arch/x86/` too.

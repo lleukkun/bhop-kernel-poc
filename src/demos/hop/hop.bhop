@@ -5,7 +5,7 @@
 // with a period of LOOP seconds, one lap of 16 hops.
 //
 // Pure computation: bunny.bhop shows it in mode 13h from the kernel,
-// user/fbbunny.bhop from a Linux program through /dev/fb0.
+// fbbunny.bhop from a Linux program through /dev/fb0.
 
 import "std/math";
 import "demos/gfx";

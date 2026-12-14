@@ -27,8 +27,8 @@ sleep 4
 type_in 'mkdir -p /opt/toolchain /tmp/out && mount -t ext2 -o ro /dev/hda /opt/toolchain && mount -t ext2 /dev/hdb /tmp/out && echo mounted both'
 type_in 'cd /tmp && bhopc build /opt/toolchain/hello.bhop -o hello && ./hello'
 type_in 'ls -d ~/.cache/bhopc/bundle-* | wc -l'
-type_in 'cd /opt/toolchain/src/user && bhopc build --opt=3 -o /tmp/bsh bsh.bhop && /tmp/bsh -c "echo bsh built here says hi" < /dev/null'
-type_in "mkdir -p $work && cp -r /opt/toolchain/src $work/src && $build > /tmp/build.log 2>&1 && cp build/os.bin /tmp/out/; echo \"kernel: \$?\"" 15
+type_in 'cd /opt/toolchain/bunnyhopper/user && bhopc build --opt=3 -o /tmp/bsh bsh.bhop && /tmp/bsh -c "echo bsh built here says hi" < /dev/null'
+type_in "mkdir -p $work && cp -r /opt/toolchain/bunnyhopper $work/src && $build > /tmp/build.log 2>&1 && cp build/os.bin /tmp/out/; echo \"kernel: \$?\"" 15
 type_in 'cd /; umount /tmp/out; echo unmounted'
 type_in 'exit'
 } | DISK=build/toolchain.img DISK2="$work/out.img" MEM=3G INIT=/bin/zsh NIC=none timeout 90 ./os-run.sh 2>&1 |
@@ -45,7 +45,7 @@ check 'kernel: 0'
 check 'unmounted'
 # The kernel built on the OS, and the same build here.
 debugfs -R "dump /os.bin $work/os-os.bin" "$work/out.img" 2>/dev/null
-cp -r build/toolchain-tree/src "$work/src"
+cp -r build/toolchain-tree/bunnyhopper "$work/src"
 # The disk's bhopc here too (a bhopc in its source tree reads the library
 # from there, not from what it carries, and records those paths).
 (cd "$work/src" && XDG_CACHE_HOME="$work/cache" BHOPC="$top/build/toolchain-tree/bin/bhopc" KERNEL=os ./build.sh) > "$work/host-build.log" 2>&1

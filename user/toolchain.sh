@@ -14,16 +14,16 @@
 #   itself, finds them on the disk;
 # - what else the kernel's build.sh runs: cc1, gcc's C compiler (and its
 #   own headers), for shims.c, as for the .S files, and objcopy;
-# - src/: this project's sources (git's copy) that build the kernel and
-#   the BunnyHopper programs, and hello.bhop.
+# - bunnyhopper/: this project's tree (git's copy) as far as it builds
+#   the kernel and the BunnyHopper programs, and hello.bhop.
 # The programs bhopc builds link to the boot tree's glibc (build.sh copies
 # it from this machine, like these).
 #
 # On the OS (DISK2=build/toolchain.img ./os-run.sh, INIT=/bin/zsh):
 #   mount -t ext2 -o ro /dev/hdb /opt/toolchain
 #   cd /tmp && bhopc build /opt/toolchain/hello.bhop -o hello && ./hello
-#   cd /opt/toolchain/src && bhopc build -o /tmp/wlbunny wlbunny.bhop
-#   cp -r /opt/toolchain/src /tmp/src && cd /tmp/src && KERNEL=os ash ./build.sh
+#   cd /opt/toolchain/bunnyhopper/src && bhopc build -o /tmp/wlbunny wlbunny.bhop
+#   cp -r /opt/toolchain/bunnyhopper /tmp/b && cd /tmp/b && KERNEL=os ash ./build.sh
 # /etc/zsh/zshrc puts /opt/toolchain/bin on PATH, and /bin/desktop mounts
 # hdb there when it holds the toolchain (os-desktop.sh gives it as DISK2).
 set -eu
@@ -84,13 +84,12 @@ OUTPUT_FORMAT(elf64-x86-64)
 GROUP ( /lib/$triple/libm.so.6  AS_NEEDED ( /opt/toolchain/lib/$triple/libmvec.so.1 ) )
 EOF
 
-# This project's sources, as they are in git (and what isn't in it yet,
-# but not what git ignores), to build on the OS: the kernel (build.sh,
-# os.bhop and its modules, arch/x86, the logo and tools/png2bgra.bhop),
-# the shell, the demos.
-mkdir -p "$tree/src"
-git -C .. ls-files -z --cached --others --exclude-standard '*.bhop' 'pkg/*' 'arch/*' build.sh assets/oslogo.png |
-    (cd .. && xargs -0 cp --parents -t "user/$tree/src")
+# This project's tree, as it is in git (and what isn't in it yet, but not
+# what git ignores), as far as it builds on the OS: the kernel (build.sh,
+# src/, the logo and tools/png2bgra.bhop) and the shell (user/bsh.bhop).
+mkdir -p "$tree/bunnyhopper"
+git -C .. ls-files -z --cached --others --exclude-standard src build.sh assets/oslogo.png '*.bhop' |
+    (cd .. && xargs -0 cp --parents -t "user/$tree/bunnyhopper")
 # A first program, to try.
 cat > "$tree/hello.bhop" <<'EOF'
 import "std/io";
