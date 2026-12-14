@@ -24,7 +24,9 @@ A layout to move to:
 - `tools/`: build helpers like `assets/png2bgra.py` and
   `assets/pngscale.py`.
 
-To find out first: how `bhopc` resolves `import "mm"` (beside the root
-file, today), and whether it takes a path (`import "drivers/ahci"`) or a
-search path, so that the moves don't need a module renamed. `build.sh`,
-`os-run.sh`, the tests and `user/*.sh` refer to the paths too.
+`bhopc` takes a path: `import "drivers/hda"` finds `drivers/hda/` beside
+the root file, and the module in it still imports `"mm"` from beside the
+root file too, so moving a driver changes its importers' `import` lines
+and nothing else. `drivers/hda`, the sound card's, is the first one
+there. `build.sh`, `os-run.sh`, the tests and `user/*.sh` refer to the
+paths too.

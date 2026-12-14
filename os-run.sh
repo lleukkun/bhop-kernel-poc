@@ -18,6 +18,9 @@
 # its PCI pin, through the IO-APIC), NIC=none none at all;
 # HOSTFWD=tcp:127.0.0.1:8080-:80 forwards a port of the host's to the guest.
 # ACCEL=tcg runs it without KVM.
+# AUDIO=pa (or pipewire, or wav,path=FILE) gives it a sound card, an
+# Intel HD audio one with a line out, played through QEMU's backend of
+# that name.
 # Extra arguments go to QEMU: -display gtk shows the screen, to type on.
 cd "$(dirname "$0")"
 # A symbolic link in the tree (to a file in its directory) is one more
@@ -43,6 +46,9 @@ elif [ -n "${USBDISK:-}" ]; then
 fi
 if [ -n "${USB:-}" ] || [ -n "${USBDISK:-}" ]; then
     set -- -device qemu-xhci,id=xhci ${USB:+-device usb-kbd,bus=xhci.0} "$@"
+fi
+if [ -n "${AUDIO:-}" ]; then                # an HD audio card, its sound to QEMU's backend AUDIO
+    set -- -audiodev "$AUDIO,id=snd0" -device intel-hda -device hda-output,audiodev=snd0 "$@"
 fi
 if [ "${NIC:-e1000e}" = none ]; then
     set -- -nic none "$@"

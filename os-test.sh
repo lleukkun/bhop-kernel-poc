@@ -6,9 +6,11 @@
 # a pause so that the program is running, which ends the program in the
 # foreground but not the job in the background. Then the PS/2 keyboard,
 # with os-keys-test.py, zsh with os-zsh-test.sh, disks with os-ext2-test.sh, a USB stick with os-usb-test.sh, SATA with os-sata-test.sh, USB hotplug
-# with os-hotplug-test.py, the mouse's wheel with os-mouse-test.sh, Weston with os-weston-test.sh and the network
-# with os-net-test.sh. Needs build/os.bin
-# (KERNEL=os ./build.sh) and build/root (user/build.sh, with BHOPC set).
+# with os-hotplug-test.py, the mouse's wheel with os-mouse-test.sh, Weston with os-weston-test.sh, the network
+# with os-net-test.sh, bhopc on the OS with os-toolchain-test.sh and sound with
+# os-sound-test.sh. Needs build/os.bin
+# (KERNEL=os ./build.sh), build/root (user/build.sh, with BHOPC set) and
+# build/toolchain.img (user/toolchain.sh).
 set -u
 cd "$(dirname "$0")"
 out=$(mktemp)
@@ -36,7 +38,7 @@ printf '%s\n' 'jobs' 'kill %1' 'wait' \
     'fbbunny 1' \
     'nosuch' \
     'exit' \
-    'strace hello' 'nosuch' 'unix' 'kms' 'pty' 'inet' 'mem' 'halt'
+    'strace hello' 'nosuch' 'unix' 'kms' 'pty' 'inet' 'epollet' 'mem' 'halt'
 } |
     timeout 90 ./os-run.sh 2>&1 | tr -d '\r' > "$out"
 status=0
@@ -124,6 +126,7 @@ check 'pty: all ok'
 check 'net: 10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3'
 check 'inet: ok 4 MiB through, the sum right'
 check 'inet: ok not blocking: POLLERR, SO_ERROR ECONNREFUSED'
+check 'epollet: eventfd 1 1 0 pipe 1 1 0 socket 1 1 0'        # each write an edge, as Linux has it
 check 'inet: ok to a closed port: ECONNREFUSED (ICMP)'
 check 'inet: ok netlink: links dumped, then NLMSG_DONE'
 check 'inet: ok netlink: a request it doesn'"'"'t serve: NLMSG_ERROR EOPNOTSUPP'
@@ -142,4 +145,6 @@ if [ -n "$first" ] && [ "$first" = "$last" ]; then echo "ok    no memory lost: $
 ./os-hotplug-test.py || status=1
 ./os-mouse-test.sh || status=1
 ./os-weston-test.sh || status=1
+./os-toolchain-test.sh || status=1
+./os-sound-test.sh || status=1
 exit $status

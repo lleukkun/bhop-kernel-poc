@@ -33,6 +33,7 @@ import "ahci";
 import "bochs";
 import "e1000";
 import "net";
+import "drivers/hda";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
@@ -1180,6 +1181,7 @@ let BLK: u8 = 12;                       // a disk or a partition: node_start is 
 let LNK: u8 = 13;                       // a symbolic link: on a disk, or in memory with its target as its text
 let SPECIAL: u8 = 14;                   // a device or a FIFO on a disk: not opened here
 let SPLASH: u8 = 24;                    // /dev/splash: the splash screen, told what happens
+let DSP: u8 = 25;                       // /dev/dsp: the sound card's playback, as OSS has it
 
 let MAX_NODES: usize = 4096;
 let PATH_MAX: usize = 160;
@@ -1835,7 +1837,7 @@ fn put_file(f: usize) {
         let kind = f_kind[f];
         if (kind == PIPE_R || kind == PIPE_W) {
             let p = f_obj[f];
-            if (kind == PIPE_R) { p_readers[p] -= 1; } else { p_writers[p] -= 1; }
+            if (kind == PIPE_R) { p_readers[p] -= 1; } else { p_writers[p] -= 1; p_in[p] = arrived(p_in[p]); }
             if (p_readers[p] == 0 && p_writers[p] == 0) { p_used[p] = false; }
             wake(CH_IO);
         } else if (kind == EPOLL) {
@@ -1847,6 +1849,9 @@ fn put_file(f: usize) {
             sock_release(f_obj[f]);
         } else if (kind == DRM) {
             drm_release();
+        } else if (kind == DSP) {
+            dsp_open = false;
+            hda.close();
         } else if (kind == EVDEV) {
             evdev_closed(f);
         } else if (kind == PTM || kind == PTS) {
@@ -1971,6 +1976,7 @@ var t_status: [512]i64;          // a process's status, at its first thread, onc
 var t_pending: [512]u64;         // the signals sent to it that will end it
 var t_killed: [512]bool;         // to end quietly, its process ending or calling execve
 var t_vfork_parent: [512]usize;  // the task waiting for this vfork child to exec or end, or NONE
+var t_nr: [512]u64;              // its last system call (/proc/tasks)
 var current: usize;
 var ticks: u64;
 
@@ -3559,6 +3565,7 @@ fn ksyscall(frame: usize) {
     let f = unsafe { int_to_ptr[SysFrame](frame) };
     let (nr, a, b, c, d) = unsafe { ((*f).rax, (*f).rdi as usize, (*f).rsi as usize, (*f).rdx as usize, (*f).r10 as usize) };
     let (e, g) = unsafe { ((*f).r8 as usize, (*f).r9 as usize) };
+    unsafe { t_nr[current] = nr; }
     if (unsafe { tracing } && (nr == 60 || nr == 231)) {   // exit doesn't return to be traced
         say("[");
         say_u64(unsafe { cur.pid } as u64);
@@ -3695,6 +3702,10 @@ fn ksyscall(frame: usize) {
         221 => if (kind_of(a) == 0) -EBADF else 0,              // fadvise64: advice, taken as read
         143 => sys_sched_getparam(b),
         145 => 0,                                           // sched_getscheduler: SCHED_OTHER, for all
+        144 => if (b == 0) 0 else -EPERM,                  // sched_setscheduler: SCHED_OTHER only
+        135 => 0,                                           // personality: PER_LINUX, and it stays
+        179 => -ENOSYS,                                     // quotactl: no quotas (Firefox asks, for disk space)
+        253, 254, 255, 294 => -ENOSYS,                      // inotify: none; GLib and Firefox do without
         146, 147 => if (a == 0) 0 else -EINVAL,             // sched_get_priority_max, _min: SCHED_OTHER has one, 0
         251 => 0,                                           // ioprio_set: one disk queue, taken as read
         252 => 0,                                           // ioprio_get: IOPRIO_CLASS_NONE
@@ -3710,7 +3721,7 @@ fn ksyscall(frame: usize) {
         127 => sys_sigpending(a),
         130 => sys_sigsuspend(a),
         34 => sys_pause(),
-        157 => -EINVAL,                                     // prctl
+        157 => sys_prctl(a, b),
         160 => 0,                                           // setrlimit
         110 => unsafe { cur.ppid } as i64,                  // getppid
         111 => unsafe { cur.pgid } as i64,                  // getpgrp
@@ -3760,7 +3771,9 @@ fn ksyscall(frame: usize) {
             say_name();
             say(": system call ");
             say_u64(nr);
-            say(" is not implemented]\n");
+            say(" is not implemented, at ");
+            say_hex(unsafe { (*f).rip });
+            say("]\n");
             -ENOSYS
         },
     };
@@ -3854,6 +3867,7 @@ fn sys_write(fd: usize, buf: usize, len: usize) i64 {
     }
     if (kind == NULL || kind == ZERO || kind == RANDOM) { return len as i64; }
     if (kind == SPLASH) { return splash_write(buf, len); }
+    if (kind == DSP) { return dsp_write(f, buf, len); }
     if (kind == PIPE_W) { return pipe_write(f, buf, len); }
     if (kind == SOCK) { return sock_write(f, buf, len); }
     if (kind == EVENTFD) { return eventfd_write(f, buf, len); }
@@ -3913,6 +3927,7 @@ fn sys_read(fd: usize, buf: usize, len: usize) i64 {
         return r;
     }
     if (kind == NULL || kind == SPLASH) { return 0; }
+    if (kind == DSP) { return -EINVAL; }                   // playback only
     if (kind == ZERO || kind == RANDOM) {
         if (!user_ok(buf, len, true)) { return -EFAULT; }
         if (kind == RANDOM) { return sys_getrandom(buf, len); }
@@ -4236,6 +4251,7 @@ fn sock_release(s: usize) {
         if (p != NONE) {
             s_hup[p] = true;
             s_peer[p] = NONE;
+            s_in[p] = arrived(s_in[p]);
         }
         for (i in 0..s_blen[s]) { sock_release(s_backlog[s * BACKLOG + i]); }
         s_blen[s] = 0;
@@ -4403,6 +4419,7 @@ fn sys_connect(fd: usize, addr: usize, len: usize) i64 {
     unsafe {
         s_backlog[l * BACKLOG + s_blen[l]] = t;
         s_blen[l] += 1;
+        s_in[l] = arrived(s_in[l]);
     }
     wake(CH_IO);
     return 0;
@@ -4447,7 +4464,10 @@ fn sys_shutdown(fd: usize, how: usize) i64 {
     if (unsafe { s_state[s] } != S_CONN) { return -ENOTCONN; }
     unsafe {
         if (how != 1) { s_hup[s] = true; }                  // SHUT_RD, SHUT_RDWR
-        if (how != 0 && s_peer[s] != NONE) { s_hup[s_peer[s]] = true; }
+        if (how != 0 && s_peer[s] != NONE) {
+            s_hup[s_peer[s]] = true;
+            s_in[s_peer[s]] = arrived(s_in[s_peer[s]]);
+        }
     }
     wake(CH_IO);
     return 0;
@@ -4589,6 +4609,7 @@ fn sock_send(f: usize, s: usize, iov: usize, count: usize, rights: []usize, flag
             put += n;
         }
         done += put;
+        unsafe { s_in[p] = arrived(s_in[p]); }
         wake(CH_IO);
     }
     return done as i64;
@@ -5029,6 +5050,7 @@ fn nl_send(s: usize, iov: usize, count: usize) i64 {
         }
         at += (len + 3) & ~(3 as usize);
     }
+    unsafe { s_in[s] = arrived(s_in[s]); }
     wake(CH_IO);
     return total as i64;
 }
@@ -5591,7 +5613,10 @@ fn eventfd_write(f: usize, buf: usize, len: usize) i64 {
     if (len < 8) { return -EINVAL; }
     let v = unsafe { *int_to_ptr[u64](buf) };
     if (v == 0xFFFFFFFFFFFFFFFF) { return -EINVAL; }
-    unsafe { ev_count[f_obj[f]] += v; }
+    unsafe {
+        ev_count[f_obj[f]] += v;
+        ev_in[f_obj[f]] = arrived(ev_in[f_obj[f]]);
+    }
     wake(CH_IO);
     return 8;
 }
@@ -5920,6 +5945,162 @@ var splash_holder: usize;               // the process whose frames wait
 let SPLASH_HOLD_MAX: u64 = 60000000000; // let go after a minute, whatever
 
 fn splash_size() usize { return 4 * mode_w(0) * mode_h(0); }
+
+// ---- sound: /dev/dsp --------------------------------------------------------------
+
+// The sound card (drivers/hda: Intel HD audio) plays what one program at
+// a time writes to /dev/dsp, as OSS has it: 16-bit little-endian
+// samples, stereo or mono, at a rate the card has (SNDCTL_DSP_SPEED says
+// which; 48 kHz to start with). A write waits for room in the card's ring
+// (not with O_NONBLOCK), and poll says POLLOUT when a period (4 KiB) of
+// room is there. SNDCTL_DSP_SETFRAGMENT makes the ring shorter, down to
+// two periods, for less delay; GETOSPACE, GETODELAY and GETOPTR say where
+// playback is. A close lets what was written play out.
+var dsp_open: bool;
+var dsp_mono: bool;
+var dsp_limit: usize;                   // the ring's bytes in use: hda.RING or fewer (SETFRAGMENT)
+var dsp_periods_seen: usize;            // for GETOPTR's blocks: periods played when it last asked
+
+fn sound_init() {
+    if (!hda.init()) { return; }
+    if (msi(hda.pci_device(), IRQ_SND)) {
+        hda.enable_interrupts();
+    } else {
+        let l = (pci.read32(hda.pci_device(), 0x3C) & 0xFF) as usize;
+        if (l > 0 && l < 16 && apic.route_pci(l, IRQ_SND as u32)) { hda.enable_interrupts(); }
+    }
+    _ = add_node("/dev/dsp".bytes(), DSP, 0, 0);
+    let v = hda.codec_vendor();
+    say("sound: HD audio, codec ");
+    say_hex4(v >> 16);
+    say(":");
+    say_hex4(v & 0xFFFF);
+    say(match (hda.device_kind()) { 1 => ", a speaker\n", 2 => ", headphones\n", _ => ", a line out\n" });
+}
+
+fn dsp_opened() {
+    hda.open();
+    unsafe {
+        dsp_open = true;
+        dsp_mono = false;
+        dsp_limit = hda.RING;
+        dsp_periods_seen = hda.played_bytes() / hda.PERIOD;
+    }
+}
+
+// Bytes of the card's (stereo) to the writer's, mono or stereo.
+fn dsp_bytes(hw: usize) usize { return if (unsafe { dsp_mono }) hw / 2 else hw; }
+
+fn dsp_write(f: usize, buf: usize, len: usize) i64 {
+    if (!user_ok(buf, len, false)) { return -EFAULT; }
+    let frame: usize = if (unsafe { dsp_mono }) 2 else 4;
+    var done: usize = 0;
+    while (len - done >= frame) {
+        let n = hda.write(buf + done, len - done, unsafe { dsp_mono }, unsafe { dsp_limit }, false);
+        if (n > 0) {
+            done += n;
+            continue;
+        }
+        if ((unsafe { f_flags[f] } & O_NONBLOCK) != 0) { return if (done > 0) done as i64 else -EAGAIN; }
+        if (!hda.is_running()) { hda.start(); }             // a full ring, less than a period long
+        block(CH_IO);
+        if (interrupted()) { return if (done > 0) done as i64 else -ERESTART; }
+    }
+    if (done == 0 && len > 0) { return len as i64; }      // less than a frame: nothing to play
+    return done as i64;
+}
+
+// SNDCTL_DSP_SYNC: waits until what was written has played (and the
+// silence after it that the codec may hold some of), then stops.
+fn dsp_sync() i64 {
+    if (hda.queued() == 0) {
+        hda.stop();
+        return 0;
+    }
+    if (!hda.is_running()) { hda.start(); }
+    let end = hda.written_bytes() + hda.TAIL;
+    while (hda.played_bytes() < end) {
+        block(CH_IO);
+        if (interrupted()) { return -ERESTART; }
+    }
+    hda.stop();
+    return 0;
+}
+
+fn dsp_put_int(arg: usize, v: usize) i64 {
+    if (!user_ok(arg, 4, true)) { return -EFAULT; }
+    unsafe { *int_to_ptr[u32](arg) = v as u32; }
+    return 0;
+}
+
+fn dsp_ioctl(f: usize, request: usize, arg: usize) i64 {
+    let rw = (request >> 30) == 3;                          // _IOWR: an int in, and out
+    var v: usize = 0;
+    if (rw) {
+        if (!user_ok(arg, 4, true)) { return -EFAULT; }
+        v = unsafe { *int_to_ptr[u32](arg) } as usize;
+    }
+    let ring = unsafe { dsp_limit };
+    return match (request) {
+        0x5000 => { hda.stop(); 0 },                       // RESET
+        0x5001 => dsp_sync(),                               // SYNC
+        0x5008 => { if (hda.queued() > 0) { hda.start(); } 0 },   // POST
+        0x500E => { unsafe { f_flags[f] |= O_NONBLOCK; } 0 },     // NONBLOCK
+        0xC0045002 => {                                     // SPEED
+            if (v != 0 && v != hda.rate()) { _ = hda.set_rate(v); }
+            dsp_put_int(arg, hda.rate())
+        },
+        0xC0045003 => {                                     // STEREO
+            unsafe { dsp_mono = v == 0; }
+            dsp_put_int(arg, if (v == 0) 0 else 1)
+        },
+        0xC0045006 => {                                     // CHANNELS
+            unsafe { dsp_mono = v == 1; }
+            dsp_put_int(arg, if (v == 1) 1 else 2)
+        },
+        0xC0045005, 0x8004500B => dsp_put_int(arg, 0x10),   // SETFMT, GETFMTS: AFMT_S16_LE only
+        0xC0045004 => dsp_put_int(arg, dsp_bytes(hda.PERIOD)),   // GETBLKSIZE
+        0xC0045009 => dsp_put_int(arg, 1),                  // SUBDIVIDE
+        0xC004500A => {                                     // SETFRAGMENT: max fragments << 16 | log2 size
+            let n = min_u(max_u(v >> 16, 2), hda.PERIODS);
+            unsafe { dsp_limit = n * hda.PERIOD; }
+            0
+        },
+        0x8010500C => {                                     // GETOSPACE: fragments, fragstotal, fragsize, bytes
+            if (!user_ok(arg, 16, true)) { return -EFAULT; }
+            let room = hda.room(ring);
+            unsafe {
+                *int_to_ptr[u32](arg) = (room / hda.PERIOD) as u32;
+                *int_to_ptr[u32](arg + 4) = (ring / hda.PERIOD) as u32;
+                *int_to_ptr[u32](arg + 8) = dsp_bytes(hda.PERIOD) as u32;
+                *int_to_ptr[u32](arg + 12) = dsp_bytes(room) as u32;
+            }
+            0
+        },
+        0x80045017 => dsp_put_int(arg, dsp_bytes(hda.queued())),   // GETODELAY
+        0x800C5012 => {                                     // GETOPTR: bytes played, periods since, where
+            if (!user_ok(arg, 12, true)) { return -EFAULT; }
+            let played = hda.played_bytes();
+            let periods = played / hda.PERIOD;
+            unsafe {
+                *int_to_ptr[u32](arg) = (dsp_bytes(played) & 0x7FFFFFFF) as u32;
+                *int_to_ptr[u32](arg + 4) = (periods - dsp_periods_seen) as u32;
+                *int_to_ptr[u32](arg + 8) = dsp_bytes(played % hda.RING) as u32;
+                dsp_periods_seen = periods;
+            }
+            0
+        },
+        0x8004500F => dsp_put_int(arg, 0x201),              // GETCAPS: revision 1, a precise position
+        0x80045010 => dsp_put_int(arg, if (hda.is_running()) 2 else 0),   // GETTRIGGER: output on
+        0x40045010 => {                                     // SETTRIGGER
+            if (!user_ok(arg, 4, false)) { return -EFAULT; }
+            if ((unsafe { *int_to_ptr[u32](arg) } & 2) != 0 && hda.queued() > 0) { hda.start(); }
+            0
+        },
+        0x80044D76 => dsp_put_int(arg, 0x030000),           // OSS_GETVERSION
+        _ => -EINVAL,
+    };
+}
 
 // What a program writes to /dev/splash, a line: "hold" keeps the splash
 // over what a compositor shows (it draws meanwhile, and its flips
@@ -7756,6 +7937,7 @@ fn pipe_write(f: usize, buf: usize, len: usize) i64 {
                 let tail = p_head[p] + p_len[p];
                 for (i in 0..n) { p_buf[p * PIPE_SIZE + (tail + i) % PIPE_SIZE] = *int_to_ptr[u8](buf + done + i); }
                 p_len[p] += n;
+                p_in[p] = arrived(p_in[p]);
                 done += n;
                 wake(CH_IO);
                 continue;
@@ -7802,6 +7984,7 @@ fn ready_mask(f: usize) u32 {
         if (kind == EPOLL) { return epoll_ready(f_obj[f]); }
         if (kind == SOCK) { return sock_ready(f_obj[f]); }
         if (kind == DRM) { return drm_ready(); }
+        if (kind == DSP) { return if (hda.room(dsp_limit) >= hda.PERIOD) POLLOUT else 0; }
         if (kind == EVDEV) { return evdev_ready(f); }
         if (kind == PTM || kind == PTS) { return pty_ready(f, kind == PTM); }
         if (kind == EVENTFD) {
@@ -7898,6 +8081,27 @@ var ep_seen: [32768]u32;
 var ep_rgen: [32768]u32;
 var ep_wgen: [32768]u32;
 var f_rgen: [8192]u32;                   // a file's reads (and accepts), and writes, counted
+// What came to an object for its readers, counted: data into a pipe or a
+// socket, a hang-up, a connection to accept, a write to an eventfd. Linux
+// reports each such arrival to edge-triggered epoll, even while what is
+// there is still unread: mio's Waker (an eventfd written to, never read)
+// counts on it.
+var p_in: [256]u32;
+var s_in: [512]u32;
+var ev_in: [1024]u32;
+
+fn arrivals(f: usize) u32 {
+    unsafe {
+        let kind = f_kind[f];
+        let o = f_obj[f];
+        if (kind == PIPE_R) { return p_in[o]; }
+        if (kind == SOCK && !inet(o)) { return s_in[o]; }
+        if (kind == EVENTFD) { return ev_in[o]; }
+    }
+    return 0;
+}
+
+fn arrived(c: u32) u32 { return ((c as usize + 1) & 0xFFFFFFFF) as u32; }
 var f_wgen: [8192]u32;
 
 var ep_used: [256]bool;
@@ -8021,8 +8225,9 @@ fn sys_epoll_wait(epfd: usize, events: usize, max_in: usize, deadline: u64) i64 
                 let f = ep_file[i] - 1;
                 let m = ready_mask(f) & (ep_events[i] | POLLERR | POLLHUP);
                 if ((ep_events[i] & EPOLLET) != 0) {
-                    if (ep_rgen[i] != f_rgen[f]) {
-                        ep_rgen[i] = f_rgen[f];
+                    let rg = ((f_rgen[f] as usize + arrivals(f) as usize) & 0xFFFFFFFF) as u32;
+                    if (ep_rgen[i] != rg) {
+                        ep_rgen[i] = rg;
                         ep_seen[i] &= ~READ_SIDE;
                     }
                     if (ep_wgen[i] != f_wgen[f]) {
@@ -8332,8 +8537,39 @@ fn proc_text_of(path: []u8, what: usize, k: usize) {
     _ = file_write(n, 0, b[..l]);
 }
 
+// /proc/tasks, the kernel's own: a line for each task (thread), to see
+// what it is doing: its id, its process's, its state (R ready or running,
+// B blocked), what it waits for (a channel: 3 I/O, 2 a deadline, 6 a disk,
+// 0x1... a child, 0x8... a futex), its last system call, its program.
+fn proc_tasks(path: []u8) {
+    let n = proc_file(path, REG);
+    if (n == MAX_NODES) { return; }
+    var at: usize = 0;
+    for (k in (1 as usize)..MAX_TASKS) {
+        if (!alive(k)) { continue; }
+        let p = proc_of(k);
+        var b = [160]u8{};
+        var l = put_dec(mut b[..], 0, p.pid);
+        l = put_s(mut b[..], l, " ");
+        l = put_dec(mut b[..], l, p.tgid);
+        l = put_s(mut b[..], l, if (unsafe { t_state[k] } == BLOCKED) " B 0x" else " R 0x");
+        l = put_hex(mut b[..], l, if (unsafe { t_state[k] } == BLOCKED) unsafe { t_chan[k] } else 0, 16, false);
+        l = put_s(mut b[..], l, " ");
+        l = put_dec(mut b[..], l, unsafe { t_nr[k] } as usize);
+        l = put_s(mut b[..], l, " ");
+        l = put_b(mut b[..], l, p.name[..min_u(p.name_len, 32)]);
+        l = put_s(mut b[..], l, "\n");
+        _ = file_write(n, at, b[..l]);
+        at += l;
+    }
+}
+
 // The system's files, at the top of /proc.
 fn proc_system(path: []u8) {
+    if (eq_at(path, 0, "/proc/tasks")) {
+        proc_tasks(path);
+        return;
+    }
     var b = [512]u8{};
     var l: usize = 0;
     let free_kb = mm.free_page_count() * 4;
@@ -8650,7 +8886,12 @@ fn sys_openat(dirfd: usize, path: usize, flags: usize, mode: usize) i64 {
         if (t < 0) { return t; }
     }
     if (kind == DRM && !bochs.present()) { return -ENODEV; }
+    if (kind == DSP) {
+        if (unsafe { dsp_open }) { return -EBUSY; }        // one writer at a time
+        if ((flags & 3) == 0) { return -EINVAL; }         // and no reading
+    }
     let fd = open_node(node, flags);
+    if (fd >= 0 && kind == DSP) { dsp_opened(); }
     if (fd >= 0 && kind == FB) { graphics_mode(); }
     if (fd >= 0 && kind == DRM) { unsafe { drm_files += 1; } }
     if (fd >= 0 && kind == EVDEV) { evdev_opened(node); }
@@ -9862,6 +10103,7 @@ fn sys_getdents64(fd: usize, buf: usize, count: usize) i64 {
 let IRQ_USB: u64 = 48;
 let IRQ_SATA: u64 = 49;
 let IRQ_IDE: u64 = 50;                  // and 51: the IDE channels, IRQ 14 and 15
+let IRQ_SND: u64 = 53;
 let SPURIOUS: u64 = 63;
 var ioapic: bool;                       // the IO-APIC has the timer and the keyboard
 var no_ioapic: bool;                    // the noioapic option
@@ -9927,6 +10169,9 @@ fn device_interrupt(vector: u64) {
         unsafe { net_irqs += 1; }
         e1000.interrupt();
         net_kick();
+    }
+    if (vector == IRQ_SND) {
+        if (hda.interrupt()) { wake(CH_IO); }
     }
     if (vector == IRQ_IDE || vector == IRQ_IDE + 1) {
         unsafe { irq_count[2] += 1; }
@@ -10341,6 +10586,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) i64 {
     if (kind == CONSOLE) { return tty_ioctl(request & 0xFFFFFFFF, arg); }
     if (kind == FB) { return fb_ioctl(request & 0xFFFFFFFF, arg); }
     if (kind == DRM) { return drm_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
+    if (kind == DSP && (request & 0xFFFFFFFF) != 0x5421) { return dsp_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
     if (kind == EVDEV) { return evdev_ioctl(file_of(fd), request & 0xFFFFFFFF, arg); }
     if (kind == PTM || kind == PTS) { return pty_ioctl(file_of(fd), kind == PTM, request & 0xFFFFFFFF, arg); }
     if ((request & 0xFFFFFFFF) == 0x5421) {                // FIONBIO: on or off
@@ -11030,6 +11276,28 @@ fn sys_sched_getaffinity(len: usize, mask: usize) i64 {
     if (!user_ok(mask, 8, true)) { return -EFAULT; }
     unsafe { *int_to_ptr[u64](mask) = 1; }
     return 8;
+}
+
+// prctl: a thread's name (PR_SET_NAME, PR_GET_NAME), its own as on Linux,
+// in /proc/tasks and the kernel's messages; nothing else.
+fn sys_prctl(option: usize, arg: usize) i64 {
+    if (option == 15) {                                     // PR_SET_NAME: up to 15 bytes
+        var n: usize = 0;
+        while (n < 15 && user_ok(arg + n, 1, false) && unsafe { *int_to_ptr[u8](arg + n) } != 0) {
+            unsafe { cur.name[n] = *int_to_ptr[u8](arg + n); }
+            n += 1;
+        }
+        if (n == 0 && !user_ok(arg, 1, false)) { return -EFAULT; }
+        unsafe { cur.name_len = n; }
+        return 0;
+    }
+    if (option == 16) {                                     // PR_GET_NAME: 16 bytes, the name and a 0
+        if (!user_ok(arg, 16, true)) { return -EFAULT; }
+        let n = min_u(unsafe { cur.name_len }, 15);
+        for (k in 0..(16 as usize)) { unsafe { *int_to_ptr[u8](arg + k) = if (k < n) cur.name[k] else 0; } }
+        return 0;
+    }
+    return -EINVAL;
 }
 
 fn sys_arch_prctl(code: usize, addr: usize) i64 {
@@ -11776,6 +12044,7 @@ fn kmain(info_phys: usize) {
     rtc_init();
     ext2.set_now(wall_seconds() as u32);
     disks_init();
+    sound_init();
     splash_step(400, "network".bytes());
     net_init();
     sysfs_init();

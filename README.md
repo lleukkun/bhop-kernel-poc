@@ -543,6 +543,64 @@ kernel's own addresses at `0xFFFFFFFF80000000`, where everything is linked
 now), and the image is a flat binary that the Multiboot header describes,
 since QEMU loads only 32-bit ELF.
 
+### Sound
+
+`AUDIO=pa ./os-run.sh` gives the machine an Intel HD audio card, played
+through this machine's PulseAudio (`AUDIO=wav,path=out.wav` records it
+instead; any QEMU audio backend goes). `os-desktop.sh` sets `AUDIO=pa`
+unless told `AUDIO=none`. The driver, `drivers/hda`, finds the codec's
+way from a converter to an output pin (a speaker first, then a line out,
+then headphones), unmutes it, and plays from a ring of 16 periods of
+4 KiB, an interrupt each, which it zeroes behind what has played: a
+writer that falls behind leaves silence, not the sound before it again.
+
+Programs see it as `/dev/dsp`, the OSS interface: `write` blocks while
+the ring is full (or `EAGAIN`), `poll` says when a period fits, and the
+`SNDCTL_DSP_*` calls set the rate (8 to 192 kHz, as the codec takes),
+mono or stereo, the fragments a writer may fill (`SETFRAGMENT`), and
+report what is queued (`GETOSPACE`, `GETODELAY`, `GETOPTR`); `SYNC` and
+`close` let it play out. 16-bit samples only. `tone [HZ [SECONDS [RATE
+[CHANNELS]]]]` plays a sine wave on it (`tone -r` writes one to its
+output instead).
+
+`user/pulse.sh` adds PulseAudio 16.1 (Ubuntu's, pinned: its
+`module-oss` plays to `/dev/dsp`) to the tree, with `pactl` and `pacat`,
+and `/bin/pulse` to start it; the desktop starts it. Firefox plays to
+it, from its parent process: its content processes reach that over
+AudioIPC, Rust's mio on a socket pair, edge-triggered epoll and all.
+
+`os-sound-test.sh` records what the card plays to a WAV file and checks
+each sound's length, pitch and smoothness: tones of `tone`'s at 48 and
+44.1 kHz, mono and stereo, one that leaves the card waiting, one through
+PulseAudio, and an 8 s video with sound in Firefox, to its end. (Firefox
+leaves a hole of 7.5 ms 13 ms into the sound, the same in every run, made
+before it reaches the card: the card's queue stays full.)
+
+### bhopc on the OS
+
+`user/toolchain.sh` makes `build/toolchain.img`: `bhopc` itself, the
+`gcc` driver, `collect2` and `ld` it links with (and the libraries they
+need, found through their `RPATH`), the C start files and static
+libraries a program links against, and the kernel's own sources in
+`src/`. Mounted at `/opt/toolchain` (`os-desktop.sh` gives it as hdb,
+and zsh has `/opt/toolchain/bin` on its path), it builds BunnyHopper
+programs on the OS:
+
+```
+DISK=build/toolchain.img INIT=/bin/zsh ./os-run.sh
+/# mount -t ext2 -o ro /dev/hda /opt/toolchain
+/# cd /tmp && bhopc build /opt/toolchain/hello.bhop -o hello && ./hello
+hello from BunnyHopper, built on BunnyHopper OS
+```
+
+`hello` builds in a tenth of a second; `bsh` too, and the kernel's
+`os.bhop` compiles in 1.5 s, to the same machine code as on the host.
+`os-toolchain-test.sh` checks those.
+
+`/proc/tasks` lists every thread: its pid and process, whether it runs
+or waits (and on what), its last system call and its name (`prctl
+PR_SET_NAME`, which Firefox gives its threads).
+
 ## How
 
 | File | Role |
@@ -730,10 +788,12 @@ DISK=build/firefox.img MEM=8G ./os-run.sh
 ~ # /mnt/run-firefox file:///mnt/test.html < /dev/null &
 ```
 
-There is no sound device: `user.js` sets `media.cubeb.force_null_context`,
-so that Firefox plays media on the system clock (else a video with sound
-stops after its first seconds, waiting for an audio stream). Video plays,
-at low resolutions best: the kernel runs on one CPU, which decodes the
+Media with sound plays through PulseAudio, onto the sound card (see
+[Sound](#sound)); `run-firefox` starts Firefox with
+`media.cubeb.force_null_context` when PulseAudio isn't running, so that
+media plays on the system clock instead (else a video with sound stops
+after its first seconds, waiting for an audio stream). Video plays, at
+low resolutions best: the kernel runs on one CPU, which decodes the
 video, renders the page and composites the screen, all in software.
 
 ![Firefox 161 under Weston's desktop shell, a page with JavaScript](docs/os-firefox.png)
@@ -820,8 +880,9 @@ until it's done.
   `user_new_path`, at `--opt=2` and above (bhop-lang/bhop#26, fixed by
   da3cb9c), so new files got garbage paths.
 
-The tree is due a reorganization (drivers in `drivers/`, tests in `tests/`,
-the demos in `demos/`): see [docs/todo.md](docs/todo.md).
+The tree is due a reorganization (drivers in `drivers/`, where
+`drivers/hda` is already, tests in `tests/`, the demos in `demos/`): see
+[docs/todo.md](docs/todo.md).
 
 ## Related
 

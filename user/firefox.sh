@@ -133,9 +133,6 @@ user_pref("browser.topsites.contile.enabled", false);
 user_pref("browser.newtabpage.activity-stream.feeds.topsites", false);
 user_pref("services.settings.server", "http://127.0.0.1:1/");
 user_pref("geo.enabled", false);
-// No sound device: Firefox plays media on the system clock. Else it waits
-// for an audio stream that never starts, and a video with sound stops.
-user_pref("media.cubeb.force_null_context", true);
 JS
 cat > "$tree/run-firefox" <<'SH'
 #!/bin/ash
@@ -153,6 +150,15 @@ export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_DI
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DISABLE_AUTO_SAFE_MODE=1
 mkdir -p "$HOME" /tmp/ff-profile
 cp $d/user.js /tmp/ff-profile/user.js
+# Sound through PulseAudio (/bin/pulse), when it runs. Else no sound
+# device at all: Firefox then plays media on the system clock, where it
+# would wait for an audio stream that never starts, and a video with sound
+# would stop.
+if [ ! -S /run/user/0/pulse/native ]; then
+    echo 'user_pref("media.cubeb.force_null_context", true);' >> /tmp/ff-profile/user.js
+fi
+# More preferences, from a file FF_PREFS names (the tests').
+if [ -n "${FF_PREFS:-}" ]; then cat "$FF_PREFS" >> /tmp/ff-profile/user.js; fi
 exec "$d/firefox/firefox-bin" --no-remote --profile /tmp/ff-profile "$@"
 SH
 chmod +x "$tree/run-firefox"

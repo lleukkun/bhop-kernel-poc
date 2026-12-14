@@ -132,11 +132,18 @@ cat > "$root/bin/desktop" <<'SH'
 # The kernel's splash screen (with KARGS=splash) is held, through
 # /dev/splash, until Firefox's window is there (its startup checkpoints
 # say its windows are restored), or Weston's if there is no Firefox. zsh
-# on the console then.
+# on the console then. The compiler's disk (user/toolchain.sh), if it is
+# /dev/hdb, is mounted on /opt/toolchain, and zsh has it on PATH.
+# PulseAudio (user/pulse.sh) starts first, for Firefox's sound.
 splash() { echo "$1" > /dev/splash 2>/dev/null; }
 splash hold
 splash '600 starting Weston'
 mount -t ext2 -o ro /dev/hda /mnt 2>/dev/null
+mkdir -p /opt/toolchain
+mount -t ext2 -o ro /dev/hdb /opt/toolchain 2>/dev/null
+if [ -x /bin/pulse ]; then
+    /bin/pulse > /tmp/pulse.log 2>&1 &
+fi
 s=/usr/share/bunnyhopper
 {
     printf '[core]\nidle-time=0\n\n[shell]\nbackground-color=0xff000000\n'
@@ -153,6 +160,8 @@ s=/usr/share/bunnyhopper
 n=0
 while [ ! -S /run/user/0/wayland-0 ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 if [ -x /mnt/run-firefox ]; then
+    n=0                                     # Firefox looks for PulseAudio once, as it starts
+    while [ -x /bin/pulse ] && [ ! -S /run/user/0/pulse/native ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
     splash '700 starting Firefox'
     /bin/firefox &
     c=/tmp/ff-profile/sessionCheckpoints.json

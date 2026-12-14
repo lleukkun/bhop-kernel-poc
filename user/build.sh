@@ -26,7 +26,7 @@ root=../build/root
 rm -rf "$root"
 mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu"
 CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target x86_64-linux-musl -static -O2 -Wall -Wextra"
-for p in hello upper crash fork spin unix inet kms evtest pty; do
+for p in hello upper crash fork spin unix inet kms evtest pty tone epollet; do
     $CC -o "$root/bin/$p" "$p.c"
 done
 cc -O2 -Wall -Wextra -o "$root/bin/hello-glibc" hello.c
@@ -68,6 +68,11 @@ PROMPT='%F{green}%n@bunnyhopper%f:%F{cyan}%~%f%# '
 HISTSIZE=200 SAVEHIST=200 HISTFILE=/root/.zsh_history   # in memory, for as long as the machine runs
 setopt inc_append_history hist_fcntl_lock
 bindkey -e
+# /usr/bin (Weston's, PulseAudio's programs), and bhopc and what it links
+# with, from their disk (user/toolchain.sh) when it is mounted there.
+path=($path /usr/bin /opt/toolchain/bin)
+# Where Wayland's and PulseAudio's sockets are (/bin/weston-*, /bin/pulse).
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/0}
 bindkey '\e[1~' beginning-of-line '\e[4~' end-of-line '\e[3~' delete-char
 # No compinit: zsh's function library is not in the tree; Tab completes
 # commands and files all the same.

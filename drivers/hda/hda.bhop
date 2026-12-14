@@ -1,0 +1,492 @@
+// An Intel High Definition Audio controller (QEMU's intel-hda or
+// ich9-intel-hda, and the PCs' sound since 2004), and the first codec on
+// its link, for playback: 16-bit stereo, at the rates the codec takes.
+//
+// The codec is told what to do with verbs, sent one at a time through the
+// controller's immediate command registers (no CORB and RIRB rings). Its
+// widgets are walked for a pin that plays out (a speaker, a line out, a
+// headphone jack), and the output converter (DAC) behind it, directly or
+// through one mixer or selector; they are powered up and unmuted.
+//
+// Playback is the controller's first output stream, which reads a ring of
+// RING bytes in PERIODS pages, one entry of its buffer descriptor list
+// each, round and round, with an interrupt at the end of each. What is
+// written is copied into the ring after what is still to play; what has
+// been played is zeroed at once, so that a stream nobody keeps up with
+// plays silence rather than the sound before. Positions count bytes from
+// the start: `written` how far the ring has sound, `played` how far the
+// stream has read (from its link position, LPIB).
+
+import "mm";
+import "pci";
+import "clock";
+
+fn r8(off: usize) usize { unsafe { return volatile_load(int_to_ptr[u8](regs + off)) as usize; } }
+fn r16(off: usize) usize { unsafe { return volatile_load(int_to_ptr[u16](regs + off)) as usize; } }
+fn r32(off: usize) usize { unsafe { return volatile_load(int_to_ptr[u32](regs + off)) as usize; } }
+fn w8(off: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u8](regs + off), (v & 0xFF) as u8); } }
+fn w16(off: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u16](regs + off), (v & 0xFFFF) as u16); } }
+fn w32(off: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u32](regs + off), (v & 0xFFFFFFFF) as u32); } }
+fn s32(a: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u32](a), (v & 0xFFFFFFFF) as u32); } }
+
+let GCAP: usize = 0x00;
+let GCTL: usize = 0x08;
+let STATESTS: usize = 0x0E;
+let INTCTL: usize = 0x20;
+let ICOI: usize = 0x60;                 // immediate command out
+let ICII: usize = 0x64;                 // immediate response in
+let ICIS: usize = 0x68;                 // bit 0 busy, bit 1 a response is there
+let SD0: usize = 0x80;                  // the stream descriptors, 0x20 each: inputs, then outputs
+let SD_CTL: usize = 0x00;               // 3 bytes: bit 0 reset, 1 run, 2 interrupt on completion; tag in 23:20
+let SD_STS: usize = 0x03;               // bit 2: a buffer completed
+let SD_LPIB: usize = 0x04;
+let SD_CBL: usize = 0x08;
+let SD_LVI: usize = 0x0C;
+let SD_FMT: usize = 0x12;
+let SD_BDPL: usize = 0x18;
+let SD_BDPU: usize = 0x1C;
+
+pub let PERIOD: usize = 4096;           // bytes between interrupts: a page, 1024 frames
+pub let PERIODS: usize = 16;
+pub let RING: usize = 65536;            // PERIODS periods: 341 ms at 48 kHz
+pub let TAIL: usize = 12288;            // silence played after the end before stopping: the
+                                        // codec may still hold some of the sound (QEMU's does)
+let TAG: usize = 1;                     // the stream's number on the link
+
+var regs: usize;
+var found: bool;
+var pci_index: usize;
+var sd: usize;                          // the output stream's registers' offset
+var stream_no: usize;                   // its index, for INTCTL
+var codec: usize;                       // the codec's address on the link
+var dac: usize;                         // the node ids of the converter and the pin
+var pin: usize;
+var pin_device: usize;                  // the pin's default device: 0 line out, 1 speaker, 2 headphones
+var codec_id: usize;                    // vendor << 16 | device
+var rates: usize;                       // the converter's rates, as in its parameter 0x0A
+var ring: usize;                        // physical: RING bytes
+var bdl: usize;                         // physical: the buffer descriptor list, a page
+var format: usize;                      // the stream's format, as SD_FMT and the converter take it
+var running: bool;
+var written: usize;
+var played: usize;
+var last_lpib: usize;
+var completions: u64;
+var closing: bool;                      // its writer is gone: stop once it has played out,
+var end_at: usize;                      // at this position
+
+// A verb to node nid of the codec: its answer, or 0xFFFFFFFF if none came.
+// verb is 12 bits with 8 of payload, or 4 bits with 16 (format, amp).
+fn cmd(nid: usize, verb: usize, payload: usize) usize {
+    let word = if (verb < 0x10) (unsafe { codec } << 28) | (nid << 20) | (verb << 16) | (payload & 0xFFFF)
+               else (unsafe { codec } << 28) | (nid << 20) | (verb << 8) | (payload & 0xFF);
+    var n: usize = 0;
+    while ((r16(ICIS) & 1) != 0 && n < 1000) { clock.delay_us(10); n += 1; }
+    w16(ICIS, 2);                                           // clear a response left over
+    w32(ICOI, word);
+    w16(ICIS, 1);
+    n = 0;
+    while (n < 1000) {
+        let s = r16(ICIS);
+        if ((s & 3) == 2) {
+            let r = r32(ICII);
+            w16(ICIS, 2);
+            return r;
+        }
+        clock.delay_us(10);
+        n += 1;
+    }
+    return 0xFFFFFFFF;
+}
+
+fn param(nid: usize, p: usize) usize { return cmd(nid, 0xF00, p); }
+
+fn widget_type(nid: usize) usize { return (param(nid, 0x09) >> 20) & 0xF; }
+
+// Entry k of node nid's connection list.
+fn connection(nid: usize, k: usize) usize {
+    let len = param(nid, 0x0E);
+    if ((len & 0x80) != 0) {                                // long form: two entries a word
+        return (cmd(nid, 0xF02, k & ~(1 as usize)) >> (16 * (k & 1))) & 0x7FFF;
+    }
+    return (cmd(nid, 0xF02, k & ~(3 as usize)) >> (8 * (k & 3))) & 0x7F;
+}
+
+fn connections(nid: usize) usize { return param(nid, 0x0E) & 0x7F; }
+
+// Unmutes node nid's output amplifier (or input k's, when input), at 0 dB.
+fn unmute(nid: usize, afg: usize, input: bool, k: usize) {
+    let caps = param(nid, 0x09);
+    let present = if (input) (caps & 2) != 0 else (caps & 4) != 0;
+    if (!present) { return; }
+    let amp = param(if ((caps & 8) != 0) nid else afg, if (input) 0x0D else 0x12);
+    let gain = amp & 0x7F;                                  // the step that is 0 dB
+    _ = cmd(nid, 0x3, (if (input) 0x7000 | (k << 8) else 0xB000) | gain);
+}
+
+// Finds the controller and the codec's way out, and resets them: whether
+// there is one to play on.
+pub fn init() bool {
+    let i = pci.find(0x040300, 0);                          // multimedia, HD audio
+    if (i == pci.MAX) { return false; }
+    let (addr, size, io) = pci.bar(i, 0);
+    if (io || size == 0) { return false; }
+    let a = mm.map_device(addr, size);
+    if (a == 0) { return false; }
+    pci.enable(i);
+    unsafe {
+        regs = a;
+        pci_index = i;
+    }
+    // Reset the link: CRST down, then up, then the codecs say they are there.
+    w32(GCTL, r32(GCTL) & ~(1 as usize));
+    var n: usize = 0;
+    while ((r32(GCTL) & 1) != 0 && n < 1000) { clock.delay_us(10); n += 1; }
+    clock.delay_us(100);
+    w32(GCTL, r32(GCTL) | 1);
+    n = 0;
+    while ((r32(GCTL) & 1) == 0 && n < 1000) { clock.delay_us(10); n += 1; }
+    if ((r32(GCTL) & 1) == 0) { return false; }
+    clock.delay_us(1000);                                   // 521 us for the codecs to ask for an address
+    let present = r16(STATESTS);
+    w16(STATESTS, present);
+    if (present == 0) { return false; }
+    var c: usize = 0;
+    while ((present & ((1 as usize) << c)) == 0) { c += 1; }
+    let gcap = r16(GCAP);
+    let inputs = (gcap >> 8) & 0xF;
+    let outputs = (gcap >> 12) & 0xF;
+    if (outputs == 0) { return false; }
+    unsafe {
+        codec = c;
+        stream_no = inputs;
+        sd = SD0 + 0x20 * inputs;
+        codec_id = param(0, 0x00);
+    }
+    if (!find_path()) { return false; }
+    // The ring and its descriptors: anywhere, or below 4 GiB for a
+    // controller without 64-bit addresses.
+    let wide = (gcap & 1) != 0;
+    let r = if (wide) mm.alloc_pages(4) else mm.alloc_dma32(4);   // 16 pages
+    let b = if (wide) mm.alloc_pages(0) else mm.alloc_dma32(0);
+    if (r == 0 || b == 0) { return false; }
+    mm.zero(r, RING);
+    mm.zero(b, mm.PAGE);
+    for (k in 0..PERIODS) {
+        let e = mm.DIRECT + b + 16 * k;
+        s32(e, (r + k * PERIOD) & 0xFFFFFFFF);
+        s32(e + 4, (r + k * PERIOD) >> 32);
+        s32(e + 8, PERIOD);
+        s32(e + 12, 1);                                     // interrupt on completion
+    }
+    unsafe {
+        ring = r;
+        bdl = b;
+        found = true;
+    }
+    _ = set_rate(48000);
+    return true;
+}
+
+// The pin to play on, and the converter that feeds it.
+fn find_path() bool {
+    let root = param(0, 0x04);
+    var afg: usize = 0;
+    for (k in 0..(root & 0xFF)) {
+        let nid = ((root >> 16) & 0xFF) + k;
+        if ((param(nid, 0x05) & 0xFF) == 1) { afg = nid; break; }   // the audio function group
+    }
+    if (afg == 0) { return false; }
+    _ = cmd(afg, 0x705, 0);                                 // power: D0
+    clock.delay_us(1000);
+    let sub = param(afg, 0x04);
+    let first = (sub >> 16) & 0xFF;
+    let count = sub & 0xFF;
+    // Each output pin, best first: a speaker, a line out, headphones;
+    // pins said to be connected to nothing last.
+    var best: usize = 0;
+    var best_rank: usize = 100;
+    var best_dac: usize = 0;
+    var best_sel: usize = 0;
+    var best_mix: usize = 0;
+    var best_mix_sel: usize = 0;
+    for (k in 0..count) {
+        let nid = first + k;
+        if (widget_type(nid) != 4) { continue; }
+        if ((param(nid, 0x0C) & 0x10) == 0) { continue; }  // not output-capable
+        let cfg = cmd(nid, 0xF1C, 0);
+        let device = (cfg >> 20) & 0xF;
+        var rank: usize = match (device) { 1 => 0, 0 => 1, 2 => 2, _ => 5 };
+        if ((cfg >> 30) == 1) { rank += 10; }                 // no physical connection
+        if (rank >= best_rank) { continue; }
+        // The converter: a connection, or a connection of a mixer or selector there.
+        for (j in 0..connections(nid)) {
+            let c = connection(nid, j);
+            let t = widget_type(c);
+            if (t == 0) {
+                best = nid; best_rank = rank; best_dac = c; best_sel = j; best_mix = 0;
+                break;
+            }
+            if (t == 2 || t == 3) {
+                var found_dac: usize = 0;
+                var m_sel: usize = 0;
+                for (q in 0..connections(c)) {
+                    let d = connection(c, q);
+                    if (widget_type(d) == 0) { found_dac = d; m_sel = q; break; }
+                }
+                if (found_dac != 0) {
+                    best = nid; best_rank = rank; best_dac = found_dac; best_sel = j;
+                    best_mix = c; best_mix_sel = m_sel;
+                    break;
+                }
+            }
+        }
+    }
+    if (best == 0) { return false; }
+    let cfg = cmd(best, 0xF1C, 0);
+    unsafe {
+        pin = best;
+        dac = best_dac;
+        pin_device = (cfg >> 20) & 0xF;
+        rates = param(best_dac, 0x0A);
+        if ((rates & 0xFFF) == 0) { rates = param(afg, 0x0A); }
+    }
+    _ = cmd(best, 0x705, 0);                                // power: D0
+    _ = cmd(best_dac, 0x705, 0);
+    if (best_mix != 0) { _ = cmd(best_mix, 0x705, 0); }
+    _ = cmd(best, 0x701, best_sel);                         // connection select
+    _ = cmd(best, 0x707, if (pin_device_hp(cfg)) 0xC0 else 0x40);   // out (and headphone amp)
+    if ((param(best, 0x0C) & 0x10000) != 0) { _ = cmd(best, 0x70C, 2); }   // EAPD on
+    unmute(best, afg, false, 0);
+    unmute(best_dac, afg, false, 0);
+    if (best_mix != 0) {
+        if (widget_type(best_mix) == 3) { _ = cmd(best_mix, 0x701, best_mix_sel); }
+        unmute(best_mix, afg, true, best_mix_sel);
+        unmute(best_mix, afg, false, 0);
+    }
+    return true;
+}
+
+fn pin_device_hp(cfg: usize) bool { return ((cfg >> 20) & 0xF) == 2; }
+
+pub fn present() bool { return unsafe { found }; }
+pub fn pci_device() usize { return unsafe { pci_index }; }
+pub fn codec_vendor() usize { return unsafe { codec_id }; }
+pub fn device_kind() usize { return unsafe { pin_device }; }   // 0 line out, 1 speaker, 2 headphones
+pub fn nodes() (usize, usize) { return unsafe { (dac, pin) }; }
+pub fn interrupts() u64 { return unsafe { completions }; }
+
+// The stream format for rate, 16-bit stereo: 0 when no format has it.
+fn format_for(rate: usize) usize {
+    // bit 14: base 44.1 kHz (else 48); 13:11 the multiple - 1; 10:8 the divisor - 1.
+    let f: usize = match (rate) {
+        8000 => 0x0500, 11025 => 0x4300, 16000 => 0x0200, 22050 => 0x4100,
+        32000 => 0x0A00, 44100 => 0x4000, 48000 => 0x0000, 88200 => 0x4800,
+        96000 => 0x0800, 176400 => 0x5800, 192000 => 0x1800,
+        _ => 0xFF00,
+    };
+    return f | 0x11;                                        // 16 bits, 2 channels
+}
+
+let RATE_LIST: [11]usize = [11]usize{8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
+
+// Plays at the rate the codec has nearest to rate (stopped first): that rate.
+pub fn set_rate(rate: usize) usize {
+    stop();
+    var best: usize = 48000;
+    var best_diff: usize = 1 << 40;
+    for (k in 0..(11 as usize)) {
+        let have = unsafe { rates } & 0xFFF;
+        if (have != 0 && (have & ((1 as usize) << k)) == 0) { continue; }
+        let r = RATE_LIST[k];
+        let d = if (r > rate) r - rate else rate - r;
+        if (d < best_diff) { best = r; best_diff = d; }
+    }
+    unsafe { format = format_for(best); }
+    return best;
+}
+
+pub fn rate() usize {
+    let f = unsafe { format };
+    for (k in 0..(11 as usize)) {
+        if (format_for(RATE_LIST[k]) == f) { return RATE_LIST[k]; }
+    }
+    return 48000;
+}
+
+pub fn enable_interrupts() {
+    if (!unsafe { found }) { return; }
+    w32(INTCTL, 0x80000000 | ((1 as usize) << unsafe { stream_no }));  // global, and the stream's
+}
+
+// The stream's reset: in and out of it.
+fn reset_stream() {
+    let s = unsafe { sd };
+    w8(s + SD_CTL, 0);
+    var n: usize = 0;
+    while ((r8(s + SD_CTL) & 2) != 0 && n < 1000) { clock.delay_us(10); n += 1; }
+    w8(s + SD_CTL, 1);
+    n = 0;
+    while ((r8(s + SD_CTL) & 1) == 0 && n < 1000) { clock.delay_us(10); n += 1; }
+    w8(s + SD_CTL, 0);
+    n = 0;
+    while ((r8(s + SD_CTL) & 1) != 0 && n < 1000) { clock.delay_us(10); n += 1; }
+    w8(s + SD_STS, 0x1C);
+}
+
+// Starts the stream from the ring's start: the converter is told the
+// format and the stream's tag, and the stream runs.
+pub fn start() {
+    if (!unsafe { found } || unsafe { running }) { return; }
+    let s = unsafe { sd };
+    reset_stream();
+    w32(s + SD_BDPL, unsafe { bdl } & 0xFFFFFFFF);
+    w32(s + SD_BDPU, unsafe { bdl } >> 32);
+    w32(s + SD_CBL, RING);
+    w16(s + SD_LVI, PERIODS - 1);
+    w16(s + SD_FMT, unsafe { format });
+    w8(s + SD_CTL + 2, TAG << 4);
+    _ = cmd(unsafe { dac }, 0x2, unsafe { format });
+    _ = cmd(unsafe { dac }, 0x706, TAG << 4);               // stream 1, channel 0
+    unsafe {
+        last_lpib = 0;
+        running = true;
+    }
+    w8(s + SD_CTL, 0x06);                                   // run, interrupt on completion
+}
+
+// Stops the stream, and forgets what was in the ring.
+pub fn stop() {
+    if (!unsafe { found }) { return; }
+    if (unsafe { running }) {
+        let s = unsafe { sd };
+        w8(s + SD_CTL, 0);
+        var n: usize = 0;
+        while ((r8(s + SD_CTL) & 2) != 0 && n < 1000) { clock.delay_us(10); n += 1; }
+        _ = cmd(unsafe { dac }, 0x706, 0);
+        w8(s + SD_STS, 0x1C);
+    }
+    mm.zero(unsafe { ring }, RING);
+    unsafe {
+        running = false;
+        written = 0;
+        played = 0;
+        last_lpib = 0;
+    }
+}
+
+pub fn is_running() bool { return unsafe { running }; }
+
+// Catches up with the stream's position: what it has read since is zeroed
+// in the ring, and if it has read past what was written, what is written
+// next goes where it is now.
+pub fn update() {
+    if (!unsafe { running }) { return; }
+    let lpib = r32(unsafe { sd } + SD_LPIB) % RING;
+    let delta = (lpib + RING - unsafe { last_lpib }) % RING;
+    if (delta == 0) { return; }
+    let from = unsafe { played } % RING;
+    let first = min(delta, RING - from);
+    clear(from, first);
+    if (delta > first) { clear(0, delta - first); }
+    unsafe {
+        last_lpib = lpib;
+        played += delta;
+        if (written < played) { written = played; }
+    }
+}
+
+fn min(a: usize, b: usize) usize { return if (a < b) a else b; }
+
+// Zeroes len bytes of the ring at off, frame by frame: the stream moves by
+// frames (4 bytes), not by mm.zero's words of 8.
+fn clear(off: usize, len: usize) {
+    let base = mm.DIRECT + unsafe { ring } + off;
+    for (k in 0..(len / 4)) { unsafe { volatile_store(int_to_ptr[u32](base + 4 * k), 0); } }
+}
+
+// Room for this many bytes, of limit.
+pub fn room(limit: usize) usize {
+    update();
+    let queued = unsafe { written - played };
+    return if (queued >= limit) 0 else limit - queued;
+}
+
+// Bytes written and not played yet.
+pub fn queued() usize {
+    update();
+    return unsafe { written - played };
+}
+
+pub fn played_bytes() usize { update(); return unsafe { played }; }
+pub fn written_bytes() usize { return unsafe { written }; }
+
+// Copies frames at src (16-bit, stereo, or mono when mono: each sample
+// then plays on both sides) into the ring after what is there, as many
+// as there is room for of limit: the bytes of src taken. Starts the
+// stream once a period is there, or at once when go.
+pub fn write(src: usize, len: usize, mono: bool, limit: usize, go: bool) usize {
+    let space = room(limit) & ~(3 as usize);
+    let frame_in: usize = if (mono) 2 else 4;
+    let frames = min(len / frame_in, space / 4);
+    var w = unsafe { written } % RING;
+    let base = mm.DIRECT + unsafe { ring };
+    unsafe {
+        if (mono) {
+            for (k in 0..frames) {
+                let v = *int_to_ptr[u16](src + 2 * k) as u32;
+                volatile_store(int_to_ptr[u32](base + w), v | (v << 16));
+                w = (w + 4) % RING;
+            }
+        } else {
+            for (k in 0..frames) {
+                volatile_store(int_to_ptr[u32](base + w), *int_to_ptr[u32](src + 4 * k));
+                w = (w + 4) % RING;
+            }
+        }
+        written += frames * 4;
+    }
+    if (!unsafe { running } && (go || unsafe { written } >= PERIOD)) { start(); }
+    return frames * frame_in;
+}
+
+// The stream's interrupt: whether a period has been played since. Once
+// its writer is gone (close) and what it wrote has played, the stream
+// stops.
+pub fn interrupt() bool {
+    if (!unsafe { found }) { return false; }
+    let s = unsafe { sd };
+    let sts = r8(s + SD_STS);
+    if ((sts & 0x1C) == 0) { return false; }
+    w8(s + SD_STS, sts & 0x1C);
+    unsafe { completions += 1; }
+    update();
+    if (unsafe { closing && played >= end_at }) {
+        stop();
+        unsafe { closing = false; }
+    }
+    return true;
+}
+
+// A writer comes: whatever the last one left playing stops.
+pub fn open() {
+    if (unsafe { closing }) {
+        unsafe { closing = false; }
+        stop();
+    }
+}
+
+// The writer is gone: what it wrote plays out (started, if it was less
+// than a period), and then the stream stops, at an interrupt.
+pub fn close() {
+    if (!unsafe { found }) { return; }
+    if (unsafe { written == played }) {
+        stop();
+        return;
+    }
+    start();
+    unsafe {
+        end_at = written + TAIL;
+        closing = true;
+    }
+}
