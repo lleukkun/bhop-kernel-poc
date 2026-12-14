@@ -1977,6 +1977,13 @@ var t_pending: [512]u64;         // the signals sent to it that will end it
 var t_killed: [512]bool;         // to end quietly, its process ending or calling execve
 var t_vfork_parent: [512]usize;  // the task waiting for this vfork child to exec or end, or NONE
 var t_nr: [512]u64;              // its last system call (/proc/tasks)
+var t_utime: [512]u64;           // its time in its program, nanos
+var t_stime: [512]u64;           // and in the kernel for it
+var t_gone_utime: [512]u64;      // at a process's first thread: its ended threads'
+var t_gone_stime: [512]u64;
+var t_cutime: [512]u64;          // at a process's first thread: its children's that it waited for, theirs included
+var t_cstime: [512]u64;
+var t_born: [512]u64;            // when it started, nanos since boot
 var current: usize;
 var ticks: u64;
 
@@ -2020,6 +2027,13 @@ fn new_task() usize {
             t_gs[k] = 0;
             t_loading[k] = 0;
             t_kernel[k] = false;
+            t_utime[k] = 0;
+            t_stime[k] = 0;
+            t_gone_utime[k] = 0;
+            t_gone_stime[k] = 0;
+            t_cutime[k] = 0;
+            t_cstime[k] = 0;
+            t_born[k] = nanos();
             t_state[k] = DEAD;          // claimed: freed again if it never starts
             return k;
         }
@@ -2075,7 +2089,64 @@ fn fresh_frame(frame: usize, entry: usize, sp: usize) {
     reset_fpu(frame - 520);
 }
 
+// ---- CPU time ----------------------------------------------------------------
+
+// The running task's time is counted where the CPU crosses between its
+// program and the kernel (system calls, exceptions and interrupts) and
+// where tasks switch: what went by since the last count goes to it, as
+// user or as system time. Time waiting with nothing to run goes to none.
+var counted_to: u64;
+
+fn charge(user: bool) {
+    let now = nanos();
+    unsafe {
+        let d = if (now > counted_to) now - counted_to else 0;
+        counted_to = now;
+        if (user) { t_utime[current] += d; } else { t_stime[current] += d; }
+    }
+}
+
+fn uncounted() { unsafe { counted_to = nanos(); } }
+
+// A process's time, user and system, of its threads running and ended.
+fn process_times(tgid: usize) (u64, u64) {
+    var (u, sy): (u64, u64) = (0, 0);
+    for (k in (1 as usize)..MAX_TASKS) {
+        let st = unsafe { t_state[k] };
+        if (st == FREE || st == DEAD || proc_of(k).tgid != tgid) { continue; }
+        unsafe {
+            u += t_utime[k] + t_gone_utime[k];
+            sy += t_stime[k] + t_gone_stime[k];
+        }
+    }
+    return (u, sy);
+}
+
+// The task that keeps a process's totals (its first thread's), or NONE.
+fn process_task(tgid: usize) usize { return find_task(tgid); }
+
+// Child k, ended, is waited for: its time, and its own children's, are
+// the running process's children's now.
+fn reaped(k: usize) {
+    let me = process_task(unsafe { cur.tgid });
+    if (me == NONE) { return; }
+    unsafe {
+        t_cutime[me] += t_utime[k] + t_gone_utime[k] + t_cutime[k];
+        t_cstime[me] += t_stime[k] + t_gone_stime[k] + t_cstime[k];
+    }
+}
+
+// Nanos as clock ticks (USER_HZ, 100 a second), and as a struct timeval.
+fn clock_ticks(ns: u64) usize { return (ns / 10000000) as usize; }
+fn put_timeval(at: usize, ns: u64) {
+    unsafe {
+        *int_to_ptr[u64](at) = ns / 1000000000;
+        *int_to_ptr[u64](at + 8) = (ns % 1000000000) / 1000;
+    }
+}
+
 fn switch_to(k: usize) {
+    charge(false);                                          // the kernel's time so far, the leaving task's
     unsafe {
         let prev = current;
         t_state[k] = RUNNING;
@@ -2171,9 +2242,11 @@ fn run_next() {
                     return;
                 }
             }
+            charge(false);
             idle = true;
             idle_wait();
             idle = false;
+            uncounted();
         }
     }
 }
@@ -2251,6 +2324,14 @@ fn exit_thread() {
         release_sighand(cur.sighand);
         cur.sighand = 0;
         cur.fdt = 0;
+        if (pid != tgid) {                                  // its time, the process's from now on
+            charge(false);
+            let first = process_task(tgid);
+            if (first != NONE) {
+                t_gone_utime[first] += t_utime[me];
+                t_gone_stime[first] += t_stime[me];
+            }
+        }
         t_state[me] = if (pid == tgid) ZOMBIE else DEAD;   // not alive: group_alive leaves it out
         let last = !group_alive(tgid);
         if (last && graphics && fb_owner == tgid) { text_mode(); }
@@ -2828,15 +2909,18 @@ fn sys_wait4(pid_in: usize, wstatus: usize, options: usize, rusage: usize) i64 {
         }
         if (rusage != 0 && user_ok(rusage, 144, true)) {
             for (i in (0 as usize)..18) { *int_to_ptr[u64](rusage + 8 * i) = 0; }
+            put_timeval(rusage, t_utime[k] + t_gone_utime[k] + t_cutime[k]);
+            put_timeval(rusage + 16, t_stime[k] + t_gone_stime[k] + t_cstime[k]);
         }
     }
+    reaped(k);
     free_task(k);
     return pid as i64;
 }
 
 // waitid(P_ALL or P_PID, ...): as wait4, with WNOWAIT to leave the child
 // to wait for again.
-fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
+fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize, rusage: usize) i64 {
     let pid: i64 = if (idtype == 1) sign32(id) else if (idtype == 2) -sign32(id) else -1;   // P_PID, P_PGID
     if (idtype > 2) { return -EINVAL; }
     if (info != 0 && !user_ok(info, 128, true)) { return -EFAULT; }
@@ -2866,10 +2950,23 @@ fn sys_waitid(idtype: usize, id: usize, info: usize, options: usize) i64 {
                 *int_to_ptr[u32](info + 8) = if (status >= SIGNALLED) 2 else 1;   // CLD_KILLED, CLD_EXITED
                 *int_to_ptr[u32](info + 16) = proc_of(k).tgid as u32;
                 *int_to_ptr[u32](info + 24) = (if (status >= SIGNALLED) status - SIGNALLED else status & 255) as u32;
+                *int_to_ptr[u64](info + 32) = clock_ticks(t_utime[k] + t_gone_utime[k] + t_cutime[k]) as u64;   // si_utime
+                *int_to_ptr[u64](info + 40) = clock_ticks(t_stime[k] + t_gone_stime[k] + t_cstime[k]) as u64;   // si_stime
             }
         }
     }
-    if (k != MAX_TASKS && (options & 0x01000000) == 0) { free_task(k); }   // not WNOWAIT
+    if (rusage != 0 && k != MAX_TASKS) {
+        if (!user_ok(rusage, 144, true)) { return -EFAULT; }
+        unsafe {
+            for (i in (0 as usize)..18) { *int_to_ptr[u64](rusage + 8 * i) = 0; }
+            put_timeval(rusage, t_utime[k] + t_gone_utime[k] + t_cutime[k]);
+            put_timeval(rusage + 16, t_stime[k] + t_gone_stime[k] + t_cstime[k]);
+        }
+    }
+    if (k != MAX_TASKS && (options & 0x01000000) == 0) {   // not WNOWAIT
+        reaped(k);
+        free_task(k);
+    }
     return 0;
 }
 
@@ -3558,6 +3655,7 @@ let AT_FDCWD: usize = 0xFFFFFF9C;      // -100, as the low 32 bits of a register
 
 @export("ksyscall")
 fn ksyscall(frame: usize) {
+    charge(true);                                           // the program's time, till its call
     lock_take();
     unsafe { full_pending = false; }
     poll_keys();
@@ -3696,7 +3794,7 @@ fn ksyscall(frame: usize) {
         102, 104, 107, 108 => 0,                            // the ids: root
         95 => sys_umask(a),
         97 => sys_prlimit(0, a, 0, b),                      // getrlimit
-        98 => sys_getrusage(b),
+        98 => sys_getrusage(a, b),
         99 => sys_sysinfo(a),
         100 => sys_times(a),
         221 => if (kind_of(a) == 0) -EBADF else 0,              // fadvise64: advice, taken as read
@@ -3741,7 +3839,7 @@ fn ksyscall(frame: usize) {
         232, 281 => sys_epoll_wait(a, b, c, deadline_ms(d)),   // epoll_wait, epoll_pwait
         233 => sys_epoll_ctl(a, b, c, d),
         234 => sys_kill(a, c),                              // tgkill: the signal is for the process
-        247 => sys_waitid(a, b, c, d),
+        247 => sys_waitid(a, b, c, d, e),
         257 => sys_openat(a, b, c, d),
         258 => sys_mkdirat(a, b, c),
         263 => sys_unlinkat(a, b, c),
@@ -3809,6 +3907,7 @@ fn ksyscall(frame: usize) {
     }
     syscall_signals(frame, nr, restarting);
     lock_drop();
+    charge(false);                                          // the kernel's, for the call
 }
 
 // ---- descriptors --------------------------------------------------------------
@@ -8428,9 +8527,22 @@ fn proc_task_file(path: []u8, what: usize, k: usize, tid: usize) {
         l = put_dec(mut b[..], l, p.pgid);
         l = put_s(mut b[..], l, " ");
         l = put_dec(mut b[..], l, p.sid);
-        l = put_s(mut b[..], l, " 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 ");
+        l = put_s(mut b[..], l, " 0 -1 4194304 0 0 0 0 ");
+        // utime, stime, cutime and cstime: the process's for its first
+        // thread, else the thread's own; then its start, in clock ticks.
+        charge(false);
+        let first = process_task(p.tgid);
+        let (u, sy) = if (tid == p.tgid) process_times(p.tgid) else unsafe { (t_utime[k], t_stime[k]) };
+        let (cu, cs) = if (first == NONE) (0 as u64, 0 as u64) else unsafe { (t_cutime[first], t_cstime[first]) };
+        for (v in [4]u64{ u, sy, cu, cs }) {
+            l = put_dec(mut b[..], l, clock_ticks(v));
+            l = put_s(mut b[..], l, " ");
+        }
+        l = put_s(mut b[..], l, "20 0 ");
         l = put_dec(mut b[..], l, threads);
-        l = put_s(mut b[..], l, " 0 0 ");
+        l = put_s(mut b[..], l, " 0 ");
+        l = put_dec(mut b[..], l, clock_ticks(unsafe { t_born[k] }));
+        l = put_s(mut b[..], l, " ");
         l = put_dec(mut b[..], l, npages * mm.PAGE);
         l = put_s(mut b[..], l, " ");
         l = put_dec(mut b[..], l, resident_pages(k));
@@ -11432,7 +11544,12 @@ fn cpu_relax_now() { unsafe { cpu_relax(); } }
 
 fn sys_clock_gettime(which: usize, ts: usize) i64 {
     if (!user_ok(ts, 16, true)) { return -EFAULT; }
-    let ns = if (is_wall_clock(which)) wall_nanos() else nanos();
+    var ns = if (is_wall_clock(which)) wall_nanos() else nanos();
+    if (which == 2 || which == 3) {                         // CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID
+        charge(false);
+        let (u, sy) = if (which == 2) process_times(unsafe { cur.tgid }) else unsafe { (t_utime[current], t_stime[current]) };
+        ns = u + sy;
+    }
     unsafe {
         *int_to_ptr[u64](ts) = ns / 1000000000;
         *int_to_ptr[u64](ts + 8) = ns % 1000000000;
@@ -11600,18 +11717,48 @@ fn sys_prlimit(pid: usize, resource: usize, new: usize, old: usize) i64 {
     return 0;
 }
 
-fn sys_getrusage(ru: usize) i64 {
+// getrusage: RUSAGE_SELF (0), RUSAGE_CHILDREN (-1) or RUSAGE_THREAD (1).
+// The times; the rest 0. Not ru_maxrss either: no count of resident pages
+// is kept, and counting them walks the page tables, too slow for those
+// who ask often (with it, Firefox's sound broke up).
+fn sys_getrusage(who: usize, ru: usize) i64 {
+    let w = sign32(who);
+    if (w != 0 && w != -1 && w != 1) { return -EINVAL; }
     if (!user_ok(ru, 144, true)) { return -EFAULT; }
-    for (i in (0 as usize)..18) { unsafe { *int_to_ptr[u64](ru + 8 * i) = 0; } }
+    charge(false);
+    let first = process_task(unsafe { cur.tgid });
+    var (u, sy) = process_times(unsafe { cur.tgid });
+    if (w == 1) {
+        u = unsafe { t_utime[current] };
+        sy = unsafe { t_stime[current] };
+    } else if (w == -1) {
+        u = if (first == NONE) 0 else unsafe { t_cutime[first] };
+        sy = if (first == NONE) 0 else unsafe { t_cstime[first] };
+    }
+    unsafe {
+        for (i in (0 as usize)..18) { *int_to_ptr[u64](ru + 8 * i) = 0; }
+        put_timeval(ru, u);
+        put_timeval(ru + 16, sy);
+    }
     return 0;
 }
 
+// times: the process's time and its children's, in clock ticks; the clock
+// ticks since boot.
 fn sys_times(buf: usize) i64 {
     if (buf != 0) {
         if (!user_ok(buf, 32, true)) { return -EFAULT; }
-        for (i in (0 as usize)..4) { unsafe { *int_to_ptr[u64](buf + 8 * i) = 0; } }
+        charge(false);
+        let (u, sy) = process_times(unsafe { cur.tgid });
+        let first = process_task(unsafe { cur.tgid });
+        unsafe {
+            *int_to_ptr[u64](buf) = clock_ticks(u) as u64;
+            *int_to_ptr[u64](buf + 8) = clock_ticks(sy) as u64;
+            *int_to_ptr[u64](buf + 16) = if (first == NONE) 0 else clock_ticks(t_cutime[first]) as u64;
+            *int_to_ptr[u64](buf + 24) = if (first == NONE) 0 else clock_ticks(t_cstime[first]) as u64;
+        }
     }
-    return (nanos() / 10000000) as i64;                     // clock ticks, 100 a second
+    return clock_ticks(nanos()) as i64;
 }
 
 var umask_now: usize;
@@ -11651,8 +11798,17 @@ fn exception_name(v: u64) str {
 
 // A fault in a program ends it, by the signal Linux would send; one in the
 // kernel stops the machine.
+// An exception or interrupt: its time in the kernel is the running task's,
+// and before it, if the CPU was in its program, the program's.
 @export("kexception")
 fn kexception(frame: usize) {
+    let from_user = unsafe { ((*int_to_ptr[IntFrame](frame)).cs & 3) == 3 };
+    if (from_user) { charge(true); }
+    handle_exception(frame);
+    if (from_user) { charge(false); }
+}
+
+fn handle_exception(frame: usize) {
     let f = unsafe { int_to_ptr[IntFrame](frame) };
     let (vector, from_user, rip) = unsafe { ((*f).vector, ((*f).cs & 3) == 3, (*f).rip) };
     if (vector >= 32) {

@@ -609,6 +609,17 @@ are the same byte for byte, and boots the one built on the OS
 or waits (and on what), its last system call and its name (`prctl
 PR_SET_NAME`, which Firefox gives its threads).
 
+CPU time is counted as Linux counts it, per thread, in nanoseconds: in
+its program (user time) where it enters the kernel, and in the kernel
+(system time) where it goes back or another task runs; waiting with
+nothing to run counts for no one. A process's time includes its ended
+threads', and its children's once it waits for them. `getrusage`
+(`RUSAGE_SELF`, `RUSAGE_CHILDREN`, `RUSAGE_THREAD`), `times`, `wait4`'s
+and `waitid`'s usage, the CPU-time clocks of `clock_gettime` and
+`/proc/PID/stat` report it, so zsh's `time` does: building the kernel on
+the OS takes `1.08s user 0.75s system 98% cpu 1.856 total`. `user/cputime`
+checks them.
+
 ## How
 
 The tree: `arch/x86/` holds what an arm64 port would replace, `kernel/`

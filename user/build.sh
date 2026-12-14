@@ -26,7 +26,7 @@ root=../build/root
 rm -rf "$root"
 mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu"
 CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target x86_64-linux-musl -static -O2 -Wall -Wextra"
-for p in hello upper crash fork spin unix inet kms evtest pty tone epollet; do
+for p in hello upper crash fork spin unix inet kms evtest pty tone epollet cputime; do
     $CC -o "$root/bin/$p" "$p.c"
 done
 cc -O2 -Wall -Wextra -o "$root/bin/hello-glibc" hello.c
