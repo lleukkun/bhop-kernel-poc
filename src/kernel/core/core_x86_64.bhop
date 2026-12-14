@@ -1,0 +1,872 @@
+// The OS kernel's x86-64 parts (core.bhop has the rest): what only the
+// PC has, and the CPU's own ways of doing what core.bhop asks for.
+
+import "kernel/mm";
+import "kernel/acpi";
+import "arch/x86/apic";
+import "drivers/vga";
+import "drivers/pci";
+import "drivers/bochs";
+import "drivers/usb";
+import "drivers/hda";
+
+extern fn outb(port: u16, value: u8);
+extern fn inb(port: u16) u8;
+extern fn read_cr2() usize;
+extern fn ltr(selector: u16);
+extern fn lidt(base: usize, limit: u16);
+extern fn cpu_relax();
+extern fn tss_address() usize;
+extern fn idt_address() usize;
+extern fn gdt_address() usize;
+extern fn isr_address(n: usize) usize;
+extern fn syscall_entry_address() usize;
+extern fn set_full_return(rcx: u64, r11: u64);
+extern fn wrmsr(msr: u32, value: u64);
+extern fn rdmsr(msr: u32) u64;
+
+// uname's machine, and /proc/cpuinfo.
+let MACHINE: str = "x86_64";
+let CPUINFO: str = "processor\t: 0\nvendor_id\t: BunnyHopper\nmodel name\t: a CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 512 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2 syscall nx lm\n\n";
+
+let FS_BASE: u32 = 0xC0000100;
+let GS_BASE: u32 = 0xC0000101;                          // the user's: the kernel has no use for GS
+
+// The program's thread pointer (FS's base), and its GS base.
+fn tls_base() u64 { return unsafe { rdmsr(FS_BASE) }; }
+fn set_tls_base(v: u64) { unsafe { wrmsr(FS_BASE, v); } }
+fn user_gs() u64 { return unsafe { rdmsr(GS_BASE) }; }
+fn set_user_gs(v: u64) { unsafe { wrmsr(GS_BASE, v); } }
+
+// ---- the console: VGA's text screen, COM1, the PS/2 keyboard ----
+
+fn show_cell(i: usize, v: u16) { unsafe { *cell(i) = v; } }
+
+fn serial_read() u8 { return unsafe { inb(COM1) }; }
+
+fn keyboard_drain() {
+    unsafe { while ((inb(0x64) & 1) != 0) { _ = inb(0x60); } }
+}
+
+// The TSC's rate, against the PIT.
+fn counter_per_ms() u64 { return vga.tsc_per_ms(); }
+
+// The interrupt controllers: the local APIC and IO-APIC if there are, and
+// the PS/2 mouse's interrupt to whichever has the pins.
+fn interrupts_init() {
+    apic_init();
+    if (mouse_init()) {
+        if (unsafe { ioapic }) {
+            _ = apic.route_isa(12, 44);
+        } else {
+            unsafe {
+                outb(0x21, inb(0x21) & 0xFB);               // the cascade
+                outb(0xA1, inb(0xA1) & 0xEF);               // IRQ 12
+            }
+        }
+    }
+}
+
+// PCI device i's interrupt, to vector: -1 if it has none, 0 for MSI, or
+// the pin's line (through the IO-APIC).
+fn pci_interrupt(i: usize, vector: u64) i64 {
+    if (msi(i, vector)) { return 0; }
+    if (!unsafe { ioapic }) { return -1; }
+    let l = (pci.read32(i, 0x3C) & 0xFF) as usize;          // the line the firmware routed the pin to
+    if (l > 0 && l < 16 && apic.route_pci(l, vector as u32)) { return l as i64; }
+    return -1;
+}
+
+// The legacy IDE channels' IRQ 14 and 15, through the IO-APIC: whether
+// they come.
+fn legacy_ide_interrupts() bool {
+    return unsafe { ioapic } && apic.route_isa(14, IRQ_IDE as u32) && apic.route_isa(15, (IRQ_IDE + 1) as u32);
+}
+
+// The end of a device's interrupt.
+fn device_eoi() { apic.eoi(); }
+
+let COM1: u16 = 0x3F8;
+
+fn cell(i: usize) *u16 { return unsafe { int_to_ptr[u16](mm.DIRECT + 0xB8000 + 2 * i) }; }
+
+fn place_cursor() {
+    unsafe {
+        let at = (row * 80 + min_u(col, 79)) as u16;
+        outb(0x3D4, 0x0F);
+        outb(0x3D5, (at & 0xFF) as u8);
+        outb(0x3D4, 0x0E);
+        outb(0x3D5, (at >> 8) as u8);
+    }
+}
+
+// The UART at 115200 8N1. The FIFO stays as it is: switching it on would
+// drop what QEMU has already received.
+fn serial_init() {
+    unsafe {
+        outb(COM1 + 1, 0x00);     // no interrupts
+        outb(COM1 + 3, 0x80);     // DLAB on
+        outb(COM1 + 0, 0x01);     // 115200 baud
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x03);     // 8N1, DLAB off
+        outb(COM1 + 4, 0x0B);
+    }
+}
+
+fn serial_byte(b: u8) {
+    unsafe {
+        while ((inb(COM1 + 5) & 0x20) == 0) {}
+        outb(COM1, b);
+    }
+}
+
+fn serial_ready() bool { return unsafe { (inb(COM1 + 5) & 1) != 0 }; }
+
+fn keyboard_interrupt() {
+    let status = unsafe { inb(0x64) };
+    if ((status & 1) == 0) { return; }
+    let code = unsafe { inb(0x60) };
+    if ((status & 0x20) != 0) {                             // the mouse's
+        mouse_byte(code);
+        return;
+    }
+    scancode(code);
+}
+
+fn cpu_init() {
+    unsafe {
+        // The TSS: where the stack is when ring 3 is interrupted (each task's
+        // own, set_kernel_stack), and no I/O permission map.
+        let tss = tss_address() as u64;
+        *int_to_ptr[u16](tss as usize + 102) = 104;
+        let gdt = gdt_address();
+        *int_to_ptr[u64](gdt + 0x28) = 103 | ((tss & 0xFFFFFF) << 16) | ((0x89 as u64) << 40) | (((tss >> 24) & 0xFF) << 56);
+        *int_to_ptr[u64](gdt + 0x30) = tss >> 32;
+        ltr(0x28);
+        // CPU exceptions 0-31, the 8259's interrupts 32-47 and devices'
+        // MSIs 48-62 (63: the local APIC's spurious one) go to os.S's isr_N;
+        // int3 may come from ring 3.
+        let idt = idt_address();
+        for (i in 0..(64 as usize)) {
+            let at = isr_address(i) as u64;
+            let kind: u64 = if (i == 3) 0xEE else 0x8E;
+            *int_to_ptr[u64](idt + 16 * i) = (at & 0xFFFF) | ((0x08 as u64) << 16) | (kind << 40) | (((at >> 16) & 0xFFFF) << 48);
+            *int_to_ptr[u64](idt + 16 * i + 8) = at >> 32;
+        }
+        lidt(idt, 64 * 16 - 1);
+        // syscall: on in EFER, to syscall_entry in ring 0, back to ring 3's
+        // selectors (0x18 + 8 = data, + 16 = code), with IF, DF, TF and AC cleared.
+        wrmsr(0xC0000080, rdmsr(0xC0000080) | 1);
+        wrmsr(0xC0000081, ((0x10 as u64) << 48) | ((0x08 as u64) << 32));
+        wrmsr(0xC0000082, syscall_entry_address() as u64);
+        wrmsr(0xC0000084, 0x47700);
+    }
+}
+
+// Text mode's font and palette, from boot: mode 13h overwrites both.
+var font: [8192]u8;
+
+var dac: [768]u8;
+
+fn save_text_mode() {
+    unsafe {
+        vga.font_plane();
+        for (i in (0 as usize)..8192) { font[i] = *int_to_ptr[u8](mm.DIRECT + 0xA0000 + i); }
+        vga.set_text_mode();
+        for (i in (0 as usize)..256) {
+            let c = vga.get_colour(i as u8);
+            for (k in (0 as usize)..3) { dac[3 * i + k] = c[k]; }
+        }
+    }
+}
+
+fn graphics_mode() {
+    splash_text();
+    unsafe {
+        if (graphics) { return; }
+        graphics = true;
+        fb_owner = cur.tgid;
+        vga.set_mode_13h();
+        for (i in (0 as usize)..65536) { *int_to_ptr[u8](mm.DIRECT + 0xA0000 + i) = 0; }
+    }
+}
+
+fn text_mode() {
+    unsafe {
+        let (w, _) = bochs.mode();
+        if (w != 0) { bochs.off(); }
+        vga.set_text_mode();
+        vga.font_plane();
+        for (i in (0 as usize)..8192) { *int_to_ptr[u8](mm.DIRECT + 0xA0000 + i) = font[i]; }
+        vga.set_text_mode();
+        for (i in (0 as usize)..256) { vga.set_colour(i as u8, dac[3 * i], dac[3 * i + 1], dac[3 * i + 2]); }
+        graphics = false;
+        fb_owner = 0;
+        for (i in (0 as usize)..2000) { *cell(i) = screen[i]; }
+        place_cursor();
+    }
+}
+
+// The 8259 interrupt controllers, moved to vectors 32-47, with only the
+// timer (IRQ 0) and the keyboard (IRQ 1) let through; and the PIT at 1000
+// ticks a second.
+fn timer_init() {
+    unsafe {
+        outb(0x20, 0x11);
+        outb(0xA0, 0x11);
+        outb(0x21, 32);
+        outb(0xA1, 40);
+        outb(0x21, 4);
+        outb(0xA1, 2);
+        outb(0x21, 1);
+        outb(0xA1, 1);
+        outb(0x21, 0xFC);
+        outb(0xA1, 0xFF);
+        outb(0x43, 0x34);                                   // channel 0, rate generator
+        let divisor: u16 = 1193;                            // 1193182 Hz / 1000
+        outb(0x40, (divisor & 0xFF) as u8);
+        outb(0x40, (divisor >> 8) as u8);
+    }
+}
+
+// An interrupt: the timer wakes what waits for the clock, takes keys, and,
+// in a program, ends its time slice every SLICE_TICKS; the keyboard gives
+// a key.
+fn interrupt(vector: u64, from_user: bool) {
+    if (vector >= 48) {
+        device_interrupt(vector);
+        return;
+    }
+    if (vector == 33) {
+        keyboard_interrupt();
+        pin_eoi();
+        poll_keys();
+        return;
+    }
+    if (vector == 44) {
+        mouse_interrupt();
+        if (unsafe { ioapic }) { apic.eoi(); } else { unsafe { outb(0xA0, 0x20); outb(0x20, 0x20); } }
+        poll_keys();
+        return;
+    }
+    if (vector != 32) {
+        if (vector != 39 && vector != 47) {                 // not spurious
+            unsafe {
+                if (vector >= 40) { outb(0xA0, 0x20); }
+                outb(0x20, 0x20);
+            }
+        }
+        return;
+    }
+    timer_tick(from_user);
+}
+
+fn i8042_wait_write() bool {
+    for (_ in 0..(100000 as usize)) { if ((unsafe { inb(0x64) } & 2) == 0) { return true; } }
+    return false;
+}
+
+fn i8042_read() i64 {
+    for (_ in 0..(100000 as usize)) {
+        if ((unsafe { inb(0x64) } & 1) != 0) { return unsafe { inb(0x60) } as i64; }
+    }
+    return -1;
+}
+
+fn i8042_command(c: u8) bool {
+    if (!i8042_wait_write()) { return false; }
+    unsafe { outb(0x64, c); }
+    return true;
+}
+
+fn mouse_command(b: u8) bool {
+    if (!i8042_command(0xD4) || !i8042_wait_write()) { return false; }
+    unsafe { outb(0x60, b); }
+    return i8042_read() == 0xFA;                            // ACK
+}
+
+// Finds the mouse and has it send its movements: whether there is one.
+fn mouse_init() bool {
+    if (!i8042_command(0xA8)) { return false; }             // the second port on
+    if (!i8042_command(0x20)) { return false; }
+    let config = i8042_read();
+    if (config < 0) { return false; }
+    let c = ((config as usize) | 2) & ~(0x20 as usize);     // its interrupt on, its clock on
+    if (!i8042_command(0x60) || !i8042_wait_write()) { return false; }
+    unsafe { outb(0x60, c as u8); }
+    if (!mouse_command(0xF6)) { return false; }            // defaults
+    // The wheel: sample rates 200, 100, 80 in a row ask for it, and the
+    // mouse then says it is an IntelliMouse, ID 3, with a fourth byte.
+    unsafe { mouse_size = 3; }
+    if (mouse_command(0xF3) && mouse_command(200) && mouse_command(0xF3) && mouse_command(100)
+        && mouse_command(0xF3) && mouse_command(80) && mouse_command(0xF2) && i8042_read() == 3) {
+        unsafe { mouse_size = 4; }
+    }
+    if (!mouse_command(0xF4)) { return false; }            // report
+    unsafe { mouse_present = true; }
+    return true;
+}
+
+fn mouse_interrupt() {
+    let status = unsafe { inb(0x64) };
+    if ((status & 1) == 0) { return; }
+    let b = unsafe { inb(0x60) };
+    if ((status & 0x20) != 0) { mouse_byte(b); } else { scancode(b); }
+}
+
+fn apic_init() {
+    if (!apic.init(SPURIOUS as u32)) {
+        say("interrupts: 8259, no local APIC\n");
+        return;
+    }
+    if (unsafe { no_ioapic } || !acpi.init(acpi.find_rsdp()) || !apic.ioapic_init()
+        || !apic.route_isa(0, 32) || !apic.route_isa(1, 33)) {
+        say("interrupts: 8259 through the local APIC\n");
+        return;
+    }
+    unsafe {
+        outb(0x21, 0xFF);                                   // the 8259 masked: the IO-APIC has its pins
+        outb(0xA1, 0xFF);
+        ioapic = true;
+    }
+    apic.lint0_off();
+    say("interrupts: IO-APIC, ");
+    say_u64(apic.ioapic_inputs(0) as u64);
+    say(" inputs; the timer on ");
+    say_u64(apic.isa_input(0) as u64);
+    say(", the keyboard on ");
+    say_u64(apic.isa_input(1) as u64);
+    say("\n");
+}
+
+// The end of the timer's or the keyboard's interrupt, to whichever sent it.
+fn pin_eoi() {
+    if (unsafe { ioapic }) {
+        apic.eoi();
+    } else {
+        unsafe { outb(0x20, 0x20); }
+    }
+}
+
+// MSI for PCI device i, to vector on this CPU: whether it has one.
+fn msi(i: usize, vector: u64) bool {
+    if (!apic.present()) { return false; }
+    return pci.enable_msi(i, apic.msi_address(), vector as u32);
+}
+
+fn cmos(reg: u8) u8 {
+    unsafe {
+        outb(0x70, reg);
+        return inb(0x71);
+    }
+}
+
+// The CMOS clock (UTC under QEMU), read twice the same between updates.
+fn rtc_init() {
+    var t = [6]i64{};
+    var again = true;
+    var tries: usize = 0;
+    while (again) {
+        tries += 1;
+        if (tries > 10) {                                   // never the same twice: the clock counts from boot
+            say("rtc: no steady reading; the clock starts at 1970\n");
+            return;
+        }
+        var spins: usize = 0;
+        while ((cmos(0x0A) & 0x80) != 0 && spins < 10000000) {   // an update takes under 2 ms
+            cpu_relax_now();
+            spins += 1;
+        }
+        var u = [6]i64{};
+        let regs = [6]u8{ 0x00, 0x02, 0x04, 0x07, 0x08, 0x09 };
+        for (i in 0..(6 as usize)) { u[i] = cmos(regs[i]) as i64; }
+        again = false;
+        for (i in 0..(6 as usize)) {
+            if (u[i] != t[i]) { again = true; }
+            t[i] = u[i];
+        }
+    }
+    let b = cmos(0x0B);
+    let pm = (t[2] & 0x80) != 0;
+    t[2] &= 0x7F;
+    if ((b & 4) == 0) {                                     // BCD
+        for (i in 0..(6 as usize)) { t[i] = (t[i] >> 4) * 10 + (t[i] & 15); }
+    }
+    if ((b & 2) == 0) {                                     // 12-hour
+        if (t[2] == 12) { t[2] = 0; }
+        if (pm) { t[2] += 12; }
+    }
+    let days = days_from_civil(2000 + t[5], t[4], t[3]);
+    let secs = days * 86400 + t[2] * 3600 + t[1] * 60 + t[0];
+    unsafe { boot_epoch = if (secs > 0) secs as u64 - nanos() / 1000000000 else 0; }
+}
+
+fn cpu_relax_now() { unsafe { cpu_relax(); } }
+
+// ---- registers: what os.S saves ----
+
+// What os.S's syscall_entry saved: the program's registers.
+struct SysFrame {
+    r15: u64; r14: u64; r13: u64; r12: u64; rbp: u64; rbx: u64;
+    r9: u64; r8: u64; r10: u64; rdx: u64; rsi: u64; rdi: u64;
+    rax: u64; rip: u64; rflags: u64; rsp: u64;
+}
+
+// The program's registers, as the sigcontext of a signal frame has them.
+struct UCtx: Plain {
+    r8: u64; r9: u64; r10: u64; r11: u64; r12: u64; r13: u64; r14: u64; r15: u64;
+    rdi: u64; rsi: u64; rbp: u64; rbx: u64; rdx: u64; rax: u64; rcx: u64; rsp: u64;
+    rip: u64; rflags: u64;
+}
+
+var full_pending: bool;                 // the system call returns with every register, through iretq
+
+var full_rcx: u64;
+
+var full_r11: u64;
+
+fn from_sysframe(frame: usize) UCtx {
+    unsafe {
+        let f = *int_to_ptr[SysFrame](frame);
+        return UCtx{
+            r8 = f.r8, r9 = f.r9, r10 = f.r10, r11 = if (full_pending) full_r11 else f.rflags,
+            r12 = f.r12, r13 = f.r13, r14 = f.r14, r15 = f.r15, rdi = f.rdi, rsi = f.rsi, rbp = f.rbp,
+            rbx = f.rbx, rdx = f.rdx, rax = f.rax, rcx = if (full_pending) full_rcx else f.rip,
+            rsp = f.rsp, rip = f.rip, rflags = f.rflags,
+        };
+    }
+}
+
+fn to_sysframe(frame: usize, c: UCtx, full: bool) {
+    unsafe {
+        *int_to_ptr[SysFrame](frame) = SysFrame{
+            r15 = c.r15, r14 = c.r14, r13 = c.r13, r12 = c.r12, rbp = c.rbp, rbx = c.rbx,
+            r9 = c.r9, r8 = c.r8, r10 = c.r10, rdx = c.rdx, rsi = c.rsi, rdi = c.rdi,
+            rax = c.rax, rip = c.rip, rflags = c.rflags, rsp = c.rsp,
+        };
+        if (full) {
+            full_pending = true;
+            full_rcx = c.rcx;
+            full_r11 = c.r11;
+            set_full_return(c.rcx, c.r11);
+        }
+    }
+}
+
+fn from_intframe(frame: usize) UCtx {
+    unsafe {
+        let f = *int_to_ptr[IntFrame](frame);
+        return UCtx{
+            r8 = f.r8, r9 = f.r9, r10 = f.r10, r11 = f.r11, r12 = f.r12, r13 = f.r13, r14 = f.r14,
+            r15 = f.r15, rdi = f.rdi, rsi = f.rsi, rbp = f.rbp, rbx = f.rbx, rdx = f.rdx, rax = f.rax,
+            rcx = f.rcx, rsp = f.rsp, rip = f.rip, rflags = f.rflags,
+        };
+    }
+}
+
+fn to_intframe(frame: usize, c: UCtx) {
+    unsafe {
+        let f = int_to_ptr[IntFrame](frame);
+        (*f).r8 = c.r8; (*f).r9 = c.r9; (*f).r10 = c.r10; (*f).r11 = c.r11; (*f).r12 = c.r12;
+        (*f).r13 = c.r13; (*f).r14 = c.r14; (*f).r15 = c.r15; (*f).rdi = c.rdi; (*f).rsi = c.rsi;
+        (*f).rbp = c.rbp; (*f).rbx = c.rbx; (*f).rdx = c.rdx; (*f).rax = c.rax; (*f).rcx = c.rcx;
+        (*f).rsp = c.rsp; (*f).rip = c.rip; (*f).rflags = c.rflags;
+    }
+}
+
+// The end of a system call: signals, and its restart.
+fn syscall_signals(frame: usize, nr: u64, restarting: bool) {
+    let me = unsafe { current };
+    if (!restarting && unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] && stopped_count == 0 }) { return; }
+    var c = from_sysframe(frame);
+    if (deliver(mut c, frame - 520, nr, restarting)) { to_sysframe(frame, c, unsafe { full_pending }); }
+}
+
+// The end of an interrupt or exception in a program: signals.
+fn interrupt_signals(frame: usize) {
+    let me = unsafe { current };
+    if (unsafe { t_pending[me] == 0 && !t_has_saved[me] && !t_killed[me] && stopped_count == 0 }) { return; }
+    var c = from_intframe(frame);
+    if (deliver(mut c, (frame & ~(15 as usize)) - 512, 0, false)) { to_intframe(frame, c); }
+}
+
+// rt_sigreturn: everything back from the frame, whose ucontext is where
+// the stack is now (the handler's ret took the return address).
+fn sys_sigreturn(frame: usize) i64 {
+    let uc = unsafe { (*int_to_ptr[SysFrame](frame)).rsp } as usize;
+    if (!user_ok(uc, 304, false)) {
+        say_name();
+        say(": bad signal frame\n");
+        do_exit(SIGNALLED + 11);
+    }
+    var c = unsafe { *int_to_ptr[UCtx](uc + 40) };
+    c.rflags = (c.rflags & 0x40DD5) | 0x202;                // what a program may set; interrupts on
+    let fp = unsafe { *int_to_ptr[u64](uc + 40 + 184) } as usize;
+    unsafe {
+        if (fp != 0 && user_ok(fp, 512, false)) {
+            copy_words(frame - 520, fp, 64);
+            *int_to_ptr[u32](frame - 520 + 24) &= 0xFFBF;   // MXCSR: no reserved bits for fxrstor to fault on
+        }
+        t_blocked[current] = *int_to_ptr[u64](uc + 296) & ~unblockable();
+    }
+    to_sysframe(frame, c, true);
+    return unsafe { bitcast[i64](c.rax) };
+}
+
+// The top of a task's kernel stack, 8 off 16-byte alignment as
+// syscall_entry expects, and the frame it saves there: the program's
+// registers, with its FPU state 520 bytes below.
+fn stack_top(k: usize) usize { return mm.DIRECT + unsafe { t_kstack[k] } + KSTACK_SIZE - 8; }
+
+fn task_frame(k: usize) usize { return stack_top(k) - 128; }
+
+// The FPU and SSE state as after a reset: fxsave's image of it.
+fn reset_fpu(fx: usize) {
+    unsafe {
+        for (k in (0 as usize)..64) { *int_to_ptr[u64](fx + 8 * k) = 0; }
+        *int_to_ptr[u16](fx) = 0x037F;
+        *int_to_ptr[u32](fx + 24) = 0x1F80;
+    }
+}
+
+// A frame that starts a program at entry with its stack at sp, every other
+// register zero, and interrupts on.
+fn fresh_frame(frame: usize, entry: usize, sp: usize) {
+    unsafe {
+        *int_to_ptr[SysFrame](frame) = SysFrame{
+            r15 = 0, r14 = 0, r13 = 0, r12 = 0, rbp = 0, rbx = 0, r9 = 0, r8 = 0, r10 = 0,
+            rdx = 0, rsi = 0, rdi = 0, rax = 0, rip = entry as u64, rflags = 0x202, rsp = sp as u64,
+        };
+    }
+    reset_fpu(frame - 520);
+}
+
+// What os.S's isr_common saved, and what the CPU pushed.
+struct IntFrame {
+    r15: u64; r14: u64; r13: u64; r12: u64; r11: u64; r10: u64; r9: u64; r8: u64;
+    rbp: u64; rdi: u64; rsi: u64; rdx: u64; rcx: u64; rbx: u64; rax: u64;
+    vector: u64; error: u64; rip: u64; cs: u64; rflags: u64; rsp: u64; ss: u64;
+}
+
+// Where switch_stack starts a task whose stack top is top: zeros for the
+// callee-saved registers it pops, then its return address, to.
+fn switch_into(top: usize, to: usize) usize {
+    let sp = top - 56;
+    unsafe {
+        for (i in (0 as usize)..6) { *int_to_ptr[u64](sp + 8 * i) = 0; }
+        *int_to_ptr[usize](sp + 48) = to;
+    }
+    return sp;
+}
+
+// The stack below task k's frame and its FPU state: where it switches.
+fn below_frame(k: usize) usize { return task_frame(k) - 520; }
+
+// A new task's frame (and FPU state), from the parent's: it returns 0, on
+// stack if it gives one.
+fn clone_frame(child: usize, parent: usize, stack: usize) {
+    unsafe {
+        copy_bytes(mut raw_slice_mut(int_to_ptr[u8](child - 520), 648), raw_slice(int_to_ptr[u8](parent - 520), 648));
+        let regs = int_to_ptr[SysFrame](child);
+        (*regs).rax = 0;
+        if (stack != 0) { (*regs).rsp = stack as u64; }
+    }
+}
+
+fn user_pc(frame: usize) u64 { return unsafe { (*int_to_ptr[SysFrame](frame)).rip }; }
+
+// A system call c gave up on, to be made again: syscall is 2 bytes.
+fn restart_call(c: mut UCtx, nr: u64) {
+    c.rip -= 2;
+    c.rax = nr;
+}
+
+fn set_result(c: mut UCtx, v: i64) { c.rax = unsafe { bitcast[u64](v) }; }
+
+// Signal sig's frame on the program's stack, for its handler: the return
+// address (restorer, sa_restorer, which calls rt_sigreturn), the ucontext,
+// the siginfo; the FPU state (from fx) below the red zone above it. c then
+// starts the handler. Whether the stack had room.
+fn signal_frame(c: mut UCtx, fx: usize, sig: usize, handler: u64, restorer: u64, old_mask: u64) bool {
+    let fp = ((c.rsp as usize) - 128 - 512) & ~(63 as usize);
+    let frame = ((fp - 440) & ~(15 as usize)) - 8;
+    if (!user_ok(frame, fp + 512 - frame, true)) { return false; }
+    let uc = frame + 8;
+    let mc = uc + 40;
+    let info = frame + 312;
+    unsafe {
+        for (i in (0 as usize)..55) { *int_to_ptr[u64](frame + 8 * i) = 0; }
+        *int_to_ptr[u64](frame) = restorer;
+        *int_to_ptr[u32](uc + 24) = 2;                      // uc_stack.ss_flags: SS_DISABLE
+        *int_to_ptr[UCtx](mc) = c;
+        *int_to_ptr[u16](mc + 144) = 0x23;                  // cs
+        *int_to_ptr[u16](mc + 150) = 0x1B;                  // ss
+        *int_to_ptr[u64](mc + 168) = old_mask;
+        *int_to_ptr[u64](mc + 176) = t_fault_addr[current];
+        *int_to_ptr[u64](mc + 184) = fp as u64;
+        *int_to_ptr[u64](uc + 296) = old_mask;
+        copy_words(fp, fx, 64);
+    }
+    fill_siginfo(info, sig);
+    c.rsp = frame as u64;
+    c.rip = handler;
+    c.rdi = sig as u64;
+    c.rsi = info as u64;
+    c.rdx = uc as u64;
+    c.rax = 0;
+    c.rflags &= ~(0x500 as u64);                            // DF, TF
+    return true;
+}
+
+// From os.S's syscall_entry: the registers are the arguments, rax the
+// result.
+@export("ksyscall")
+fn ksyscall(frame: usize) {
+    unsafe { full_pending = false; }
+    let f = unsafe { int_to_ptr[SysFrame](frame) };
+    let (nr, a, b, c, d) = unsafe { ((*f).rax, (*f).rdi as usize, (*f).rsi as usize, (*f).rdx as usize, (*f).r10 as usize) };
+    let (e, g) = unsafe { ((*f).r8 as usize, (*f).r9 as usize) };
+    let result = syscall(frame, nr, a, b, c, d, e, g);
+    unsafe { (*f).rax = bitcast[u64](if (result == -ERESTART) -EINTR else result); }   // -errno, as Linux returns it
+    syscall_end(frame, nr, a, b, c, result);
+}
+
+// ---- exceptions and interrupts: os.S's isr_N ----
+
+fn exception_name(v: u64) str {
+    return match (v) {
+        0 => "division by zero",
+        3 => "breakpoint",
+        6 => "illegal instruction",
+        13 => "general protection fault",
+        14 => "segmentation fault",
+        _ => "CPU exception",
+    };
+}
+
+// An exception or interrupt: its time in the kernel is the running task's,
+// and before it, if the CPU was in its program, the program's.
+@export("kexception")
+fn kexception(frame: usize) {
+    let from_user = unsafe { ((*int_to_ptr[IntFrame](frame)).cs & 3) == 3 };
+    if (from_user) { charge(true); }
+    handle_exception(frame);
+    if (from_user) { charge(false); }
+}
+
+// What the interrupt is for first, without the kernel lock (a disk's may be
+// what its holder waits for); then, in a program, its time slice and
+// signals, with it. A fault in a program ends it, by the signal Linux
+// would send; one in the kernel stops the machine.
+fn handle_exception(frame: usize) {
+    let f = unsafe { int_to_ptr[IntFrame](frame) };
+    let (vector, from_user, rip) = unsafe { ((*f).vector, ((*f).cs & 3) == 3, (*f).rip) };
+    if (vector >= 32) {
+        interrupt(vector, from_user);
+        if (from_user) { after_interrupt(frame, vector == 32); }
+        return;
+    }
+    let addr = unsafe { read_cr2() };
+    let error = unsafe { (*f).error };
+    if (vector == 14 && page_fault(addr, (error & 1) != 0, (error & 2) != 0, from_user)) { return; }
+    if (from_user) {
+        let sig: usize = match (vector) { 0 => 8, 3 => 5, 6 => 4, _ => 11 };
+        user_fault(frame, exception_name(vector), sig, rip, addr, vector == 14);
+        return;
+    }
+    kernel_fault(exception_name(vector), vector, rip, addr, error);
+}
+
+// ---- boot: Multiboot's information, at physical info ----
+
+let LOW_RESERVED: usize = 0x100000;     // the BIOS's first MiB
+
+// The modules (QEMU's -initrd), each with its path in its string.
+fn read_modules(info: usize) {
+    _ = add_node("/".bytes(), DIR, 0, 0);
+    if ((rd32(info) & 8) == 0) { return; }
+    let n = rd32(info + 20);
+    let table = rd32(info + 24);
+    for (i in 0..n) {
+        let m = table + 16 * i;
+        let end = rd32(m + 4);
+        unsafe { mods_top = max_u(mods_top, end); }        // QEMU keeps the list and the strings next to them
+        add_module(i, rd32(m), end, rd32(m + 8));
+    }
+}
+
+// The memory map's available runs.
+fn read_memory(info: usize) {
+    if ((rd32(info) & 64) == 0) {
+        say("no memory map\n");
+        return;
+    }
+    let len = rd32(info + 44);
+    let map = rd32(info + 48);
+    var bases = [32]usize{};
+    var ends = [32]usize{};
+    var n: usize = 0;
+    var at = map;
+    while (at < map + len && n < 32) {
+        if (rd32(at + 20) == 1) {                           // available
+            bases[n] = rd64(at + 4);
+            ends[n] = bases[n] + rd64(at + 12);
+            n += 1;
+        }
+        at += rd32(at) + 4;
+    }
+    use_memory(bases[..], ends[..], n);
+}
+
+// The command line (QEMU's -append).
+fn kernel_options(info: usize) {
+    if ((rd32(info) & 4) == 0) { return; }
+    parse_options(mm.DIRECT + rd32(info + 16));
+}
+
+// /dev/fb0: VGA's mode 13h.
+fn machine_nodes() { _ = add_node("/dev/fb0".bytes(), FB, 0xA0000, 0xA0000 + 64000); }
+
+// struct epoll_event: packed, 12 bytes, its data at 4.
+let EPOLL_EVENT: usize = 12;
+let EPOLL_DATA: usize = 4;
+
+// struct stat: the kernel's own.
+fn put_stat_arch(st: usize, k: usize) bool {
+    if (!user_ok(st, 144, true)) { return false; }
+    copy_words(st, k, 18);
+    return true;
+}
+
+// The kernel's pages in every program's space: none on x86-64 (a handler
+// returns by its SA_RESTORER, which musl and glibc always give).
+fn user_pages(space: usize) bool { return true; }
+
+// The DRM device's driver, as DRM_IOCTL_VERSION gives it: Linux's for the
+// display.
+let DRM_NAME: str = "bochs-drm";
+let DRM_DATE: str = "20130925";
+let DRM_DESC: str = "bochs dispi vga interface (qemu stdvga)";
+
+// The display's device, its DRM card, and their links.
+fn sysfs_display() {
+    let i = bochs.pci_device();
+    let (bus, d, fun) = pci.location(i);
+    let sub = pci.read32(i, 0x2C) as usize;
+    let rev = (pci.read32(i, 8) & 0xFF) as usize;
+    var slot = [16]u8{};
+    var sl = put_s(mut slot[..], 0, "0000:");
+    sl = put_hex(mut slot[..], sl, bus, 2, false);
+    sl = put_s(mut slot[..], sl, ":");
+    sl = put_hex(mut slot[..], sl, d, 2, false);
+    sl = put_s(mut slot[..], sl, ".");
+    sl = put_hex(mut slot[..], sl, fun, 1, false);
+    var dev = [64]u8{};
+    var dl = put_s(mut dev[..], 0, "/sys/devices/pci0000:00/");
+    dl = put_b(mut dev[..], dl, slot[..sl]);
+    var p = [128]u8{};
+    var t = [512]u8{};
+
+    sys_file("/sys/devices/pci0000:00/uevent".bytes(), "".bytes());
+    var pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/uevent");
+    var tl = put_s(mut t[..], 0, "DRIVER=bochs-drm\nPCI_CLASS=30000\nPCI_ID=1234:1111\nPCI_SUBSYS_ID=");
+    tl = put_hex(mut t[..], tl, sub & 0xFFFF, 4, true);
+    tl = put_s(mut t[..], tl, ":");
+    tl = put_hex(mut t[..], tl, sub >> 16, 4, true);
+    tl = put_s(mut t[..], tl, "\nPCI_SLOT_NAME=");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    tl = put_s(mut t[..], tl, "\nMODALIAS=pci:v00001234d00001111sv0000");
+    tl = put_hex(mut t[..], tl, sub & 0xFFFF, 4, true);
+    tl = put_s(mut t[..], tl, "sd0000");
+    tl = put_hex(mut t[..], tl, sub >> 16, 4, true);
+    tl = put_s(mut t[..], tl, "bc03sc00i00\n");
+    sys_file(p[..pl], t[..tl]);
+    for (attr in 0..(7 as usize)) {
+        let (name, v, digits): (str, usize, usize) = match (attr) {
+            0 => ("/vendor", 0x1234, 4),
+            1 => ("/device", 0x1111, 4),
+            2 => ("/subsystem_vendor", sub & 0xFFFF, 4),
+            3 => ("/subsystem_device", sub >> 16, 4),
+            4 => ("/class", 0x030000, 6),
+            5 => ("/revision", rev, 2),
+            _ => ("/boot_vga", 1, 0),
+        };
+        pl = put_b(mut p[..], 0, dev[..dl]);
+        pl = put_s(mut p[..], pl, name);
+        if (digits == 0) {
+            tl = put_s(mut t[..], 0, "1");
+        } else {
+            tl = put_s(mut t[..], 0, "0x");
+            tl = put_hex(mut t[..], tl, v, digits, false);
+        }
+        tl = put_s(mut t[..], tl, "\n");
+        sys_file(p[..pl], t[..tl]);
+    }
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/subsystem");
+    _ = mem_link(p[..pl], "../../../bus/pci".bytes());
+
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/uevent");
+    sys_file(p[..pl], "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n".bytes());
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/dev");
+    sys_file(p[..pl], "226:0\n".bytes());
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/subsystem");
+    _ = mem_link(p[..pl], "../../../../../class/drm".bytes());
+    pl = put_b(mut p[..], 0, dev[..dl]);
+    pl = put_s(mut p[..], pl, "/drm/card0/device");
+    tl = put_s(mut t[..], 0, "../../../");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    _ = mem_link(p[..pl], t[..tl]);
+
+    tl = put_s(mut t[..], 0, "../../devices/pci0000:00/");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    tl = put_s(mut t[..], tl, "/drm/card0");
+    _ = mem_link("/sys/class/drm/card0".bytes(), t[..tl]);
+    _ = mem_link("/sys/dev/char/226:0".bytes(), t[..tl]);
+    pl = put_s(mut p[..], 0, "/sys/bus/pci/devices/");
+    pl = put_b(mut p[..], pl, slot[..sl]);
+    tl = put_s(mut t[..], 0, "../../../devices/pci0000:00/");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    _ = mem_link(p[..pl], t[..tl]);
+
+    // udev's: the seat it belongs to, and that it is set up.
+    tl = put_s(mut t[..], 0, "I:1\nE:ID_PATH=pci-");
+    tl = put_b(mut t[..], tl, slot[..sl]);
+    tl = put_s(mut t[..], tl, "\nE:ID_SEAT=seat0\nG:seat\nG:master-of-seat\nQ:seat\nQ:master-of-seat\nV:1\n");
+    sys_file("/run/udev/data/c226:0".bytes(), t[..tl]);
+}
+
+// The machine's own disks, past PCI's: none on a PC.
+fn machine_disks() {}
+
+// The xHCI controller, its interrupt (MSI) first, as the devices are found
+// by interrupts too: whether it started.
+fn usb_start() bool {
+    let x = pci.find(0x0C0330, 0);
+    if (x != pci.MAX && msi(x, IRQ_USB)) {
+        usb.enable_interrupts();
+        unsafe { usb_irq = true; }
+    }
+    if (usb.init()) { return true; }
+    if (usb.narrow_only()) {
+        say("usb: the xHCI controller takes only 32-bit addresses, and there is RAM above 4 GiB: not used\n");
+    }
+    return false;
+}
+
+// The sound card: HD audio, by its interrupt if it has one; /dev/dsp.
+fn sound_init() {
+    if (!hda.init()) { return; }
+    if (pci_interrupt(hda.pci_device(), IRQ_SND) >= 0) { hda.enable_interrupts(); }
+    _ = add_node("/dev/dsp".bytes(), DSP, 0, 0);
+    let v = hda.codec_vendor();
+    say("sound: HD audio, codec ");
+    say_hex4(v >> 16);
+    say(":");
+    say_hex4(v & 0xFFFF);
+    say(match (hda.device_kind()) { 1 => ", a speaker\n", 2 => ", headphones\n", _ => ", a line out\n" });
+}

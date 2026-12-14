@@ -1,0 +1,25 @@
+--- a/hw/arm/raspi.c
++++ b/hw/arm/raspi.c
+@@ -248,8 +248,21 @@
+ {
+     RaspiBaseMachineClass *mc = RASPI_BASE_MACHINE_GET_CLASS(machine);
+     uint32_t board_rev = mc->board_rev;
+-    uint64_t ram_size = board_ram_size(board_rev);
++    uint64_t ram_size;
+     uint32_t vcram_base, vcram_size;
++
++    /*
++     * A Pi 4 with the RAM -m asks for, 1, 2, 4 or 8 GiB, as the boards
++     * come: its revision code says so, which the firmware's mailbox gives.
++     */
++    if (board_processor_id(board_rev) == PROCESSOR_ID_BCM2838) {
++        for (int n = 2; n <= 5; n++) {
++            if (machine->ram_size == (256 * MiB << n)) {
++                board_rev = FIELD_DP32(board_rev, REV_CODE, MEMORY_SIZE, n);
++            }
++        }
++    }
++    ram_size = board_ram_size(board_rev);
+     size_t boot_ram_size;
+     DriveInfo *di;
+     BlockBackend *blk;

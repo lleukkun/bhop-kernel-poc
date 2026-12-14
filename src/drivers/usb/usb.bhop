@@ -1,19 +1,27 @@
-// USB through an xHCI controller (the one on the PCI bus with class
-// 0C0330): its devices addressed and configured at boot, polled, not
-// interrupting. Two kinds of device are driven: keyboards, in the HID boot
-// protocol, whose keys come out of next_key as HID usages; and mass
-// storage (USB sticks), bulk-only transport with SCSI commands, read and
-// written in its own logical blocks (512 bytes, 4 KiB, ...) through
-// storage_io.
+// USB: the devices on a host controller's ports and on hubs' ports,
+// addressed and configured at boot and as they are plugged in, polled, or
+// taken by the controller's interrupt. Four kinds of device are driven:
+// keyboards and mice, in the HID boot protocol (keys come out of next_key
+// as HID usages, motion out of next_motion); hubs, whose ports are this
+// module's ports too; and mass storage (USB sticks), bulk-only transport
+// with SCSI commands, read and written in its own logical blocks (512
+// bytes, 4 KiB, ...) through storage_io.
 //
-// The controller reads and writes memory itself: its rings, contexts and
-// buffers are pages from mm, given to it by physical address. Every access
-// to that memory and to its registers is volatile, so that what is written
-// is written in order. (On x86 that is all it takes; on arm64 the stores
-// would want a barrier before a doorbell, in ring().)
+// The host controller is the architecture's: xHCI on the PC
+// (usb_x86_64.bhop), the DWC2 OTG controller on the Raspberry Pi
+// (usb_aarch64.bhop). Each gives the hc_ functions this file uses, and
+// calls pipe_done when an interrupt endpoint it listens on has something,
+// and mark_changed when a root port's status changes.
+//
+// Ports: a root port is its number, 1 to 63; port k (1 to 15) of hub h is
+// 64 + 16 h + k, up to four hubs. Devices are told apart by their handle
+// from the host controller (an xHCI slot, a DWC2 device address);
+// endpoints are named by their address (0x81: endpoint 1, in).
+//
+// The controller reads and writes memory itself: buffers are given to it
+// by physical address, and every access to them is volatile.
 
 import "kernel/mm";
-import "drivers/pci";
 import "kernel/clock";
 
 extern fn io_sleep(until: u64);         // the kernel's: until an interrupt, or then
@@ -38,426 +46,171 @@ fn set64(pa: usize, v: usize) {
 fn m8(pa: usize) usize { unsafe { return volatile_load(int_to_ptr[u8](mm.DIRECT + pa)) as usize; } }
 fn set8(pa: usize, v: usize) { unsafe { volatile_store(int_to_ptr[u8](mm.DIRECT + pa), v as u8); } }
 
-var base: usize;                        // capability registers, mapped
-var op: usize;                          // operational registers
-var rt: usize;                          // runtime registers
-var db: usize;                          // doorbells
-var ports: usize;
-var slots: usize;
-var csz: usize;                         // context size: 32 or 64 bytes
-var dcbaa: usize;                       // device context base address array, physical
-var present: bool;
-
-fn opr() usize { return unsafe { op }; }
-
-fn portsc(p: usize) usize { return opr() + 0x400 + 0x10 * (p - 1); }
-
-// ---- rings --------------------------------------------------------------------------
-
-// A ring is a page of TRBs (16 bytes each), its last a link back to the
-// first that toggles the cycle bit. Ring 0 is the command ring.
-let MAX_RINGS: usize = 32;
-var ring_pa: [32]usize;
-var ring_idx: [32]usize;
-var ring_cycle: [32]u32;
-var ring_done: [32]bool;                // an event came for it
-var ring_code: [32]usize;               // its completion code
-var ring_left: [32]usize;               // bytes not transferred
-var ring_count: usize;
-var ring_used: [32]bool;
-var cmd_slot: usize;                    // the slot a command completion names
-var ep_ring: [512]u8;                   // [slot * 32 + endpoint (DCI)]: its ring
-
-fn trbs() usize { return mm.PAGE / 16; }
-
-// A ring: one a device that went left, cleared, or a new page.
-fn new_ring() usize {
-    unsafe {
-        for (r in 1..ring_count) {
-            if (!ring_used[r]) {
-                mm.zero(ring_pa[r], mm.PAGE);
-                ring_idx[r] = 0;
-                ring_cycle[r] = 1;
-                ring_used[r] = true;
-                return r;
-            }
-        }
-        if (ring_count == MAX_RINGS) { return MAX_RINGS; }
-        let pa = mm.alloc_page();
-        if (pa == 0) { return MAX_RINGS; }
-        let r = ring_count;
-        ring_pa[r] = pa;
-        ring_idx[r] = 0;
-        ring_cycle[r] = 1;
-        ring_used[r] = true;
-        ring_count = r + 1;
-        return r;
-    }
-}
-
-// Puts a TRB on ring r: its address.
-fn push(r: usize, param: usize, status: usize, control: usize) usize {
-    unsafe {
-        let at = ring_pa[r] + 16 * ring_idx[r];
-        set64(at, param);
-        set32(at + 8, status);
-        set32(at + 12, (control & ~(1 as usize)) | ring_cycle[r] as usize);   // the cycle bit last
-        ring_idx[r] += 1;
-        if (ring_idx[r] == trbs() - 1) {                    // the link
-            let link = ring_pa[r] + 16 * ring_idx[r];
-            set64(link, ring_pa[r]);
-            set32(link + 8, 0);
-            set32(link + 12, (6 << 10) | 2 | (control & 0x10) | ring_cycle[r] as usize);   // TC, CH as given
-            ring_idx[r] = 0;
-            ring_cycle[r] ^= 1;
-        }
-        return at;
-    }
-}
-
-fn ring(slot: usize, target: usize) { w32(unsafe { db } + 4 * slot, target as u32); }
-
-// ---- events -------------------------------------------------------------------------
-
-var er_pa: usize;
-var er_idx: usize;
-var er_cycle: u32;
-var busy: bool;                         // a request is waiting: tick leaves the events to it
-var port_changes: u64;                  // ports whose status changed: bit p
-
-// Takes the events the controller has written: completions for what waits
-// on them, keyboard reports.
-fn poll() {
-    var any = false;
-    unsafe {
-        while (true) {
-            let t = er_pa + 16 * er_idx;
-            let control = m32(t + 12) as usize;
-            if ((control & 1) as u32 != er_cycle) { break; }
-            any = true;
-            let kind = (control >> 10) & 63;
-            let status = m32(t + 8) as usize;
-            if (kind == 33) {                               // command completion
-                ring_done[0] = true;
-                ring_code[0] = status >> 24;
-                cmd_slot = control >> 24;
-            } else if (kind == 34) {                        // a port's status changed
-                let p = (m32(t) as usize >> 24) & 0xFF;
-                if (p < 64) { port_changes |= (1 as u64) << p; }
-            } else if (kind == 32) {                        // transfer
-                let slot = control >> 24;
-                let dci = (control >> 16) & 31;
-                let r = ep_ring[(slot * 32 + dci) & 511] as usize;
-                let kb = kb_of(slot);
-                if (r != 0 && kb != MAX_KBD && r == kb_ring[kb]) {
-                    keyboard_report(kb, status >> 24);
-                } else if (r != 0) {
-                    ring_done[r] = true;
-                    ring_code[r] = status >> 24;
-                    ring_left[r] = status & 0xFFFFFF;
-                }
-            }
-            er_idx += 1;
-            if (er_idx == trbs()) {
-                er_idx = 0;
-                er_cycle ^= 1;
-            }
-        }
-        if (any) { w64(rt + 0x20 + 0x18, (er_pa + 16 * er_idx) | 8); }   // ERDP, EHB cleared
-    }
-}
-
-// Waits for ring r's event: its completion code, or 0xFF after about a
-// second without. With interrupts, the task sleeps until one comes.
-fn wait(r: usize) usize {
-    let until = clock.ns() + 1000000000;
-    while (clock.ns() < until) {
-        poll();
-        if (unsafe { ring_done[r] }) { return unsafe { ring_code[r] }; }
-        if (unsafe { irq }) { unsafe { io_sleep(until); } }
-    }
-    return 0xFF;
-}
-
-var irq: bool;                          // the controller interrupts: wait sleeps
-
-// From then on the controller interrupts (its MSI set up by the kernel),
-// and init and every request sleep while they wait.
-pub fn enable_interrupts() { unsafe { irq = true; } }
-
-// The controller's interrupt: its events taken.
-pub fn interrupt() {
-    if (!unsafe { present }) { return; }
-    w32(opr() + 4, 8);                                      // USBSTS: EINT cleared
-    let ir = unsafe { rt } + 0x20;
-    w32(ir, r32(ir) | 1);                                   // IMAN: IP cleared, IE kept
-    poll();
-}
-
-fn ok(code: usize) bool { return code == 1 || code == 13; }   // success, short packet
-
-// A command: (its completion code, the slot it names).
-fn command(param: usize, status: usize, control: usize) (usize, usize) {
-    unsafe { ring_done[0] = false; }
-    _ = push(0, param, status, control);
-    ring(0, 0);
-    let code = wait(0);
-    return (code, unsafe { cmd_slot });
-}
-
-// ---- control transfers ------------------------------------------------------------
-
-// A request on slot's endpoint 0: len bytes of data at pa, in if the
-// request type says so. Whether it worked.
-fn control(slot: usize, rtype: usize, req: usize, value: usize, index: usize, len: usize, pa: usize) bool {
-    let r = unsafe { ep_ring[slot * 32 + 1] } as usize;
-    let input = (rtype & 0x80) != 0;
-    let setup = rtype | (req << 8) | (value << 16) | (index << 32) | (len << 48);
-    let trt: usize = if (len == 0) 0 else if (input) 3 else 2;
-    unsafe { ring_done[r] = false; }
-    _ = push(r, setup, 8, (2 << 10) | (1 << 6) | (trt << 16));     // Setup, IDT
-    if (len > 0) {
-        _ = push(r, pa, len, (3 << 10) | ((if (input) 1 as usize else 0) << 16));
-    }
-    let status_in = len == 0 || !input;
-    _ = push(r, 0, 0, (4 << 10) | (1 << 5) | ((if (status_in) 1 as usize else 0) << 16));   // Status, IOC
-    ring(slot, 1);
-    return ok(wait(r));
-}
-
-// Bulk or interrupt: len bytes at pa through slot's endpoint dci, in TRBs
-// that don't cross 64 KiB, the last interrupting. Whether it worked, and
-// how many bytes were left.
-fn transfer(slot: usize, dci: usize, pa: usize, len: usize) (bool, usize) {
-    let r = unsafe { ep_ring[slot * 32 + dci] } as usize;
-    unsafe { ring_done[r] = false; }
-    var at = pa;
-    let end = pa + len;
-    while (true) {
-        let next = min_u((at & ~(0xFFFF as usize)) + 0x10000, end);
-        let last = next == end;
-        let flags: usize = if (last) 1 << 5 else 1 << 4;    // IOC, else CH
-        _ = push(r, at, next - at, (1 << 10) | flags);
-        at = next;
-        if (last) { break; }
-    }
-    ring(slot, dci);
-    let code = wait(r);
-    return (ok(code), unsafe { ring_left[r] });
-}
-
 fn min_u(a: usize, b: usize) usize { return if (a < b) a else b; }
 
-// ---- devices ------------------------------------------------------------------------
+// Endpoint ep's index among a device's 32 (xHCI's device context index):
+// 1 for endpoint 0, then 2n for n out and 2n + 1 for n in.
+fn dci_of(ep: usize) usize {
+    if ((ep & 15) == 0) { return 1; }
+    return 2 * (ep & 15) + (if ((ep & 0x80) != 0) 1 else 0);
+}
 
-pub let MAX_DEVS: usize = 8;
-var d_slot: [8]usize;
-var d_port: [8]usize;
-var d_speed: [8]usize;
-var d_vendor: [8]usize;
-var d_product: [8]usize;
-var d_class: [8]usize;                  // the interface's class << 16 | subclass << 8 | protocol
-var d_unit: [8]usize;                   // a stick's storage unit, else MAX_STORAGE
-var d_count: usize;
-var slot_out: [16]usize;                // physical: each slot's output context
-var input_ctx: usize;                   // physical: the one input context, used for one command at a time
+// Speeds, as xHCI's ports give them.
+let FULL: usize = 1;
+let LOW: usize = 2;
+let HIGH: usize = 3;
+let SUPER: usize = 4;
+
+var present: bool;
+var busy: bool;                         // a request is under way: tick leaves the controller to it
 var buf: usize;                         // physical: a page for descriptors and the like
+var pipe_page: usize;                   // physical: interrupt endpoints' reports, 64 bytes each
 
-pub fn count() usize { return unsafe { d_count }; }
-pub fn vendor(i: usize) usize { return unsafe { d_vendor[i] }; }
-pub fn product(i: usize) usize { return unsafe { d_product[i] }; }
-pub fn class(i: usize) usize { return unsafe { d_class[i] }; }
-pub fn port(i: usize) usize { return unsafe { d_port[i] }; }
-pub fn storage_unit(i: usize) usize { return unsafe { d_unit[i] }; }
+// ---- the controller -----------------------------------------------------------------
 
-fn ctx(k: usize) usize { return unsafe { input_ctx + csz * k }; }   // 0: control, 1: slot, 1 + dci: endpoints
+// Starts the controller and attaches what is on its ports, and on hubs'
+// ports. Whether there is one.
+pub fn init() bool {
+    unsafe { busy = true; }
+    let r = start();
+    unsafe { busy = false; }
+    if (r) { settle(); }
+    return r;
+}
 
-fn clear_input() { mm.zero(unsafe { input_ctx }, mm.PAGE); }
-
-// Endpoint dci's context in the input context: its type (2 bulk out, 6
-// bulk in, 7 interrupt in, 4 control), packet size, interval, and a new ring
-// for it. Whether there was one.
-fn endpoint(slot: usize, dci: usize, kind: usize, mps: usize, interval: usize) bool {
-    let r = new_ring();
-    if (r == MAX_RINGS) { return false; }
-    unsafe { ep_ring[slot * 32 + dci] = r as u8; }
-    let e = ctx(1 + dci);
-    set32(e, interval << 16);
-    set32(e + 4, (3 << 1) | (kind << 3) | (mps << 16));    // CErr 3
-    set64(e + 8, unsafe { ring_pa[r] } | 1);                // dequeue pointer, DCS
-    set32(e + 16, (if (kind == 4) 8 else mps) | (if (kind == 7) mps << 16 else 0));
+fn start() bool {
+    if (!hc_start()) { return false; }
+    let page = mm.alloc_page();
+    let pipes = mm.alloc_page();
+    if (page == 0 || pipes == 0) { return false; }
+    unsafe {
+        buf = page;
+        pipe_page = pipes;
+        present = true;
+    }
+    for (p in 1..min_u(hc_roots(), 63) + 1) { mark_changed(p); }
     return true;
 }
 
-// The device on port p, at speed: addressed, its descriptors read, its
-// configuration set, and the endpoints of the first interface we drive
-// configured. Its index, or MAX_DEVS.
-fn attach(p: usize, speed: usize) usize {
-    if (unsafe { d_count } == MAX_DEVS) { return MAX_DEVS; }
-    let (code, slot) = command(0, 0, 9 << 10);              // Enable Slot
-    if (!ok(code) || slot == 0) { return MAX_DEVS; }
-    if (slot >= unsafe { slots } + 1 || slot >= 16) {
-        _ = command(0, 0, (10 << 10) | (slot << 24));
-        return MAX_DEVS;
+// What is plugged in attached, until nothing is new (a hub's ports, then
+// what is on them).
+fn settle() {
+    while (true) {
+        let p = next_change();
+        if (p == 0) { break; }
+        let (plugged, _) = port_status(p);
+        if (plugged && device_on(p) == MAX_DEVS) { _ = connect(p); }
     }
-    let out = mm.alloc_page();
-    if (out == 0) {
-        free_slot(slot);
-        return MAX_DEVS;
-    }
-    unsafe { slot_out[slot] = out; }
-    set64(unsafe { dcbaa } + 8 * slot, out);
-    let i = attach_slot(p, speed, slot);
-    if (i == MAX_DEVS) { free_slot(slot); }
-    return i;
 }
 
-// Slot's device gone, or never set up: the slot disabled, its rings and
-// its context free again.
-fn free_slot(slot: usize) {
-    _ = command(0, 0, (10 << 10) | (slot << 24));          // Disable Slot
+pub fn found() bool { return unsafe { present }; }
+
+// From the timer: keyboard and mouse reports, hubs' changes, unless a
+// request is under way (it takes them as it waits, or leaves them).
+pub fn tick() {
+    if (!unsafe { present } || unsafe { busy }) { return; }
+    hc_poll();
+}
+
+// ---- ports --------------------------------------------------------------------------
+
+let MAX_PORTS: usize = 128;
+var changed: [128]bool;                 // ports whose status changed since last looked at
+var change_count: usize;
+
+fn mark_changed(p: usize) {
+    if (p == 0 || p >= MAX_PORTS || unsafe { changed[p] }) { return; }
     unsafe {
-        for (dci in 1..(32 as usize)) {
-            let r = ep_ring[slot * 32 + dci] as usize;
-            if (r != 0) { ring_used[r] = false; }
-            ep_ring[slot * 32 + dci] = 0;
-        }
-        set64(dcbaa + 8 * slot, 0);
-        if (slot_out[slot] != 0) { mm.free_pages(slot_out[slot], 0); }
-        slot_out[slot] = 0;
+        changed[p] = true;
+        change_count += 1;
     }
 }
 
-fn attach_slot(p: usize, speed: usize, slot: usize) usize {
-    // Address it, endpoint 0 with the packet size its speed starts with.
-    var mps0: usize = if (speed == 4) 512 else if (speed == 3) 64 else 8;
-    clear_input();
-    set32(ctx(0) + 4, 3);                                   // add the slot and endpoint 0
-    set32(ctx(1), (speed << 20) | (1 << 27));
-    set32(ctx(1) + 4, p << 16);
-    if (!endpoint(slot, 1, 4, mps0, 0)) { return MAX_DEVS; }
-    let (c2, _) = command(unsafe { input_ctx }, 0, (11 << 10) | (slot << 24));   // Address Device
-    if (!ok(c2)) { return MAX_DEVS; }
-    let b = unsafe { buf };
-    if (!control(slot, 0x80, 6, 0x100, 0, 8, b)) { return MAX_DEVS; }   // GET_DESCRIPTOR device, 8 bytes
-    let real = if (speed == 4) (1 as usize) << m8(b + 7) else m8(b + 7);
-    if (real != mps0 && real >= 8) {                       // Evaluate Context with the real one
-        mps0 = real;
-        clear_input();
-        set32(ctx(0) + 4, 2);
-        set32(ctx(2) + 4, (3 << 1) | (4 << 3) | (mps0 << 16));
-        let (c3, _) = command(unsafe { input_ctx }, 0, (13 << 10) | (slot << 24));
-        if (!ok(c3)) { return MAX_DEVS; }
-    }
-    if (!control(slot, 0x80, 6, 0x100, 0, 18, b)) { return MAX_DEVS; }
-    let i = unsafe { d_count };
-    unsafe {
-        d_slot[i] = slot;
-        d_port[i] = p;
-        d_speed[i] = speed;
-        d_vendor[i] = m8(b + 8) | (m8(b + 9) << 8);
-        d_product[i] = m8(b + 10) | (m8(b + 11) << 8);
-        d_class[i] = 0;
-        d_unit[i] = MAX_STORAGE;
-        d_count = i + 1;
-    }
-    // The configuration: 9 bytes for its length, then all of it.
-    if (!control(slot, 0x80, 6, 0x200, 0, 9, b)) { return i; }
-    let total = min_u(m8(b + 2) | (m8(b + 3) << 8), mm.PAGE);
-    if (!control(slot, 0x80, 6, 0x200, 0, total, b)) { return i; }
-    let config = m8(b + 5);
-    // The first interface we drive, and its endpoints.
-    var at: usize = 0;
-    var iface: usize = 0;
-    var cls: usize = 0;
-    var found = false;
-    var in_ep: usize = 0;                                   // DCIs
-    var out_ep: usize = 0;
-    var in_mps: usize = 0;
-    var out_mps: usize = 0;
-    var interval: usize = 0;
-    while (at + 2 <= total) {
-        let len = m8(b + at);
-        if (len < 2) { break; }
-        let kind = m8(b + at + 1);
-        if (kind == 4 && !found) {                          // an interface
-            cls = (m8(b + at + 5) << 16) | (m8(b + at + 6) << 8) | m8(b + at + 7);
-            iface = m8(b + at + 2);
-            found = cls == KEYBOARD || cls == STORAGE;
-        } else if (kind == 5 && found && (in_ep == 0 || out_ep == 0)) {   // its endpoints
-            let addr = m8(b + at + 2);
-            let attrs = m8(b + at + 3) & 3;
-            let mps = (m8(b + at + 4) | (m8(b + at + 5) << 8)) & 0x7FF;
-            let dci = 2 * (addr & 15) + (if ((addr & 0x80) != 0) 1 else 0);
-            if ((addr & 0x80) != 0 && in_ep == 0 && (attrs == 2 || attrs == 3)) {
-                in_ep = dci;
-                in_mps = mps;
-                let bi = m8(b + at + 6);
-                // In units of 2^n * 125 us: bInterval ms at full and low speed.
-                if (speed == 1 || speed == 2) {
-                    interval = 3;
-                    while (interval < 10 && ((1 as usize) << (interval - 3)) < bi) { interval += 1; }
-                } else {
-                    interval = if (bi > 0) bi - 1 else 0;
-                }
-            } else if ((addr & 0x80) == 0 && out_ep == 0 && attrs == 2) {
-                out_ep = dci;
-                out_mps = mps;
-            }
-        }
-        at += len;
-    }
-    if (!control(slot, 0, 9, config, 0, 0, 0)) { return i; }   // SET_CONFIGURATION
-    if (!found) { return i; }
-    unsafe { d_class[i] = cls; }
-    // Configure Endpoint: the interface's endpoints.
-    clear_input();
-    var add: usize = 1;
-    var top: usize = 1;
-    if (cls == KEYBOARD && in_ep != 0) {
-        if (!endpoint(slot, in_ep, 7, in_mps, interval)) { return i; }
-        add |= (1 as usize) << in_ep;
-        top = in_ep;
-    } else if (cls == STORAGE && in_ep != 0 && out_ep != 0) {
-        if (!endpoint(slot, in_ep, 6, in_mps, 0) || !endpoint(slot, out_ep, 2, out_mps, 0)) { return i; }
-        add |= ((1 as usize) << in_ep) | ((1 as usize) << out_ep);
-        top = if (in_ep > out_ep) in_ep else out_ep;
-    } else {
-        unsafe { d_class[i] = 0; }
-        return i;
-    }
-    set32(ctx(0) + 4, add);
-    set32(ctx(1), (speed << 20) | (top << 27));
-    set32(ctx(1) + 4, p << 16);
-    let (c4, _) = command(unsafe { input_ctx }, 0, (12 << 10) | (slot << 24));
-    if (!ok(c4)) {
-        unsafe { d_class[i] = 0; }
-        return i;
-    }
-    if (cls == KEYBOARD) { keyboard_start(i, slot, iface, in_ep); }
-    if (cls == STORAGE) { storage_start(i, slot, in_ep, out_ep); }
-    return i;
+fn hub_of(p: usize) usize { return (p - 64) / 16; }
+fn hub_port_no(p: usize) usize { return (p - 64) % 16; }
+fn port_of_hub(hb: usize, k: usize) usize { return 64 + 16 * hb + k; }
+
+// The port the hub with port p is on: 0 for a root port.
+pub fn port_parent(p: usize) usize {
+    if (p < 64) { return 0; }
+    return unsafe { hub_at[hub_of(p)] };
 }
 
-// ---- hotplug -------------------------------------------------------------------------
+// Port p's number on its hub, or the root port's.
+pub fn port_number(p: usize) usize { return if (p < 64) p else hub_port_no(p); }
+
+fn root_of(p: usize) usize {
+    var q = p;
+    var n: usize = 0;
+    while (q >= 64 && n < 8) {
+        q = port_parent(q);
+        n += 1;
+    }
+    return q;
+}
+
+// Hubs between port p and the root.
+fn depth(p: usize) usize { return if (p < 64) 0 else depth(port_parent(p)) + 1; }
+
+// Port p's route string: a nibble a hub, the one nearest the root first.
+fn route_of(p: usize) usize {
+    if (p < 64) { return 0; }
+    let up = port_parent(p);
+    return route_of(up) | (hub_port_no(p) << (4 * depth(up)));
+}
 
 // A port whose status changed since it was last looked at, or 0.
 pub fn next_change() usize {
+    if (!unsafe { present }) { return 0; }
+    if (!unsafe { busy }) { hc_poll(); }
     unsafe {
-        poll();
-        if (port_changes == 0) { return 0; }
-        for (p in 1..min_u(ports + 1, 64)) {
-            if ((port_changes & ((1 as u64) << p)) != 0) {
-                port_changes &= ~((1 as u64) << p);
+        if (change_count == 0) { return 0; }
+        for (p in 1..MAX_PORTS) {
+            if (changed[p]) {
+                changed[p] = false;
+                change_count -= 1;
                 return p;
             }
         }
-        port_changes = 0;
+        change_count = 0;
         return 0;
     }
 }
 
-pub fn changes() bool { return unsafe { present && port_changes != 0 }; }
+pub fn changes() bool { return unsafe { present && change_count != 0 }; }
+
+// Port p as it is now: (whether something is plugged in, whether that
+// was plugged in or out since it was last seen), its change bits cleared.
+pub fn port_status(p: usize) (bool, bool) {
+    if (!unsafe { present } || p == 0 || p >= MAX_PORTS) { return (false, false); }
+    if (p < 64) {
+        if (p > hc_roots()) { return (false, false); }
+        return hc_root_status(p);
+    }
+    let hb = hub_of(p);
+    let k = hub_port_no(p);
+    if (hb >= MAX_HUBS || unsafe { hub_h[hb] } == 0 || k == 0 || k > unsafe { hub_ports[hb] }) {
+        return (false, false);
+    }
+    let was = unsafe { busy };
+    unsafe { busy = true; }
+    let (status, change) = hub_port_status(hb, k);
+    unsafe { busy = was; }
+    return ((status & 1) != 0, (change & 1) != 0);
+}
+
+// What was plugged into port p: reset, and attached. Its device index, or
+// MAX_DEVS.
+pub fn connect(p: usize) usize {
+    if (!unsafe { present }) { return MAX_DEVS; }
+    let was = unsafe { busy };
+    unsafe { busy = true; }
+    var i = MAX_DEVS;
+    let speed = if (p < 64) hc_root_reset(p) else hub_reset(p);
+    if (speed != 0) { i = attach(p, speed); }
+    unsafe { busy = was; }
+    return i;
+}
 
 // The device on port p, or MAX_DEVS.
 pub fn device_on(p: usize) usize {
@@ -467,49 +220,18 @@ pub fn device_on(p: usize) usize {
     return MAX_DEVS;
 }
 
-// Port p as it is now: (whether something is plugged in, whether that
-// was plugged in or out since it was last seen), its change bits cleared.
-pub fn port_status(p: usize) (bool, bool) {
-    if (!unsafe { present } || p == 0 || p > unsafe { ports }) { return (false, false); }
-    let sc = portsc(p);
-    let v = r32(sc) as usize;
-    w32(sc, ((v & 0x0E00C3E0) | (v & 0x00FE0000)) as u32);  // the change bits it has cleared
-    return ((v & 1) != 0, (v & 0x20000) != 0);
-}
-
-// What was plugged into port p: reset if it has to be, and attached. Its
-// device index, or MAX_DEVS.
-pub fn connect(p: usize) usize {
-    unsafe { busy = true; }
-    var i = MAX_DEVS;
-    let sc = portsc(p);
-    var v = r32(sc) as usize;
-    if ((v & 1) != 0 && (v & 2) == 0) {                     // not enabled: reset it (a USB 2 port)
-        w32(sc, ((v & 0x0E00C3E0) | 0x10) as u32);
-        var n: usize = 0;
-        while ((r32(sc) & 0x200000) == 0 && n < 100) {
-            clock.delay_us(1000);
-            n += 1;
-        }
-        clock.delay_us(10000);
-        v = r32(sc) as usize;
-        w32(sc, ((v & 0x0E00C3E0) | 0x00FE0000) as u32);
-    }
-    if ((v & 3) == 3) { i = attach(p, (v >> 10) & 15); }
-    unsafe { busy = false; }
-    return i;
-}
-
 // The device on port p gone: a keyboard's keys let go, a stick's unit
-// marked gone (its requests fail until storage_release), its slot freed.
-// The stick's unit, or MAX_STORAGE.
+// marked gone (its requests fail until storage_release), a hub's ports
+// marked changed (what was on them is gone too, and goes as they are
+// looked at), its handle freed. The stick's unit, or MAX_STORAGE.
 pub fn disconnect(p: usize) usize {
     let i = device_on(p);
     if (i == MAX_DEVS) { return MAX_STORAGE; }
+    let was = unsafe { busy };
     unsafe { busy = true; }
-    let slot = unsafe { d_slot[i] };
+    let h = unsafe { d_h[i] };
     let u = unsafe { d_unit[i] };
-    let kb = kb_of(slot);
+    let kb = kb_of(h);
     if (kb != MAX_KBD) {                                    // its keys let go
         unsafe {
             for (bit in 0..(8 as usize)) {
@@ -519,19 +241,37 @@ pub fn disconnect(p: usize) usize {
                 if (kb_last[8 * kb + k] > 3) { key_event(kb_last[8 * kb + k] as usize, false); }
             }
             for (k in 0..(8 as usize)) { kb_last[8 * kb + k] = 0; }
-            kb_slot[kb] = 0;
+            kb_h[kb] = 0;
+        }
+    }
+    let ms = mouse_of(h);
+    if (ms != MAX_MICE) {
+        if (unsafe { mouse_last[ms] } != 0) { motion_event(0, 0, 0, 0); }   // its buttons let go
+        unsafe {
+            mouse_last[ms] = 0;
+            mouse_h[ms] = 0;
+        }
+    }
+    for (hb in 0..MAX_HUBS) {
+        if (unsafe { hub_h[hb] } == h && h != 0) {
+            unsafe { hub_h[hb] = 0; }
+            for (k in 1..unsafe { hub_ports[hb] } + 1) {
+                if (device_on(port_of_hub(hb, k)) != MAX_DEVS) { mark_changed(port_of_hub(hb, k)); }
+            }
         }
     }
     if (u != MAX_STORAGE) {
         unsafe {
             st_state[u] = GONE;
-            st_slot[u] = 0;
+            st_h[u] = 0;
         }
     }
-    free_slot(slot);
+    if (h != 0 && unsafe { eth_h } == h) { unsafe { eth_h = 0; } }   // no card: frames sent are dropped
+    if (h != 0 && unsafe { spk_h } == h) { unsafe { spk_h = 0; } }
+    hc_free(h);
     unsafe {                                                // the last entry in its place
         let last = d_count - 1;
-        d_slot[i] = d_slot[last];
+        d_h[i] = d_h[last];
         d_port[i] = d_port[last];
         d_speed[i] = d_speed[last];
         d_vendor[i] = d_vendor[last];
@@ -539,203 +279,312 @@ pub fn disconnect(p: usize) usize {
         d_class[i] = d_class[last];
         d_unit[i] = d_unit[last];
         d_count = last;
-        busy = false;
+        busy = was;
     }
     return u;
 }
 
-// ---- the controller -----------------------------------------------------------------
+// ---- devices ------------------------------------------------------------------------
 
-// Whether init passed over a controller that takes only 32-bit addresses,
-// there being RAM above 4 GiB.
-var narrow: bool;
-pub fn narrow_only() bool { return unsafe { narrow }; }
+pub let MAX_DEVS: usize = 8;
+var d_h: [8]usize;                      // the host controller's handle
+var d_port: [8]usize;
+var d_speed: [8]usize;
+var d_vendor: [8]usize;
+var d_product: [8]usize;
+var d_class: [8]usize;                  // the interface's class << 16 | subclass << 8 | protocol
+var d_unit: [8]usize;                   // a stick's storage unit, else MAX_STORAGE
+var d_count: usize;
 
-// Resets the controller, gives it its rings and contexts, starts it, and
-// attaches what is on its ports. Whether there is one.
-pub fn init() bool {
-    unsafe { busy = true; }
-    let r = start();
-    unsafe { busy = false; }
-    return r;
+pub fn count() usize { return unsafe { d_count }; }
+pub fn vendor(i: usize) usize { return unsafe { d_vendor[i] }; }
+pub fn product(i: usize) usize { return unsafe { d_product[i] }; }
+pub fn class(i: usize) usize { return unsafe { d_class[i] }; }
+pub fn port(i: usize) usize { return unsafe { d_port[i] }; }
+pub fn storage_unit(i: usize) usize { return unsafe { d_unit[i] }; }
+
+pub let KEYBOARD: usize = 0x030101;     // HID, boot interface, keyboard
+pub let MOUSE: usize = 0x030102;        // HID, boot interface, mouse
+pub let STORAGE: usize = 0x080650;      // mass storage, SCSI, bulk-only
+pub let HUB: usize = 0x090000;          // a hub (its protocol in the low byte)
+pub let ETHERNET: usize = 0x020600;     // communications, Ethernet (CDC ECM)
+pub let AUDIO: usize = 0x010100;        // audio control: a speaker, through its streaming interface
+
+fn driven(cls: usize) bool {
+    return cls == KEYBOARD || cls == MOUSE || cls == STORAGE || (cls >> 16) == 9 || cls == ETHERNET
+        || (cls == AUDIO && hc_iso_supported());
 }
 
-fn start() bool {
-    let p = pci.find(0x0C0330, 0);
-    if (p == pci.MAX) { return false; }
-    let (addr, size, io) = pci.bar(p, 0);
-    if (io || size == 0) { return false; }
-    let b = mm.map_device(addr, size);
-    if (b == 0) { return false; }
-    if ((r32(b + 0x10) & 1) == 0 && mm.ram_end() > mm.DMA32_END) {   // no AC64
-        unsafe { narrow = true; }
-        return false;
-    }
-    pci.enable(p);
-    unsafe {
-        base = b;
-        op = b + (r32(b) & 0xFF) as usize;
-        rt = b + (r32(b + 0x18) & ~(0x1F as u32)) as usize;
-        db = b + (r32(b + 0x14) & ~(3 as u32)) as usize;
-        let s1 = r32(b + 4) as usize;
-        slots = min_u(s1 & 0xFF, 15);
-        ports = s1 >> 24;
-        csz = if ((r32(b + 0x10) & 4) != 0) 64 else 32;
-    }
-    // Halt, then reset.
-    w32(opr(), r32(opr()) & ~(1 as u32));
-    var n: usize = 0;
-    while ((r32(opr() + 4) & 1) == 0 && n < 100) {
-        clock.delay_us(1000);
-        n += 1;
-    }
-    w32(opr(), 2);
-    n = 0;
-    while (((r32(opr()) & 2) != 0 || (r32(opr() + 4) & 0x800) != 0) && n < 1000) {
-        clock.delay_us(1000);
-        n += 1;
-    }
-    if (n == 1000) { return false; }
-    w32(opr() + 0x38, unsafe { slots } as u32);              // CONFIG: slots enabled
-    // The device context base addresses, with scratchpad pages if it wants them.
-    let table = mm.alloc_page();
-    let input = mm.alloc_page();
-    let page = mm.alloc_page();
-    if (table == 0 || input == 0 || page == 0) { return false; }
-    unsafe {
-        dcbaa = table;
-        input_ctx = input;
-        buf = page;
-    }
-    let s2 = r32(b + 8) as usize;
-    let scratch = (((s2 >> 21) & 31) << 5) | ((s2 >> 27) & 31);
-    if (scratch > 0) {
-        let list = mm.alloc_page();
-        if (list == 0) { return false; }
-        for (k in 0..min_u(scratch, mm.PAGE / 8)) {
-            let sp = mm.alloc_page();
-            if (sp == 0) { return false; }
-            set64(list + 8 * k, sp);
+// The device on port p, at speed: addressed, and set up. Its index, or
+// MAX_DEVS.
+fn attach(p: usize, speed: usize) usize {
+    if (unsafe { d_count } == MAX_DEVS) { return MAX_DEVS; }
+    // A full- or low-speed device on a high-speed hub talks through the
+    // hub's transaction translator.
+    var tt_h: usize = 0;
+    var tt_port: usize = 0;
+    if (p >= 64 && speed != HIGH && speed != SUPER) {
+        let hb = hub_of(p);
+        if (unsafe { hub_speed[hb] } == HIGH) {
+            tt_h = unsafe { hub_h[hb] };
+            tt_port = hub_port_no(p);
         }
-        set64(table, list);
     }
-    w64(opr() + 0x30, table);
-    // The command ring, ring 0.
-    unsafe { ring_count = 0; }
-    let cr = new_ring();
-    if (cr != 0) { return false; }
-    w64(opr() + 0x18, unsafe { ring_pa[0] } | 1);              // CRCR, RCS
-    // The event ring: one segment, for interrupter 0, which doesn't interrupt.
-    let er = mm.alloc_page();
-    let erst = mm.alloc_page();
-    if (er == 0 || erst == 0) { return false; }
+    let h = hc_address(root_of(p), route_of(p), speed, tt_h, tt_port);
+    if (h == 0) { return MAX_DEVS; }
+    let i = set_up(p, speed, h);
+    if (i == MAX_DEVS) { hc_free(h); }
+    return i;
+}
+
+// A request on h's endpoint 0, len bytes of data at pa. Whether it worked.
+fn control(h: usize, rtype: usize, req: usize, value: usize, index: usize, len: usize, pa: usize) bool {
+    return hc_control(h, rtype, req, value, index, len, pa);
+}
+
+// Device h, addressed: its descriptors read, its configuration set, and
+// the endpoints of the first interface we drive configured.
+fn set_up(p: usize, speed: usize, h: usize) usize {
+    let b = unsafe { buf };
+    if (!control(h, 0x80, 6, 0x100, 0, 8, b)) { return MAX_DEVS; }   // GET_DESCRIPTOR device, 8 bytes
+    let mps0 = if (speed == SUPER) (1 as usize) << m8(b + 7) else m8(b + 7);
+    if (mps0 >= 8 && !hc_mps0(h, mps0)) { return MAX_DEVS; }
+    if (!control(h, 0x80, 6, 0x100, 0, 18, b)) { return MAX_DEVS; }
+    let i = unsafe { d_count };
     unsafe {
-        er_pa = er;
-        er_idx = 0;
-        er_cycle = 1;
+        d_h[i] = h;
+        d_port[i] = p;
+        d_speed[i] = speed;
+        d_vendor[i] = m8(b + 8) | (m8(b + 9) << 8);
+        d_product[i] = m8(b + 10) | (m8(b + 11) << 8);
+        d_class[i] = 0;
+        d_unit[i] = MAX_STORAGE;
+        d_count = i + 1;
     }
-    set64(erst, er);
-    set32(erst + 8, trbs());
-    let ir = unsafe { rt } + 0x20;
-    w32(ir + 8, 1);                                         // ERSTSZ
-    w64(ir + 0x18, er);                                     // ERDP
-    w64(ir + 0x10, erst);                                   // ERSTBA, last
-    if (unsafe { irq }) {
-        w32(ir + 4, 0);                                     // IMOD: at once
-        w32(ir, 3);                                         // IMAN: enabled
-    }
-    w32(opr(), if (unsafe { irq }) 5 else 1);              // run, and interrupt (INTE)
-    n = 0;
-    while ((r32(opr() + 4) & 1) != 0 && n < 100) {
-        clock.delay_us(1000);
-        n += 1;
-    }
-    unsafe { present = true; }
-    clock.delay_us(20000);                                  // devices connect
-    for (k in 1..unsafe { ports } + 1) {
-        let sc = portsc(k);
-        var v = r32(sc) as usize;
-        if ((v & 1) == 0) { continue; }                     // nothing connected
-        if ((v & 2) == 0) {                                 // not enabled: reset it (a USB 2 port)
-            w32(sc, ((v & 0x0E00C3E0) | 0x10) as u32);
-            n = 0;
-            while ((r32(sc) & 0x200000) == 0 && n < 100) {
-                clock.delay_us(1000);
-                n += 1;
+    let configs = min_u(m8(b + 17), 4);
+    // The first configuration with an interface we drive (or else the
+    // first): 9 bytes for its length, then all of it.
+    var config: usize = 0;
+    var total: usize = 0;
+    var iface: usize = 0;
+    var cls: usize = 0;
+    var found = false;
+    var in_ep: usize = 0;
+    var out_ep: usize = 0;
+    var in_mps: usize = 0;
+    var out_mps: usize = 0;
+    var in_type: usize = 0;
+    var interval: usize = 0;
+    var data_iface: usize = 0;              // CDC ECM's data interface, or audio's streaming one: its alternate setting 1
+    var mac_string: usize = 0;              // and the string with its MAC address
+    for (c in 0..(if (configs == 0) 1 else configs)) {
+        if (!control(h, 0x80, 6, 0x200 | c, 0, 9, b)) { return i; }
+        total = min_u(m8(b + 2) | (m8(b + 3) << 8), mm.PAGE);
+        if (!control(h, 0x80, 6, 0x200 | c, 0, total, b)) { return i; }
+        config = m8(b + 5);
+        // The first interface we drive, and its endpoints (for CDC ECM, its
+        // data interface's).
+        var at: usize = 0;
+        var data = false;
+        while (at + 2 <= total) {
+            let len = m8(b + at);
+            if (len < 2) { break; }
+            let kind = m8(b + at + 1);
+            if (kind == 4 && !found) {                      // an interface
+                cls = (m8(b + at + 5) << 16) | (m8(b + at + 6) << 8) | m8(b + at + 7);
+                iface = m8(b + at + 2);
+                found = driven(cls);
+            } else if (kind == 4 && found && cls == ETHERNET) {
+                data = m8(b + at + 5) == 0x0A && m8(b + at + 3) == 1;
+                if (data) { data_iface = m8(b + at + 2); }
+            } else if (kind == 4 && found && cls == AUDIO) {
+                data = m8(b + at + 5) == 1 && m8(b + at + 6) == 2 && m8(b + at + 3) == 1 && data_iface == 0;
+                if (data) { data_iface = m8(b + at + 2); }
+            } else if (kind == 0x24 && found && cls == ETHERNET && len >= 4 && m8(b + at + 2) == 0x0F) {
+                mac_string = m8(b + at + 3);                // the Ethernet functional descriptor
+            } else if (kind == 5 && found && ((cls != ETHERNET && cls != AUDIO) || data) && (in_ep == 0 || out_ep == 0)) {
+                let addr = m8(b + at + 2);
+                let attrs = m8(b + at + 3) & 3;
+                let mps = (m8(b + at + 4) | (m8(b + at + 5) << 8)) & 0x7FF;
+                if ((addr & 0x80) != 0 && in_ep == 0 && (attrs == 2 || attrs == 3)) {
+                    in_ep = addr;
+                    in_mps = mps;
+                    in_type = attrs;
+                    interval = m8(b + at + 6);
+                } else if ((addr & 0x80) == 0 && out_ep == 0 && (attrs == 2 || (cls == AUDIO && attrs == 1))) {
+                    out_ep = addr;
+                    out_mps = mps;
+                }
             }
-            clock.delay_us(10000);
-            v = r32(sc) as usize;
+            at += len;
         }
-        w32(sc, ((v & 0x0E00C3E0) | 0x00FE0000) as u32);   // the change bits cleared
-        if ((v & 2) == 0) { continue; }
-        _ = attach(k, (v >> 10) & 15);
+        if (found) { break; }
     }
-    return true;
+    if (!control(h, 0, 9, config, 0, 0, 0)) { return i; }   // SET_CONFIGURATION
+    if (!found) { return i; }
+    let hub = (cls >> 16) == 9;
+    var ports: usize = 0;
+    if (hub) {                                              // the hub descriptor: its ports
+        if (!control(h, 0xA0, 6, if (speed == SUPER) 0x2A00 else 0x2900, 0, 9, b)) { return i; }
+        ports = min_u(m8(b + 2), 15);
+        unsafe { hub_wait = m8(b + 5) * 2; }
+    }
+    let bulk = cls == STORAGE || cls == ETHERNET;
+    let wanted = if (bulk) in_ep != 0 && out_ep != 0 && in_type == 2
+                 else if (cls == AUDIO) out_ep != 0
+                 else in_ep != 0 && in_type == 3;
+    if (!wanted) { return i; }
+    if (cls == AUDIO) {
+        if (!hc_configure(h, speed, 0, 0, 0, 0, 0, out_ep, out_mps)) { return i; }
+    } else if (!hc_configure(h, speed, ports, in_ep, in_type, in_mps, interval, if (bulk) out_ep else 0, out_mps)) {
+        return i;
+    }
+    unsafe { d_class[i] = if (hub) HUB | (cls & 0xFF) else cls; }
+    if (cls == KEYBOARD) { keyboard_start(h, iface, in_ep); }
+    if (cls == MOUSE) { mouse_start(h, iface, in_ep); }
+    if (hub) { hub_start(h, p, speed, in_ep, ports); }
+    if (cls == STORAGE) { storage_start(i, h, in_ep, out_ep); }
+    if (cls == ETHERNET) { ethernet_start(h, data_iface, mac_string, in_ep, out_ep, out_mps); }
+    if (cls == AUDIO) { speaker_start(h, data_iface, out_ep); }
+    return i;
 }
 
-pub fn found() bool { return unsafe { present }; }
+// The host controller's word that the interrupt endpoint ep of device h,
+// listened on, has sent len bytes (or failed): to its keyboard, mouse or
+// hub.
+fn pipe_done(h: usize, ep: usize, good: bool, len: usize) {
+    for (k in 0..MAX_KBD) {
+        if (h != 0 && unsafe { kb_h[k] } == h && unsafe { kb_ep[k] } == ep) {
+            keyboard_report(k, good);
+            return;
+        }
+    }
+    for (m in 0..MAX_MICE) {
+        if (h != 0 && unsafe { mouse_h[m] } == h && unsafe { mouse_ep[m] } == ep) {
+            mouse_report(m, good, len);
+            return;
+        }
+    }
+    for (hb in 0..MAX_HUBS) {
+        if (h != 0 && unsafe { hub_h[hb] } == h && unsafe { hub_ep[hb] } == ep) {
+            hub_report(hb, good);
+            return;
+        }
+    }
+    if (h != 0 && unsafe { eth_h } == h && unsafe { eth_in } == ep) { ethernet_frame(good, len); }
+}
 
-// From the timer: keyboard reports, unless a request is waiting (it takes
-// them as it waits).
-pub fn tick() {
-    if (!unsafe { present } || unsafe { busy }) { return; }
-    poll();
+// Where interrupt endpoint reports land: keyboards, mice, then hubs.
+fn kb_pa(k: usize) usize { return unsafe { pipe_page } + 64 * k; }
+fn mouse_pa(m: usize) usize { return unsafe { pipe_page } + 256 + 64 * m; }
+fn hub_pa(hb: usize) usize { return unsafe { pipe_page } + 512 + 64 * hb; }
+
+// ---- hubs ---------------------------------------------------------------------------
+
+let MAX_HUBS: usize = 4;
+var hub_h: [4]usize;                    // 0: none
+var hub_at: [4]usize;                   // the port it is on
+var hub_ports: [4]usize;
+var hub_speed: [4]usize;
+var hub_ep: [4]usize;
+var hub_wait: usize;                    // ms from power on to power good, of the hub being set up
+
+fn hub_start(h: usize, p: usize, speed: usize, ep: usize, ports: usize) {
+    var hb = MAX_HUBS;
+    for (k in 0..MAX_HUBS) {
+        if (hb == MAX_HUBS && unsafe { hub_h[k] } == 0) { hb = k; }
+    }
+    if (hb == MAX_HUBS) { return; }
+    unsafe {
+        hub_h[hb] = h;
+        hub_at[hb] = p;
+        hub_ports[hb] = ports;
+        hub_speed[hb] = speed;
+        hub_ep[hb] = ep;
+    }
+    for (k in 1..ports + 1) { _ = control(h, 0x23, 3, 8, k, 0, 0); }   // SET_FEATURE PORT_POWER
+    clock.delay_us(((unsafe { hub_wait } + 20) * 1000) as u64);
+    for (k in 1..ports + 1) { mark_changed(port_of_hub(hb, k)); }
+    _ = hc_listen(h, ep, hub_pa(hb), 2);
+}
+
+// A hub's status change report: a bit a port (bit 0 the hub's own).
+fn hub_report(hb: usize, good: bool) {
+    if (good) {
+        let bits = m8(hub_pa(hb)) | (m8(hub_pa(hb) + 1) << 8);
+        for (k in 1..unsafe { hub_ports[hb] } + 1) {
+            if (((bits >> k) & 1) != 0) { mark_changed(port_of_hub(hb, k)); }
+        }
+    }
+    _ = hc_listen(unsafe { hub_h[hb] }, unsafe { hub_ep[hb] }, hub_pa(hb), 2);
+}
+
+// GET_STATUS of port k: (its status, what changed), the changes cleared.
+fn hub_port_status(hb: usize, k: usize) (usize, usize) {
+    let h = unsafe { hub_h[hb] };
+    let b = unsafe { buf };
+    if (!control(h, 0xA3, 0, 0, k, 4, b)) { return (0, 0); }
+    let status = m8(b) | (m8(b + 1) << 8);
+    let change = m8(b + 2) | (m8(b + 3) << 8);
+    for (bit in 0..(5 as usize)) {                          // C_PORT_CONNECTION (16) to C_PORT_RESET (20)
+        if (((change >> bit) & 1) != 0) { _ = control(h, 0x23, 1, 16 + bit, k, 0, 0); }
+    }
+    return (status, change);
+}
+
+// Port p of a hub reset: the speed of what is on it, or 0.
+fn hub_reset(p: usize) usize {
+    let hb = hub_of(p);
+    let k = hub_port_no(p);
+    if (hb >= MAX_HUBS || unsafe { hub_h[hb] } == 0) { return 0; }
+    _ = control(unsafe { hub_h[hb] }, 0x23, 3, 4, k, 0, 0);   // SET_FEATURE PORT_RESET
+    var status: usize = 0;
+    for (_ in 0..(50 as usize)) {
+        clock.delay_us(10000);
+        let (s, _) = hub_port_status(hb, k);
+        status = s;
+        if ((status & 0x10) == 0) { break; }                // reset over
+    }
+    clock.delay_us(10000);                                  // recovery
+    if ((status & 3) != 3) { return 0; }                    // connected, enabled
+    if ((status & 0x200) != 0) { return LOW; }
+    if ((status & 0x400) != 0) { return HIGH; }
+    return FULL;
 }
 
 // ---- keyboards ------------------------------------------------------------------------
 
-let KEYBOARD: usize = 0x030101;         // HID, boot interface, keyboard
-let STORAGE: usize = 0x080650;          // mass storage, SCSI, bulk-only
-
 // Keyboards, all typing into the one queue of key events.
 let MAX_KBD: usize = 4;
-var kb_slot: [4]usize;                  // 0: none
-var kb_dci: [4]usize;
-var kb_ring: [4]usize;
+var kb_h: [4]usize;                     // 0: none
+var kb_ep: [4]usize;
 var kb_last: [32]u8;                    // each one's last report
-var kb_page: usize;                     // physical: their reports, 64 bytes apart
 var keys: [64]u16;                      // usage | 0x100 when pressed
 var keys_head: usize;
 var keys_len: usize;
 
-// The keyboard on slot, or MAX_KBD.
-fn kb_of(slot: usize) usize {
+// The keyboard that is device h, or MAX_KBD.
+fn kb_of(h: usize) usize {
     for (k in 0..MAX_KBD) {
-        if (slot != 0 && unsafe { kb_slot[k] } == slot) { return k; }
+        if (h != 0 && unsafe { kb_h[k] } == h) { return k; }
     }
     return MAX_KBD;
 }
 
-fn kb_report_pa(kb: usize) usize { return unsafe { kb_page } + 64 * kb; }
-
-fn keyboard_start(i: usize, slot: usize, iface: usize, dci: usize) {
-    _ = i;
+fn keyboard_start(h: usize, iface: usize, ep: usize) {
     var free = MAX_KBD;
     for (k in 0..MAX_KBD) {
-        if (free == MAX_KBD && unsafe { kb_slot[k] } == 0) { free = k; }
+        if (free == MAX_KBD && unsafe { kb_h[k] } == 0) { free = k; }
     }
     if (free == MAX_KBD) { return; }
-    if (unsafe { kb_page } == 0) {
-        let page = mm.alloc_page();
-        if (page == 0) { return; }
-        unsafe { kb_page = page; }
-    }
-    _ = control(slot, 0x21, 0x0B, 0, iface, 0, 0);          // SET_PROTOCOL: boot
-    _ = control(slot, 0x21, 0x0A, 0, iface, 0, 0);          // SET_IDLE: a report when something changes
+    _ = control(h, 0x21, 0x0B, 0, iface, 0, 0);             // SET_PROTOCOL: boot
+    _ = control(h, 0x21, 0x0A, 0, iface, 0, 0);             // SET_IDLE: a report when something changes
     unsafe {
-        kb_slot[free] = slot;
-        kb_dci[free] = dci;
-        kb_ring[free] = ep_ring[slot * 32 + dci] as usize;
+        kb_h[free] = h;
+        kb_ep[free] = ep;
         for (k in 0..(8 as usize)) { kb_last[8 * free + k] = 0; }
     }
-    keyboard_queue(free);
-}
-
-fn keyboard_queue(kb: usize) {
-    unsafe {
-        _ = push(kb_ring[kb], kb_report_pa(kb), 8, (1 << 10) | (1 << 5) | (1 << 2));   // Normal, IOC, ISP
-        ring(kb_slot[kb], kb_dci[kb]);
-    }
+    _ = hc_listen(h, ep, kb_pa(free), 8);
 }
 
 fn key_event(usage: usize, down: bool) {
@@ -754,10 +603,10 @@ fn has(report: []u8, usage: u8) bool {
 }
 
 // A report: the keys pressed and let go since the last, as events.
-fn keyboard_report(kb: usize, code: usize) {
-    if (ok(code)) {
+fn keyboard_report(kb: usize, good: bool) {
+    if (good) {
         var now = [8]u8{};
-        for (k in 0..(8 as usize)) { now[k] = m8(kb_report_pa(kb) + k) as u8; }
+        for (k in 0..(8 as usize)) { now[k] = m8(kb_pa(kb) + k) as u8; }
         if (now[2] != 1) {                                  // not "too many keys"
             var last = [8]u8{};
             for (k in 0..(8 as usize)) { last[k] = unsafe { kb_last[8 * kb + k] }; }
@@ -775,7 +624,7 @@ fn keyboard_report(kb: usize, code: usize) {
             for (k in 0..(8 as usize)) { unsafe { kb_last[8 * kb + k] = now[k]; } }
         }
     }
-    keyboard_queue(kb);
+    _ = hc_listen(unsafe { kb_h[kb] }, unsafe { kb_ep[kb] }, kb_pa(kb), 8);
 }
 
 // The next key event: (its HID usage, whether pressed), or usage 0.
@@ -789,10 +638,255 @@ pub fn next_key() (usize, bool) {
     }
 }
 
+// ---- mice ---------------------------------------------------------------------------
+
+// Mice, all moving the one pointer: their reports queued as motion.
+let MAX_MICE: usize = 2;
+var mouse_h: [2]usize;                  // 0: none
+var mouse_ep: [2]usize;
+var mouse_last: [2]usize;               // its buttons
+var mq_buttons: [32]u8;
+var mq_dx: [32]i32;
+var mq_dy: [32]i32;
+var mq_wheel: [32]i32;
+var mq_head: usize;
+var mq_len: usize;
+
+fn mouse_of(h: usize) usize {
+    for (m in 0..MAX_MICE) {
+        if (h != 0 && unsafe { mouse_h[m] } == h) { return m; }
+    }
+    return MAX_MICE;
+}
+
+fn mouse_start(h: usize, iface: usize, ep: usize) {
+    var free = MAX_MICE;
+    for (m in 0..MAX_MICE) {
+        if (free == MAX_MICE && unsafe { mouse_h[m] } == 0) { free = m; }
+    }
+    if (free == MAX_MICE) { return; }
+    _ = control(h, 0x21, 0x0B, 0, iface, 0, 0);             // SET_PROTOCOL: boot
+    _ = control(h, 0x21, 0x0A, 0, iface, 0, 0);             // SET_IDLE
+    unsafe {
+        mouse_h[free] = h;
+        mouse_ep[free] = ep;
+        mouse_last[free] = 0;
+    }
+    _ = hc_listen(h, ep, mouse_pa(free), 4);
+}
+
+fn signed8(v: usize) i32 { return (v as i32) - (if (v >= 0x80) 256 else 0); }
+
+fn motion_event(buttons: usize, dx: i32, dy: i32, wheel: i32) {
+    unsafe {
+        if (mq_len == 32) { return; }
+        let at = (mq_head + mq_len) % 32;
+        mq_buttons[at] = buttons as u8;
+        mq_dx[at] = dx;
+        mq_dy[at] = dy;
+        mq_wheel[at] = wheel;
+        mq_len += 1;
+    }
+}
+
+// A boot protocol report: buttons, then x and y (down positive), and the
+// wheel if it sends four bytes (up positive).
+fn mouse_report(m: usize, good: bool, len: usize) {
+    if (good && len >= 3) {
+        let pa = mouse_pa(m);
+        let buttons = m8(pa) & 7;
+        let wheel = if (len >= 4) signed8(m8(pa + 3)) else 0;
+        motion_event(buttons, signed8(m8(pa + 1)), signed8(m8(pa + 2)), wheel);
+        unsafe { mouse_last[m] = buttons; }
+    }
+    _ = hc_listen(unsafe { mouse_h[m] }, unsafe { mouse_ep[m] }, mouse_pa(m), 4);
+}
+
+// The next motion: (whether there is one, the buttons held (1 left, 2
+// right, 4 middle), x, y (down positive), the wheel (up positive)).
+pub fn next_motion() (bool, usize, i32, i32, i32) {
+    unsafe {
+        if (mq_len == 0) { return (false, 0, 0, 0, 0); }
+        let at = mq_head;
+        mq_head = (mq_head + 1) % 32;
+        mq_len -= 1;
+        return (true, mq_buttons[at] as usize, mq_dx[at], mq_dy[at], mq_wheel[at]);
+    }
+}
+
+// ---- Ethernet -----------------------------------------------------------------------
+
+// One Ethernet card, CDC ECM: frames as they are, one a bulk transfer each
+// way (ended by a short packet, so a frame of whole packets is followed by
+// an empty one). Frames received are queued for next_frame; frames sent
+// are queued too (the network stack sends from the timer, where a request
+// can't wait), and a task sends them: send_frames.
+let FRAME: usize = 2048;                // a slot: the most a frame takes, and more
+let QUEUE: usize = 8;                   // frames each way
+var eth_h: usize;                       // 0: none
+var eth_in: usize;
+var eth_out: usize;
+var eth_mps: usize;
+var eth_mac: [6]u8;
+var eth_page: usize;                    // physical: the frame being received, then QUEUE in, then QUEUE out
+var rx_len: [8]usize;
+var rx_head: usize;
+var rx_count: usize;
+var tx_len: [8]usize;
+var tx_head: usize;
+var tx_count: usize;
+var eth_received: u64;
+var eth_sent: u64;
+var eth_dropped: u64;
+
+fn rx_pa(k: usize) usize { return unsafe { eth_page } + FRAME * (1 + k); }
+fn tx_pa(k: usize) usize { return unsafe { eth_page } + FRAME * (1 + QUEUE + k); }
+
+fn hex(c: usize) usize {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    return 0;
+}
+
+fn ethernet_start(h: usize, data_iface: usize, mac_string: usize, in_ep: usize, out_ep: usize, out_mps: usize) {
+    if (unsafe { eth_h } != 0 || mac_string == 0) { return; }
+    let b = unsafe { buf };
+    // Its MAC address: a string of 12 hex digits, in UTF-16.
+    if (!control(h, 0x80, 6, 0x300 | mac_string, 0x0409, 255, b) || m8(b) < 2 + 24) { return; }
+    for (k in 0..(6 as usize)) {
+        unsafe { eth_mac[k] = ((hex(m8(b + 2 + 4 * k)) << 4) | hex(m8(b + 4 + 4 * k))) as u8; }
+    }
+    if (!control(h, 0x01, 11, 1, data_iface, 0, 0)) { return; }   // SET_INTERFACE: the data's, alternate 1
+    if (unsafe { eth_page } == 0) {
+        let page = mm.alloc_pages(3);                       // 32 KiB: 1 + 2 * QUEUE frames
+        if (page == 0) { return; }
+        unsafe { eth_page = page; }
+    }
+    unsafe {
+        eth_h = h;
+        eth_in = in_ep;
+        eth_out = out_ep;
+        eth_mps = if (out_mps == 0) 64 else out_mps;
+        rx_count = 0;
+        tx_count = 0;
+    }
+    _ = hc_listen(h, in_ep, unsafe { eth_page }, FRAME);
+}
+
+// A frame came (or the transfer failed): into the queue, and the next asked for.
+fn ethernet_frame(good: bool, len: usize) {
+    if (good && len >= 14) {
+        if (unsafe { rx_count } == QUEUE) {
+            unsafe { eth_dropped += 1; }
+        } else {
+            let slot = unsafe { (rx_head + rx_count) % QUEUE };
+            let from = unsafe { eth_page };
+            for (k in 0..len) { set8(rx_pa(slot) + k, m8(from + k)); }
+            unsafe {
+                rx_len[slot] = len;
+                rx_count += 1;
+                eth_received += 1;
+            }
+        }
+    }
+    if (unsafe { eth_h } != 0) { _ = hc_listen(unsafe { eth_h }, unsafe { eth_in }, unsafe { eth_page }, FRAME); }
+}
+
+pub fn ethernet_found() bool { return unsafe { eth_h } != 0; }
+pub fn ethernet_mac(k: usize) u8 { return unsafe { eth_mac[k] }; }
+pub fn ethernet_counts() (u64, u64, u64) { return unsafe { (eth_received, eth_sent, eth_dropped) }; }
+
+// The next frame received, into out: its length, or 0.
+pub fn next_frame(out: []mut u8) usize {
+    if (unsafe { rx_count } == 0) {
+        if (!unsafe { busy }) { hc_poll(); }
+        if (unsafe { rx_count } == 0) { return 0; }
+    }
+    let slot = unsafe { rx_head };
+    let len = min_u(unsafe { rx_len[slot] }, out.len());
+    for (k in 0..len) { out[k] = m8(rx_pa(slot) + k) as u8; }
+    unsafe {
+        rx_head = (rx_head + 1) % QUEUE;
+        rx_count -= 1;
+    }
+    return len;
+}
+
+// A frame to send: queued for send_frames. Whether there was room.
+pub fn send_frame(frame: []u8) bool {
+    if (unsafe { eth_h } == 0 || frame.len() > FRAME || frame.len() == 0) { return false; }
+    if (unsafe { tx_count } == QUEUE) {
+        unsafe { eth_dropped += 1; }
+        return false;
+    }
+    let slot = unsafe { (tx_head + tx_count) % QUEUE };
+    for (k in 0..frame.len()) { set8(tx_pa(slot) + k, frame[k] as usize); }
+    unsafe {
+        tx_len[slot] = frame.len();
+        tx_count += 1;
+    }
+    return true;
+}
+
+pub fn frames_waiting() bool { return unsafe { tx_count } != 0; }
+
+// The frames queued to send, sent: from a task, as each one waits.
+pub fn send_frames() {
+    if (unsafe { tx_count } == 0) { return; }
+    if (unsafe { eth_h } == 0) {
+        unsafe { tx_count = 0; }
+        return;
+    }
+    let was = unsafe { busy };
+    unsafe { busy = true; }
+    while (unsafe { tx_count } > 0 && unsafe { eth_h } != 0) {
+        let slot = unsafe { tx_head };
+        let len = unsafe { tx_len[slot] };
+        let h = unsafe { eth_h };
+        let (sent, _) = hc_transfer(h, unsafe { eth_out }, tx_pa(slot), len);
+        if (sent && len % unsafe { eth_mps } == 0) { _ = hc_transfer(h, unsafe { eth_out }, tx_pa(slot), 0); }
+        unsafe {
+            if (sent) { eth_sent += 1; } else { eth_dropped += 1; }
+            tx_head = (tx_head + 1) % QUEUE;
+            tx_count -= 1;
+        }
+    }
+    unsafe { busy = was; }
+}
+
+// ---- a speaker ----------------------------------------------------------------------
+
+// One USB Audio Class speaker, playing 16-bit stereo at 48 kHz: a packet
+// of 1 ms (192 bytes) at a time, isochronous, from drivers/sound.
+var spk_h: usize;                       // 0: none
+var spk_ep: usize;
+
+fn speaker_start(h: usize, iface: usize, ep: usize) {
+    if (unsafe { spk_h } != 0) { return; }
+    if (!control(h, 0x01, 11, 1, iface, 0, 0)) { return; }   // SET_INTERFACE: streaming, alternate 1
+    unsafe {
+        spk_h = h;
+        spk_ep = ep;
+    }
+}
+
+pub fn speaker_found() bool { return unsafe { spk_h } != 0; }
+
+// A packet of len bytes at pa to the speaker: whether it went (not while
+// another request is under way).
+pub fn speaker_send(pa: usize, len: usize) bool {
+    if (!unsafe { present } || unsafe { busy } || unsafe { spk_h } == 0) { return false; }
+    unsafe { busy = true; }
+    let r = hc_iso(unsafe { spk_h }, unsafe { spk_ep }, pa, len);
+    unsafe { busy = false; }
+    return r;
+}
+
 // ---- mass storage ------------------------------------------------------------------
 
 pub let MAX_STORAGE: usize = 4;
-var st_slot: [4]usize;
+var st_h: [4]usize;
 var st_in: [4]usize;
 var st_out: [4]usize;
 var st_sectors: [4]u64;                 // in 512-byte sectors
@@ -834,7 +928,7 @@ pub fn storage_name(u: usize, out: []mut u8) usize {
 // One SCSI command to unit u, its data (len bytes at pa, in or out)
 // between the command block wrapper and the status: whether it worked.
 fn scsi(u: usize, cdb: []u8, pa: usize, len: usize, input: bool) bool {
-    let (slot, page) = unsafe { (st_slot[u], st_page[u]) };
+    let (h, page) = unsafe { (st_h[u], st_page[u]) };
     unsafe { st_tag += 1; }
     let tag = unsafe { st_tag } as usize;
     set32(page, 0x43425355);                                // "USBC"
@@ -844,18 +938,18 @@ fn scsi(u: usize, cdb: []u8, pa: usize, len: usize, input: bool) bool {
     set8(page + 13, 0);                                     // LUN 0
     set8(page + 14, cdb.len());
     for (k in 0..(16 as usize)) { set8(page + 15 + k, if (k < cdb.len()) cdb[k] as usize else 0); }
-    let (sent, _) = transfer(slot, unsafe { st_out[u] }, page, 31);
+    let (sent, _) = hc_transfer(h, unsafe { st_out[u] }, page, 31);
     if (!sent) { return false; }
     if (len > 0) {
-        let (moved, _) = transfer(slot, if (input) unsafe { st_in[u] } else unsafe { st_out[u] }, pa, len);
+        let (moved, _) = hc_transfer(h, if (input) unsafe { st_in[u] } else unsafe { st_out[u] }, pa, len);
         if (!moved) { return false; }
     }
-    let (got, _) = transfer(slot, unsafe { st_in[u] }, page + 64, 13);
+    let (got, _) = hc_transfer(h, unsafe { st_in[u] }, page + 64, 13);
     if (!got) { return false; }
     return m32(page + 64) == 0x53425355 && m32(page + 68) as usize == tag && m8(page + 76) == 0;
 }
 
-fn storage_start(i: usize, slot: usize, in_ep: usize, out_ep: usize) {
+fn storage_start(i: usize, h: usize, in_ep: usize, out_ep: usize) {
     var u = unsafe { st_count };
     for (k in 0..unsafe { st_count }) {
         if (unsafe { st_state[k] } == FREE) {
@@ -867,7 +961,7 @@ fn storage_start(i: usize, slot: usize, in_ep: usize, out_ep: usize) {
     let page = mm.alloc_page();
     if (page == 0) { return; }
     unsafe {
-        st_slot[u] = slot;
+        st_h[u] = h;
         st_in[u] = in_ep;
         st_out[u] = out_ep;
         st_page[u] = page;
@@ -916,7 +1010,7 @@ fn drop_unit(u: usize) {
     unsafe {
         mm.free_pages(st_page[u], 0);
         st_page[u] = 0;
-        st_slot[u] = 0;
+        st_h[u] = 0;
     }
 }
 
@@ -926,6 +1020,7 @@ pub fn storage_live(u: usize) bool { return u < MAX_STORAGE && unsafe { st_state
 // pa, 64 KiB at a time: whether it worked.
 pub fn storage_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
     if (!storage_live(u)) { return false; }
+    let was = unsafe { busy };
     unsafe { busy = true; }
     let bs = unsafe { st_bsize[u] };
     var done: usize = 0;
@@ -939,15 +1034,16 @@ pub fn storage_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool
         good = scsi(u, cdb[..], pa + bs * done, bs * n, !write);
         done += n;
     }
-    unsafe { busy = false; }
+    unsafe { busy = was; }
     return good;
 }
 
 // SYNCHRONIZE CACHE (10): whether unit u has what it was given.
 pub fn storage_flush(u: usize) bool {
     if (!storage_live(u)) { return false; }
+    let was = unsafe { busy };
     unsafe { busy = true; }
     let r = scsi(u, [10]u8{ 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 }[..], 0, 0, false);
-    unsafe { busy = false; }
+    unsafe { busy = was; }
     return r;
 }

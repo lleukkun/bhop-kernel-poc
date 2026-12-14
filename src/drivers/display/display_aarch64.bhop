@@ -1,0 +1,120 @@
+// A Raspberry Pi's display: the framebuffer its firmware gives through the
+// mailbox (arch/arm64/mbox), at 32 bits a pixel in BGR order, the PC's
+// 0x00RRGGBB. What shows is a physical size, from a virtual one (its width
+// the pitch) at an x and y offset: so a mode and a page flip are, as on the
+// PC, an offset and a pitch.
+//
+// The first MiB is the text console's (text_screen); the rest is what
+// memory() offers the DRM device. QEMU keeps the framebuffer where it is
+// whatever its size, and lets offsets reach 2560 lines down: memory_size()
+// is what every mode reaches (8 MiB: 2560 lines of 1024 pixels, less the
+// console's MiB and a 768-line screen's own). A real Pi's firmware may move
+// it when the size changes; not handled yet.
+
+import "kernel/mm";
+import "arch/arm64/mbox";
+
+let CONSOLE: usize = 0x100000;          // the text console's part, at the start
+let LINES: usize = 2560;                // the virtual height: QEMU's most
+let OFFERED: usize = 8 << 20;
+
+var base: usize;                        // physical; 0: none
+var width: usize;
+var height: usize;
+
+// The tags: (id, values' size, 0, values), the request's size first.
+let SET_PHYSICAL: u32 = 0x48003;
+let SET_VIRTUAL: u32 = 0x48004;
+let SET_DEPTH: u32 = 0x48005;
+let SET_ORDER: u32 = 0x48006;
+let SET_OFFSET: u32 = 0x48009;
+let ALLOCATE: u32 = 0x40001;
+let BLANK: u32 = 0x40002;
+
+// Shows w x h from byte offset at (into the framebuffer, the console's MiB
+// included), pitch bytes a line; with alloc, the first time, the buffer
+// allocated: its base, or 0.
+fn configure(w: usize, h: usize, at: usize, pitch: usize, alloc: bool) usize {
+    var m = [35]u32{
+        35 * 4, 0,
+        SET_PHYSICAL, 8, 0, w as u32, h as u32,
+        SET_VIRTUAL, 8, 0, (pitch / 4) as u32, LINES as u32,
+        SET_DEPTH, 4, 0, 32,
+        SET_ORDER, 4, 0, 0,                             // BGR: 0x00RRGGBB
+        SET_OFFSET, 8, 0, ((at % pitch) / 4) as u32, (at / pitch) as u32,
+        BLANK, 4, 0, 0,
+        ALLOCATE, 8, 0, 16, 0,
+        0,
+    };
+    if (!alloc) {
+        m[29] = 0;                                      // no ALLOCATE: the end
+        m[0] = 30 * 4;
+    }
+    if (!mbox.call(mut m[..])) { return 0; }
+    return if (alloc) (m[32] & 0x3FFFFFFF) as usize else 1;   // a bus address: the ARM's is below 1 GiB
+}
+
+// Finds it: whether there is one. Shows nothing yet: text_screen does.
+pub fn init() bool {
+    if (unsafe { base } != 0) { return true; }
+    let b = configure(640, 400, 0, 2560, true);
+    if (b == 0) { return false; }
+    unsafe { base = b; }
+    return true;
+}
+
+pub fn present() bool { return unsafe { base } != 0; }
+pub fn memory() usize { return unsafe { base } + CONSOLE; }
+pub fn memory_size() usize { return OFFERED; }
+pub fn mapped() usize { return mm.DIRECT + memory(); }    // RAM, in the direct map
+pub fn mode() (usize, usize) { return unsafe { (width, height) }; }
+
+// Shows width x height from offset bytes into memory(), pitch bytes a line.
+pub fn set_mode(w: usize, h: usize, offset: usize, pitch: usize) {
+    _ = configure(w, h, CONSOLE + offset, pitch, false);
+    unsafe {
+        width = w;
+        height = h;
+        shown_pitch = pitch;
+    }
+}
+
+pub fn set_base(offset: usize, pitch: usize) {
+    let at = CONSOLE + offset;
+    var m = [8]u32{ 8 * 4, 0, SET_OFFSET, 8, 0, ((at % pitch) / 4) as u32, (at / pitch) as u32, 0 };
+    // A new pitch is a new virtual size: the whole of it again.
+    let (w, h) = mode();
+    if (w != 0 && pitch != unsafe { shown_pitch }) {
+        set_mode(w, h, offset, pitch);
+        return;
+    }
+    _ = mbox.call(mut m[..]);
+}
+
+var shown_pitch: usize;
+
+pub fn off() {
+    var m = [7]u32{ 7 * 4, 0, BLANK, 4, 0, 1, 0 };
+    _ = mbox.call(mut m[..]);
+    unsafe {
+        width = 0;
+        height = 0;
+    }
+}
+
+// The text console: 640 x 400 (80 x 25 cells of 8 x 16) from the start of
+// the framebuffer, shown; its address, for the kernel to draw in, or 0.
+pub let TEXT_WIDTH: usize = 640;
+pub let TEXT_HEIGHT: usize = 400;
+pub let TEXT_PITCH: usize = 2560;
+
+pub fn text_screen() usize {
+    if (!init()) { return 0; }
+    _ = configure(TEXT_WIDTH, TEXT_HEIGHT, 0, TEXT_PITCH, false);
+    unsafe {
+        width = 0;                                      // no mode of DRM's
+        height = 0;
+        shown_pitch = TEXT_PITCH;
+    }
+    return mm.DIRECT + unsafe { base };
+}

@@ -26,8 +26,11 @@ extern fn write_ttbr0(root: usize);
 extern fn read_ttbr1() usize;
 extern fn tlb_flush();
 extern fn pte_sync();
+extern fn sync_icache(va: usize, len: usize);
+extern fn dcache_flush(va: usize, len: usize);
 
 pub let BOOT_MAPPED: usize = 0x400000000; // what boot.S maps as RAM: 16 GiB
+pub let DMA32_END: usize = 0x40000000;    // what the Pi's DMA (USB's, the DMA engines') reaches: 1 GiB
 
 let V_VALID: u64 = 1;
 let V_PAGE: u64 = 2;                      // a page or a table; a block without it
@@ -82,7 +85,27 @@ fn ld(e: *u64) u64 {
     return if ((d & V_VALID) == 0) d else from_desc(d);
 }
 
+// A program's page that it may run: what the kernel wrote into it (the
+// ELF loader, a file's page, a copy) cleaned from the data cache and gone
+// from the instruction cache, which doesn't see those writes, before the
+// program can run it (Linux does this as it sets the entry, too). QEMU's
+// caches are coherent; a real Pi's aren't.
 fn st(e: *u64, v: u64) {
+    if ((v & (PRESENT | USER | NO_EXEC)) == (PRESENT | USER)) {
+        unsafe { sync_icache(DIRECT + ((v & ADDR) as usize), PAGE); }
+    }
+    st_known(e, v);
+}
+
+// Memory a device is about to read or write by DMA (len bytes at physical
+// pa): out of the data cache, cleaned to RAM and invalidated, before a
+// device reads it, and before and after it writes it. A Pi's devices don't
+// see the CPU's caches (QEMU's do).
+pub fn dma_sync(pa: usize, len: usize) { unsafe { dcache_flush(DIRECT + pa, len); } }
+
+// The same, for a page whose caches are right already: one mapped
+// elsewhere too, as fork shares a program's pages.
+fn st_known(e: *u64, v: u64) {
     unsafe {
         *e = if ((v & PRESENT) == 0) v else to_desc(v, true);
         pte_sync();

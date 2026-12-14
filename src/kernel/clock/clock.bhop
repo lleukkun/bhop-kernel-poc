@@ -1,9 +1,8 @@
 // Time since boot, in nanoseconds, from a counter that runs at a steady
 // rate: here the x86 time stamp counter, its rate measured at boot; on
 // arm64 the generic timer's counter (CNTVCT_EL0), whose rate CNTFRQ_EL0
-// gives. Nothing else here knows which.
-
-extern fn rdtsc() u64;
+// gives: counter(), in clock_x86_64.bhop and clock_aarch64.bhop. Nothing
+// else here knows which.
 
 var start: u64;
 var per_ms: u64 = 1;
@@ -12,16 +11,19 @@ var per_ms: u64 = 1;
 pub fn init(ticks_per_ms: u64) {
     unsafe {
         per_ms = if (ticks_per_ms == 0) 1 else ticks_per_ms;
-        start = rdtsc();
+        start = counter();
     }
 }
+
+// The counter's reading, raw.
+pub fn now() u64 { return counter(); }
 
 pub fn ticks_per_ms() u64 { return unsafe { per_ms }; }
 
 // The counter's ticks since boot.
-pub fn ticks() u64 { return unsafe { rdtsc() - start }; }
+pub fn ticks() u64 { return unsafe { counter() - start }; }
 
-pub fn ns() u64 { return unsafe { to_nanos(rdtsc() - start, per_ms) }; }
+pub fn ns() u64 { return unsafe { to_nanos(counter() - start, per_ms) }; }
 
 // Ticks at per_ms to the millisecond, in nanoseconds: whole milliseconds
 // and the rest apart, so that nothing overflows for centuries (ticks *

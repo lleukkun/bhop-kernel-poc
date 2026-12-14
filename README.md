@@ -69,7 +69,8 @@ every fourth of its 256.
 ## An OS that runs Linux programs
 
 `os.bhop` is a small operating system kernel, in BunnyHopper, that runs
-unmodified Linux x86-64 programs. It boots into `/bin/sh`, which is `bsh`,
+unmodified Linux x86-64 programs (and, on a Raspberry Pi, AArch64 ones:
+below). It boots into `/bin/sh`, which is `bsh`,
 a shell written in BunnyHopper (`user/bsh.bhop`), on the console (the
 serial port, mirrored on the VGA text screen):
 
@@ -90,7 +91,10 @@ serial port, mirrored on the VGA text screen):
   switch inside the kernel, round-robin, after the scheduler of
   [zsos](https://github.com/ztane/zsos) (C++, i386): the timer (the PIT on IRQ 0, at 1000 Hz) ends
   a program's time slice every 10 ms, and a task waiting for a child, a
-  key or the clock blocks until it comes. The kernel itself is never
+  key or the clock blocks until it comes. A thread that lowers its nice
+  (`setpriority`, as PulseAudio does) runs first when it is ready, from
+  the next tick, until it uses a whole slice without blocking; then it
+  takes its turn with the rest. The kernel itself is never
   preempted: it runs with interrupts off, and halts when nothing is ready;
 - a file tree from the Multiboot modules (QEMU's `-initrd`), each given
   its path (and more paths, as links), with directories (`getdents64`,
@@ -310,15 +314,25 @@ the kernel monitor's `disks` says how many it has queued at most.
 
 `src/drivers/pci/` finds the PCI devices (through the bridges too) and sizes their
 memory regions; `mm.map_device` maps a device's registers, uncached, where
-the direct map would have them. `src/drivers/usb/` drives an xHCI controller: it is
+the direct map would have them. `src/drivers/usb/` drives an xHCI controller
+(`usb_x86_64.bhop`; on the Pi, the DWC2 in `usb_aarch64.bhop`): it is
 reset, given its command ring, event ring and device contexts, and the
 devices on its ports are reset, addressed, their descriptors read, and
 configured. Its events come by interrupt (by the timer without MSI).
-Two kinds of device are driven:
+What is above the controller (`usb.bhop`) is shared by both. Six kinds
+of device are driven:
 
 - keyboards (up to four), in the HID boot protocol: their reports become key presses
   and releases, which go through the PS/2 keyboard's scancodes and so its
   keymaps (`keymap=fi`, AltGr, dead keys and all);
+- mice (up to two), in the HID boot protocol: their motion, buttons and
+  wheel go to `/dev/input/event1`, the PS/2 mouse's device;
+- hubs: their ports are ports too, named 1.2 (port 2 of the hub on root
+  port 1), with what is on them plugged in and out like the rest;
+- Ethernet adapters (CDC ECM, QEMU's `usb-net`): the network card, when
+  there is no e1000; how the Pi gets a network in QEMU;
+- speakers (USB Audio Class, QEMU's `usb-audio`): the Pi's sound card,
+  on its DWC2 (the PC's xHCI driver has no isochronous transfers);
 - mass storage (USB sticks), bulk-only transport with SCSI commands
   (INQUIRY, READ CAPACITY, READ and WRITE (10), SYNCHRONIZE CACHE): each
   is a block device, `/dev/sda`, with its MBR or GPT partitions, which
@@ -438,6 +452,8 @@ tests/os-usb-test.sh               # a USB stick, checked with e2fsck
 tests/os-sata-test.sh              # a SATA disk: files, raw dd, NCQ
 tests/os-hotplug-test.py           # USB sticks and a keyboard plugged in and out
 tests/os-net-test.sh               # TCP/IP: both ways between the host and the guest, both cards
+tests/arm64-test.sh                # the Raspberry Pi 4's kernels (docs/arm64.md)
+tests/arm64-weston-test.sh         # Weston on the Pi (ARCH=arm64 user/weston.sh)
 HOSTFWD=tcp:127.0.0.1:8080-:80 ./os-run.sh   # the host's port 8080 to the guest's 80
 SATA=disk.img ./os-run.sh          # disk.img on an AHCI controller, as /dev/sda
 USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
@@ -598,7 +614,7 @@ built build/os.bin
 ```
 
 (`ash`, since `/bin/sh` is `bsh`.) `hello` builds in a tenth of a
-second, and the whole kernel in 2 s: `os.bhop` with `bhopc`, `shims.c`
+second, and the whole kernel in 2 s: `os.bhop` and `kernel/core` with `bhopc`, `shims.c`
 with `cc1`, the `.S` files with `as`, the splash screen's logo with
 `tools/png2bgra.bhop` (built first), then `ld` and `objcopy`.
 `tests/os-toolchain-test.sh` builds the kernel on the OS and on the host,
@@ -642,9 +658,35 @@ tells a Pi 5 from a Pi 4 by its CPU. The OS kernel's AArch64 parts grow in a
 bring-up kernel, `src/pi.bhop` (`KERNEL=pi`): so far the GIC and the timer's
 tick, RAM from the firmware, and `user/hello.c` built for AArch64 musl,
 running at EL0 through the OS's own `kernel/mm` and `kernel/elf`, which
-now serve both architectures. [docs/arm64.md](docs/arm64.md) has what
-porting the OS kernel takes, and what differs on a Pi 5 (which QEMU doesn't
-have).
+now serve both architectures.
+
+The OS kernel itself builds for the Pi too (`KERNEL=os ARCH=arm64`), from
+the same `kernel/core` module: what differs is in `core_x86_64.bhop` and
+`core_aarch64.bhop` (the entry and exit, the frames and signal frames, the
+console, interrupts, the boot's memory and files), and AArch64's system
+calls are translated to the x86-64 numbers the core dispatches on. Its
+tree (`ARCH=arm64 user/build.sh`) is the test programs built for AArch64
+musl, glibc's dynamic programs and zsh, BunnyHopper's own (`bhello`,
+`capture`, and `bsh` as `/bin/bsh`, with `BHOPC`), and Ubuntu's static
+busybox, the packages pinned, and it boots into busybox's shell:
+
+```
+$ ARCH=arm64 user/build.sh && KERNEL=os ARCH=arm64 ./build.sh && KERNEL=os ARCH=arm64 tools/run.sh
+BunnyHopper OS: a kernel in BunnyHopper that runs Linux programs
+interrupts: GIC-400, 224 lines; the timer on PPI 27, at 1000 Hz
+...
+~ # uname -m; ls /bin | wc -l; inet | tail -1
+aarch64
+109
+inet: all ok
+```
+
+It has the screen (the text console, and DRM with mode setting and page
+flips on the firmware's framebuffer), SD cards, USB keyboards, mice,
+hubs and sticks, plugged in and out, the network on a USB Ethernet
+adapter, sound on a USB speaker, and Weston (`ARCH=arm64 user/weston.sh`):
+QEMU's raspi4b has no PCIe, GENET or sound of the Pi's own. [docs/arm64.md](docs/arm64.md) has
+where the port is, and what differs on a Pi 5 (which QEMU doesn't have).
 
 ## How
 
@@ -666,14 +708,14 @@ the OS runs and the scripts that build its file tree and disks, and
 | `src/arch/x86/shims.c`, `src/arch/runtime.c` | what BunnyHopper can't express (`inb`/`outb`/`rdtsc`), and what it would get from its runtime, for every architecture: `bhop_panic`, stubs for `@export`'s enter/leave, the allocator and formatting, and `memcpy` & co. |
 | `src/pi.bhop`, `src/arch/arm64/gic/` | the OS kernel's AArch64 bring-up (`KERNEL=pi ARCH=arm64`): the GIC-400 and the generic timer's tick, RAM from the firmware, and `user/hello.c` for AArch64 at EL0 through `kernel/mm` and `kernel/elf`, so far |
 | `src/kernel/mm/mm_x86_64.bhop`, `mm_aarch64.bhop`, `src/kernel/elf/elf_*.bhop` | what differs: the page tables' entries (`mm` sees x86-64's format, AArch64's descriptors are translated) and the address space's register; the ELF machine |
-| `src/arch/arm64/` | the Raspberry Pi 4 and 5: `boot.S` (EL1, the MMU, `kmain` at `0x80000`), `shims.c` (system registers, semihosting's exit, exception reports), `linker.ld`; see [docs/arm64.md](docs/arm64.md) |
+| `src/arch/arm64/` | the Raspberry Pi 4 and 5: `boot.S` (EL1, the MMU, the exception vectors, `kmain` at `0x80000`), `os.S` (the OS kernel's task switch), `shims.c` (system registers, semihosting's exit, exception reports), `mbox/` (the firmware's mailbox), `linker.ld`; see [docs/arm64.md](docs/arm64.md) |
 | `src/arch/x86/linker.ld` | the boot code at 1 MiB, the rest at `0xFFFFFFFF80100000` |
 | `build.sh` | `bhopc build --emit-obj`, `cc -ffreestanding -mcmodel=kernel`, `ld`, then `objcopy` to a flat `build/$KERNEL.bin`; `KERNEL=bunny`, `demo` or `os` builds another kernel, with `src/arch/x86/$KERNEL.S` if there is one; `ARCH=arm64` builds `build/arm64/kernel.elf` and `kernel8.img` |
 | `src/bunny.bhop`, `src/demo.bhop` | the mode 13h demos (above) |
 | `src/demos/hop/hop.bhop`, `src/demos/gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
-| `src/os.bhop`, `src/arch/x86/os.S`, `src/kernel/mm/`, `src/kernel/elf/` | the OS kernel (above); `src/arch/x86/os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
+| `src/os.bhop`, `src/kernel/core/`, `src/arch/x86/os.S`, `src/kernel/mm/`, `src/kernel/elf/` | the OS kernel (above): `os.bhop` is its root, `kernel/core/core.bhop` the kernel, `core_x86_64.bhop` and `core_aarch64.bhop` what differs; `src/arch/x86/os.S` (and `src/arch/arm64/os.S`) has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
 | `src/drivers/blk/blk.bhop`, `src/kernel/ext2/ext2.bhop` | block devices (ATA disks by DMA or PIO, MBR and GPT partitions, 4 KiB sectors, hotplug) and the ext2 file system on them |
-| `src/drivers/pci/pci.bhop`, `src/drivers/ahci/ahci.bhop`, `src/drivers/usb/usb.bhop`, `src/kernel/clock/clock.bhop` | the PCI bus and MSI; SATA (AHCI, DMA, NCQ); USB (xHCI, keyboards, sticks, hotplug); the time since boot, for drivers' delays |
+| `src/drivers/pci/pci.bhop`, `src/drivers/ahci/ahci.bhop`, `src/drivers/usb/`, `src/kernel/clock/clock.bhop` | the PCI bus and MSI; SATA (AHCI, DMA, NCQ); USB (xHCI or DWC2; keyboards, mice, hubs, sticks, hotplug); the time since boot, for drivers' delays |
 | `src/kernel/acpi/acpi.bhop`, `src/arch/x86/apic/apic.bhop` | ACPI's tables; the local APIC and IO-APICs (x86) |
 | `src/kernel/pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |
 | `user/`, `src/fbbunny.bhop`, `src/wlbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` and `wlbunny.bhop` are in `src/` to import `demos/hop` and `demos/gfx` |
@@ -945,8 +987,8 @@ until it's done.
   `user_new_path`, at `--opt=2` and above (bhop-lang/bhop#26, fixed by
   da3cb9c), so new files got garbage paths.
 
-`os.bhop` is still one module of 12 000 lines, due a split into layers:
-see [docs/todo.md](docs/todo.md).
+`kernel/core` is still one module of 12 000 lines, due a split into
+layers: see [docs/todo.md](docs/todo.md).
 
 ## Related
 

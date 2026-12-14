@@ -1,0 +1,37 @@
+--- a/hw/arm/bcm2838_peripherals.c
++++ b/hw/arm/bcm2838_peripherals.c
+@@ -20,6 +20,11 @@
+ 
+ /* Capabilities for SD controller: no DMA, high-speed, default clocks etc. */
+ #define BCM2835_SDHC_CAPAREG 0x52134b4
++/*
++ * The EMMC2's: the same, and its DMA, SDMA (bit 22) and ADMA2 (19), as a
++ * real Pi 4's has (Linux uses its ADMA2), to physical addresses.
++ */
++#define BCM2838_EMMC2_CAPAREG (BCM2835_SDHC_CAPAREG | (1 << 22) | (1 << 19))
+ 
+ static void bcm2838_peripherals_init(Object *obj)
+ {
+@@ -38,8 +43,12 @@
+     /* GPIO */
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_BCM2838_GPIO);
+ 
++    /*
++     * The card slot on the EMMC2, as a real Pi 4's is (its GPIO 48-53 go
++     * to the Wi-Fi's SDIO): where GPIO puts the card, the EMMC's place.
++     */
+     object_property_add_const_link(OBJECT(&s->gpio), "sdbus-sdhci",
+-                                   OBJECT(&s_base->sdhci.sdbus));
++                                   OBJECT(&s->emmc2.sdbus));
+     object_property_add_const_link(OBJECT(&s->gpio), "sdbus-sdhost",
+                                    OBJECT(&s_base->sdhost.sdbus));
+ 
+@@ -83,7 +92,7 @@
+     object_property_set_uint(OBJECT(&s->emmc2), "sd-spec-version", 3,
+                              &error_abort);
+     object_property_set_uint(OBJECT(&s->emmc2), "capareg",
+-                             BCM2835_SDHC_CAPAREG, &error_abort);
++                             BCM2838_EMMC2_CAPAREG, &error_abort);
+     object_property_set_bool(OBJECT(&s->emmc2), "pending-insert-quirk", true,
+                              &error_abort);
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->emmc2), errp)) {

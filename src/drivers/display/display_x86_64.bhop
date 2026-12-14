@@ -1,0 +1,13 @@
+// The PC's display: the Bochs one (drivers/bochs).
+
+import "drivers/bochs";
+
+pub fn init() bool { return bochs.present() || bochs.init(); }
+pub fn present() bool { return bochs.present(); }
+pub fn memory() usize { return bochs.memory(); }
+pub fn memory_size() usize { return bochs.memory_size(); }
+pub fn mapped() usize { return bochs.mapped(); }
+pub fn mode() (usize, usize) { return bochs.mode(); }
+pub fn set_mode(w: usize, h: usize, offset: usize, pitch: usize) { bochs.set_mode(w, h, offset, pitch); }
+pub fn set_base(offset: usize, pitch: usize) { bochs.set_base(offset, pitch); }
+pub fn off() { bochs.off(); }

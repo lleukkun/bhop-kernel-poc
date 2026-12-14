@@ -1,12 +1,13 @@
 // Block devices: the disks on the two ATA (IDE) channels, read and written
 // by bus-master DMA when the kernel has found the controller's (else PIO),
 // the partitions in their MBR or GPT, and the disks other drivers
-// add: SATA (ahci) and USB sticks (usb), which io and flush hand on to. Sectors are 512 bytes; buffers are physical addresses,
+// add: SATA (ahci), USB sticks (usb) and SD cards (sdhci), which io and flush hand on to. Sectors are 512 bytes; buffers are physical addresses,
 // reached here through the direct map.
 
 import "kernel/mm";
 import "drivers/usb";
 import "drivers/ahci";
+import "drivers/sdhci";
 import "kernel/clock";
 
 extern fn outb(port: u16, value: u8);
@@ -25,6 +26,7 @@ pub let MAX_DEVS: usize = 32;
 pub let ATA: u8 = 1;
 pub let USB: u8 = 2;                    // a USB stick: unit is usb's storage unit
 pub let SATA: u8 = 3;                   // a disk on an AHCI controller: unit is ahci's
+pub let SD: u8 = 4;                     // an SD card: unit is sdhci's
 
 var dev_driver: [32]u8;
 var dev_unit: [32]usize;                // ATA: channel * 2 + drive
@@ -32,7 +34,7 @@ var dev_start: [32]u64;                 // its first sector on the disk
 var dev_size: [32]u64;                  // in sectors
 var dev_disk: [32]usize;                // the whole disk of a partition, else itself
 var dev_bsize: [32]usize;               // its disk's logical block size: 512, 4096, ...
-var dev_name: [256]u8;                  // 8 bytes each
+var dev_name: [512]u8;                  // 16 bytes each
 var dev_name_len: [32]usize;
 var dev_count: usize;                   // devices ever made: below it, each LIVE, GONE or FREE
 var dev_state: [32]u8;
@@ -75,10 +77,11 @@ pub fn set_block_size(d: usize, bytes: usize) {
     if (bytes >= 512 && bytes <= mm.PAGE && (bytes & (bytes - 1)) == 0) { unsafe { dev_bsize[d] = bytes; } }
 }
 
-// Its name ("hda", "hda1", "sda") into buf: the length.
+// Its name ("hda", "hda1", "sda", "mmcblk0p1") into buf, 16 bytes at most:
+// the length.
 pub fn name(d: usize, buf: []mut u8) usize {
     unsafe {
-        for (k in 0..dev_name_len[d]) { buf[k] = dev_name[8 * d + k]; }
+        for (k in 0..dev_name_len[d]) { buf[k] = dev_name[16 * d + k]; }
         return dev_name_len[d];
     }
 }
@@ -113,8 +116,8 @@ pub fn add(drv: u8, u: usize, first: u64, sectors: u64, disk_of: usize, label: [
         dev_size[d] = sectors;
         dev_disk[d] = if (disk_of == MAX_DEVS) d else disk_of;
         dev_bsize[d] = if (disk_of == MAX_DEVS) 512 else dev_bsize[disk_of];
-        let len = if (label.len() > 8) 8 else label.len();
-        for (k in 0..len) { dev_name[8 * d + k] = label[k]; }
+        let len = if (label.len() > 16) 16 else label.len();
+        for (k in 0..len) { dev_name[16 * d + k] = label[k]; }
         dev_name_len[d] = len;
         if (d == dev_count) { dev_count = d + 1; }
         return d;
@@ -439,6 +442,7 @@ fn blocks(d: usize, b: u64, n: usize, pa: usize, write: bool) bool {
     unsafe {
         if (dev_driver[d] == USB) { return usb.storage_io(dev_unit[d], b, n, pa, write); }
         if (dev_driver[d] == SATA) { return ahci.io(dev_unit[d], b, n, pa, write); }
+        if (dev_driver[d] == SD) { return sdhci.io(dev_unit[d], b, n, pa, write); }
         if (dev_driver[d] != ATA) { return false; }
     }
     var done: usize = 0;
@@ -460,11 +464,16 @@ pub fn flush(d: usize) bool {
 }
 
 // Partition number k of disk d, sectors first to first + n - 1, as a device
-// of its own: hda1, hda12, ...
+// of its own: hda1, hda12, ...; after a name that ends in a digit, as
+// Linux has it, a p first: mmcblk0p1.
 fn add_partition(d: usize, k: usize, first: u64, n: u64) {
     if (n == 0 || first == 0 || first + n > size(d)) { return; }
-    var label = [8]u8{};
+    var label = [16]u8{};
     var len = name(d, mut label[..]);
+    if (len > 0 && label[len - 1] >= 48 && label[len - 1] <= 57) {
+        label[len] = 112;
+        len += 1;
+    }
     if (k >= 100) {
         label[len] = 48 + (k / 100) as u8;
         len += 1;

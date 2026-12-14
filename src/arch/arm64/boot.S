@@ -172,8 +172,12 @@ park:
     tlbi vmalle1
     dsb ish
     isb
+    /* The MMU, the data and instruction caches; and, as Linux has them, EL0
+     * may clean and invalidate caches by address (UCI) and read CTR_EL0
+     * (UCT), as JITs and gcc's __clear_cache do, zero by DC ZVA (DZE),
+     * and wait with WFI and WFE without a trap (nTWI, nTWE). */
     mrs x0, sctlr_el1
-    ldr x1, =((1 << 0) | (1 << 2) | (1 << 12))   /* MMU, data cache, instruction cache */
+    ldr x1, =((1 << 0) | (1 << 2) | (1 << 12) | (1 << 26) | (1 << 15) | (1 << 14) | (1 << 16) | (1 << 18))
     orr x0, x0, x1
     msr sctlr_el1, x0
     isb
@@ -198,18 +202,23 @@ high:
 8:  wfe
     b 8b
 
-    /* Exceptions: 16 entries of 128 bytes. An IRQ in the kernel (entry 5)
-     * goes to kirq(), a system call or fault of a program at EL0 (entry 8)
-     * to kexc(frame); anything else says which and where, then stops. */
+    /* Exceptions: 16 entries of 128 bytes. An IRQ
+     * (entries 5 and 9: from EL1 and EL0) goes to kirq, a fault in the
+     * kernel or a program's system call or fault (4 and 8) to kexc;
+     * anything else says which and where, then stops. */
     .section .text
     .align 11
 vectors:
     .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     .align 7
-    .if \n == 5
+    .if \n == 4
+    b sync_el1
+    .elseif \n == 5
     b irq_el1
     .elseif \n == 8
     b sync_el0
+    .elseif \n == 9
+    b irq_el0
     .else
     mov x0, #\n
     mrs x1, esr_el1
@@ -220,9 +229,13 @@ vectors:
     .endr
 
     /* Everything the interrupted code may hold, in a frame on the kernel's
-     * stack: x0-x30 (0-240), ELR, SPSR and SP_EL0 (248-264), and the FP/SIMD
-     * registers (272), which compiled code uses, and FPSR and FPCR. */
-    .set FRAME, 34 * 8 + 32 * 16 + 16
+     * stack, as Linux's sigcontext has it from x0: x0-x30 (0-240), SP_EL0
+     * (248), ELR (256) and SPSR (264); then a word for the kernel (272: a
+     * system call's x0 as it came, for a restart), and the FP/SIMD
+     * registers (288), which compiled code uses, with FPSR and FPCR (800). */
+    .set FRAME, 36 * 8 + 32 * 16 + 16
+    .global frame_size
+    .set frame_size, FRAME
     .macro save_frame
     sub sp, sp, #FRAME
     stp x0, x1, [sp, #0]
@@ -240,12 +253,12 @@ vectors:
     stp x24, x25, [sp, #192]
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
+    mrs x0, sp_el0
+    stp x30, x0, [sp, #240]
     mrs x0, elr_el1
     mrs x1, spsr_el1
-    stp x30, x0, [sp, #240]
-    mrs x2, sp_el0
-    stp x1, x2, [sp, #256]
-    add x0, sp, #272
+    stp x0, x1, [sp, #256]
+    add x0, sp, #288
     stp q0, q1, [x0], #32
     stp q2, q3, [x0], #32
     stp q4, q5, [x0], #32
@@ -268,7 +281,7 @@ vectors:
     .endm
 
     .macro restore_frame
-    add x0, sp, #272
+    add x0, sp, #288
     ldp q0, q1, [x0], #32
     ldp q2, q3, [x0], #32
     ldp q4, q5, [x0], #32
@@ -289,10 +302,10 @@ vectors:
     msr fpsr, x1
     msr fpcr, x2
     ldp x30, x0, [sp, #240]
-    ldp x1, x2, [sp, #256]
+    msr sp_el0, x0
+    ldp x0, x1, [sp, #256]
     msr elr_el1, x0
     msr spsr_el1, x1
-    msr sp_el0, x2
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]
@@ -312,15 +325,36 @@ vectors:
     eret
     .endm
 
+    /* kirq(frame, from_user) and kexc(frame, from_user): an interrupt, and
+     * a system call or fault, in the kernel (EL1) or in a program (EL0). */
 irq_el1:
     save_frame
+    mov x0, sp
+    mov x1, #0
     bl kirq
+    restore_frame
+
+irq_el0:
+    save_frame
+    mov x0, sp
+    mov x1, #1
+    bl kirq
+    restore_frame
+
+sync_el1:
+    save_frame
+    mov x0, sp
+    mov x1, #0
+    bl kexc
     restore_frame
 
 sync_el0:
     save_frame
     mov x0, sp
+    mov x1, #1
     bl kexc
+    .global exception_return
+exception_return:                       /* also where a new task starts: its frame at sp */
     restore_frame
 
     .section .bss

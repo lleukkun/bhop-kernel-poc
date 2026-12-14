@@ -154,6 +154,23 @@ void write_ttbr0(uint64_t root)
 
 void pte_sync(void) { __asm__ volatile("dsb ishst" ::: "memory"); }
 
+/* What was written at va..va+len made visible to instruction fetches:
+ * cleaned to the point of unification line by line, then those lines
+ * dropped from the instruction cache (CTR_EL0 gives both lines' sizes). */
+void sync_icache(uint64_t va, uint64_t len)
+{
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uint64_t dline = 4ull << ((ctr >> 16) & 15), iline = 4ull << (ctr & 15);
+    uint64_t end = va + len;
+    for (uint64_t a = va & ~(dline - 1); a < end; a += dline)
+        __asm__ volatile("dc cvau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uint64_t a = va & ~(iline - 1); a < end; a += iline)
+        __asm__ volatile("ic ivau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish; isb" ::: "memory");
+}
+
 /* A program at EL0: start it at pc with its stack at sp, interrupts
  * masked (for now). The kernel's stack is where this was called from: its
  * system calls and faults come back to kexc() on it. */
@@ -191,10 +208,37 @@ void dcache_flush(uint64_t va, uint64_t len)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-/* A kernel with no programs (kernel.bhop) takes none of their exceptions. */
-__attribute__((weak)) void kexc(uint64_t frame)
+/* A kernel with no programs (kernel.bhop) takes none of their exceptions,
+ * and expects none of its own. */
+__attribute__((weak)) void kexc(uint64_t frame, int from_user)
 {
-    (void)frame;
-    puts_("\nKERNEL TRAP: an exception from EL0, with no kexc to take it\n");
+    puts_(from_user ? "\nKERNEL TRAP: an exception from EL0, with no kexc to take it\n"
+                    : "\nKERNEL TRAP: an exception in the kernel at ");
+    if (!from_user) {
+        hex(((uint64_t *)frame)[32]);
+        puts_("\n");
+    }
     qemu_exit(4);
 }
+
+/* x86's port I/O, for the drivers that probe the PC's legacy devices (the
+ * IDE channels, PCI's configuration ports, VGA's registers): AArch64 has
+ * no I/O space, so they find what an empty bus gives, all ones, and give
+ * up. Writes go nowhere. */
+void outb(uint16_t port, uint8_t value) { (void)port; (void)value; }
+uint8_t inb(uint16_t port) { (void)port; return 0xFF; }
+void outl(uint16_t port, uint32_t value) { (void)port; (void)value; }
+uint32_t inl(uint16_t port) { (void)port; return 0xFFFFFFFF; }
+
+void ins16(uint16_t port, uint64_t buf, uint64_t count)
+{
+    (void)port;
+    for (uint64_t i = 0; i < count; i++)
+        ((uint16_t *)buf)[i] = 0xFFFF;
+}
+
+void outs16(uint16_t port, uint64_t buf, uint64_t count) { (void)port; (void)buf; (void)count; }
+
+/* vga's time stamp counter, for its PIT calibration (never asked here):
+ * the generic timer's count. */
+uint64_t rdtsc(void) { return read_cntvct(); }

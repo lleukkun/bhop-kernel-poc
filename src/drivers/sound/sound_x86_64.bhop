@@ -1,0 +1,24 @@
+// The PC's sound: Intel HD audio, drivers/hda, as it is.
+
+import "drivers/hda";
+
+pub let PERIOD: usize = 4096;           // hda's
+pub let PERIODS: usize = 16;
+pub let RING: usize = 65536;
+pub let TAIL: usize = 12288;
+
+pub fn init() bool { return hda.init(); }
+pub fn set_rate(rate: usize) usize { return hda.set_rate(rate); }
+pub fn rate() usize { return hda.rate(); }
+pub fn start() { hda.start(); }
+pub fn stop() { hda.stop(); }
+pub fn is_running() bool { return hda.is_running(); }
+pub fn room(limit: usize) usize { return hda.room(limit); }
+pub fn queued() usize { return hda.queued(); }
+pub fn played_bytes() usize { return hda.played_bytes(); }
+pub fn written_bytes() usize { return hda.written_bytes(); }
+pub fn write(src: usize, len: usize, mono: bool, limit: usize, go: bool) usize { return hda.write(src, len, mono, limit, go); }
+pub fn open() { hda.open(); }
+pub fn close() { hda.close(); }
+pub fn interrupt() bool { return hda.interrupt(); }
+pub fn tick() bool { return false; }                    // it interrupts

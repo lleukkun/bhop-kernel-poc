@@ -1,0 +1,157 @@
+// The Pi's sound in QEMU: a USB speaker (QEMU's usb-audio), 48 kHz, fed
+// from the timer. Each tick sends what is due since the stream started, a
+// packet of 1 ms (192 bytes) each, LEAD packets ahead; while another USB
+// request is under way the packets wait, and are caught up on (or, far
+// behind, skipped). The speaker holds what it is sent and plays it at its
+// own pace.
+
+import "kernel/mm";
+import "kernel/clock";
+import "drivers/usb";
+
+pub let PERIOD: usize = 4096;           // a period: 1024 frames, as hda's
+pub let PERIODS: usize = 16;
+pub let RING: usize = 65536;
+pub let TAIL: usize = 9216;             // silence after the end before stopping: 48 ms, the speaker's buffer
+let PACKET: usize = 192;                // 1 ms at 48 kHz
+let LEAD: usize = 8;                    // packets sent ahead of the clock
+
+var found: bool;
+var ring: usize;                        // physical: RING bytes
+var packet: usize;                      // physical: the packet being sent
+var running: bool;
+var written: usize;
+var played: usize;
+var started: u64;                       // when the stream started, in ns
+var sent: usize;                        // packets since
+var closing: bool;
+var end_at: usize;
+
+fn min(a: usize, b: usize) usize { return if (a < b) a else b; }
+
+pub fn init() bool {
+    if (!usb.speaker_found()) { return false; }
+    let r = mm.alloc_pages(4);
+    let p = mm.alloc_page();
+    if (r == 0 || p == 0) { return false; }
+    mm.zero(r, RING);
+    unsafe {
+        ring = r;
+        packet = p;
+        found = true;
+    }
+    return true;
+}
+
+pub fn set_rate(rate: usize) usize {
+    _ = rate;
+    stop();
+    return 48000;
+}
+
+pub fn rate() usize { return 48000; }
+
+pub fn start() {
+    if (!unsafe { found } || unsafe { running }) { return; }
+    unsafe {
+        running = true;
+        started = clock.ns();
+        sent = 0;
+    }
+}
+
+pub fn stop() {
+    if (!unsafe { found }) { return; }
+    mm.zero(unsafe { ring }, RING);
+    unsafe {
+        running = false;
+        written = 0;
+        played = 0;
+    }
+}
+
+pub fn is_running() bool { return unsafe { running }; }
+
+pub fn room(limit: usize) usize {
+    let queued = unsafe { written - played };
+    return if (queued >= limit) 0 else limit - queued;
+}
+
+pub fn queued() usize { return unsafe { written - played }; }
+pub fn played_bytes() usize { return unsafe { played }; }
+pub fn written_bytes() usize { return unsafe { written }; }
+
+pub fn write(src: usize, len: usize, mono: bool, limit: usize, go: bool) usize {
+    let space = room(limit) & ~(3 as usize);
+    let frame_in: usize = if (mono) 2 else 4;
+    let frames = min(len / frame_in, space / 4);
+    var w = unsafe { written } % RING;
+    let base = mm.DIRECT + unsafe { ring };
+    unsafe {
+        for (k in 0..frames) {
+            let s = if (mono) *int_to_ptr[u16](src + 2 * k) as u32 else 0;
+            let v = if (mono) s | (s << 16) else *int_to_ptr[u32](src + 4 * k);
+            volatile_store(int_to_ptr[u32](base + w), v);
+            w = (w + 4) % RING;
+        }
+        written += frames * 4;
+    }
+    if (!unsafe { running } && (go || unsafe { written } >= PERIOD)) { start(); }
+    return frames * frame_in;
+}
+
+pub fn open() {
+    if (unsafe { closing }) {
+        unsafe { closing = false; }
+        stop();
+    }
+}
+
+pub fn close() {
+    if (!unsafe { found }) { return; }
+    if (unsafe { written == played }) {
+        stop();
+        return;
+    }
+    start();
+    unsafe {
+        end_at = written + TAIL;
+        closing = true;
+    }
+}
+
+pub fn interrupt() bool { return false; }
+
+// The packets due: sent, from the ring (what was sent zeroed). Whether a
+// period was played.
+pub fn tick() bool {
+    if (!unsafe { running }) { return false; }
+    let due = ((clock.ns() - unsafe { started }) / 1000000) as usize + LEAD;
+    if (due > unsafe { sent } + 64) { unsafe { sent = due - LEAD; } }   // far behind: skipped
+    let base = mm.DIRECT + unsafe { ring };
+    let out = mm.DIRECT + unsafe { packet };
+    var period = false;
+    var n: usize = 0;
+    while (unsafe { sent } < due && n < 16) {
+        let from = unsafe { played } % RING;
+        unsafe {
+            for (k in 0..(PACKET / 4)) {
+                volatile_store(int_to_ptr[u32](out + 4 * k), volatile_load(int_to_ptr[u32](base + (from + 4 * k) % RING)));
+            }
+        }
+        if (!usb.speaker_send(unsafe { packet }, PACKET)) { break; }
+        unsafe {
+            for (k in 0..(PACKET / 4)) { volatile_store(int_to_ptr[u32](base + (from + 4 * k) % RING), 0); }
+            if (played / PERIOD != (played + PACKET) / PERIOD) { period = true; }
+            played += PACKET;
+            if (written < played) { written = played; }
+            sent += 1;
+        }
+        n += 1;
+    }
+    if (unsafe { closing && played >= end_at }) {
+        stop();
+        unsafe { closing = false; }
+    }
+    return period;
+}

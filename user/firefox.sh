@@ -8,21 +8,42 @@
 # the MIME database.
 # Run after build.sh and weston.sh.
 #
+# ARCH=arm64: for the Raspberry Pi, ../build/arm64/firefox.img, an SD
+# card's image (its size a power of two, as QEMU wants): Mozilla's
+# aarch64 tarball, and the libraries from Ubuntu's arm64 packages
+# (../tools/arm64-debs.lock), found by ../tools/arm64-libs.sh; no
+# gdk-pixbuf loaders past its own (PNG and the rest are built in).
+#
 # On the OS (DISK=build/firefox.img MEM=3G ./os-run.sh):
 #   mount -t ext2 -o ro /dev/hda /mnt
 #   /mnt/run-firefox --headless --screenshot /tmp/shot.png file:///mnt/test.html
+# On the Pi, the disk is the SD card: mount -t ext2 -o ro /dev/mmcblk0 /mnt
 set -eu
 cd "$(dirname "$0")"
 VERSION=161.0
-SHA256=3e9b1e5132d7b53b1ad968c7300281e90e6a0ef57d0656b1516202d686d25733
-root=../build/root
-debs=../build/debs
-tree=../build/firefox-tree
-img=../build/firefox.img
+# SHA-256s from Mozilla's SHA256SUMS for the release, checked against
+# SHA256SUMS.asc, signed by Mozilla's release key
+# (14F26682D0916CDD81E37B6D61B7B526D98F0353).
+if [ "${ARCH:-x86}" = arm64 ]; then
+    SHA256=b3c2992292efc4a2f7ab6abe2de0ba6e15a482d41813e469c255a2528cacf10a
+    platform=linux-aarch64
+    root=../build/arm64/root
+    debs=../build/arm64/debs
+    tree=../build/arm64/firefox-tree
+    img=../build/arm64/firefox.img
+    ../tools/fetch-arm64-debs.sh
+else
+    SHA256=3e9b1e5132d7b53b1ad968c7300281e90e6a0ef57d0656b1516202d686d25733
+    platform=linux-x86_64
+    root=../build/root
+    debs=../build/debs
+    tree=../build/firefox-tree
+    img=../build/firefox.img
+fi
 tarball=$debs/firefox-$VERSION.tar.xz
 mkdir -p "$debs"
 if [ ! -f "$tarball" ]; then
-    curl -fsSL -o "$tarball.part" "https://ftp.mozilla.org/pub/firefox/releases/$VERSION/linux-x86_64/en-US/firefox-$VERSION.tar.xz"
+    curl -fsSL -o "$tarball.part" "https://ftp.mozilla.org/pub/firefox/releases/$VERSION/$platform/en-US/firefox-$VERSION.tar.xz"
     mv "$tarball.part" "$tarball"
 fi
 printf '%s  %s\n' "$SHA256" "$tarball" | sha256sum -c --quiet -
@@ -37,15 +58,19 @@ ff=$(cd "$tree/firefox" && pwd)
 # printing and input-method modules are left out: nothing loads them
 # unless asked.
 lib=/usr/lib/x86_64-linux-gnu
-for f in "$ff"/*.so "$ff"/firefox-bin "$ff"/gfxtest "$lib"/gdk-pixbuf-2.0/2.10.0/loaders/*.so; do
-    [ -e "$f" ] || continue
-    LD_LIBRARY_PATH="$ff" ldd "$f" 2>/dev/null | awk '/=> \// { print $1, $3 }'
-done | sort -u | while read -r name path; do
-    case "$path" in "$ff"/*) continue ;; esac
-    [ -e "$root/lib/x86_64-linux-gnu/$name" ] || cp -L "$path" "$tree/lib/$name"
-done
+if [ "$platform" = linux-aarch64 ]; then
+    ../tools/arm64-libs.sh -s "$root" -s "$ff" "$tree/lib" "$ff"/*.so "$ff"/firefox-bin "$ff"/gfxtest
+else
+    for f in "$ff"/*.so "$ff"/firefox-bin "$ff"/gfxtest "$lib"/gdk-pixbuf-2.0/2.10.0/loaders/*.so; do
+        [ -e "$f" ] || continue
+        LD_LIBRARY_PATH="$ff" ldd "$f" 2>/dev/null | awk '/=> \// { print $1, $3 }'
+    done | sort -u | while read -r name path; do
+        case "$path" in "$ff"/*) continue ;; esac
+        [ -e "$root/lib/x86_64-linux-gnu/$name" ] || cp -L "$path" "$tree/lib/$name"
+    done
+fi
 # gdk-pixbuf's loaders, and its cache of them pointing where they are on the disk.
-if [ -d "$lib/gdk-pixbuf-2.0/2.10.0/loaders" ]; then
+if [ "$platform" = linux-x86_64 ] && [ -d "$lib/gdk-pixbuf-2.0/2.10.0/loaders" ]; then
     mkdir -p "$tree/gdk-pixbuf/loaders"
     cp -L "$lib"/gdk-pixbuf-2.0/2.10.0/loaders/*.so "$tree/gdk-pixbuf/loaders/"
     sed "s|$lib/gdk-pixbuf-2.0/2.10.0/loaders|/mnt/gdk-pixbuf/loaders|" \
@@ -167,4 +192,10 @@ python3 ../tools/pngscale.py "$tree/firefox/browser/chrome/icons/default/default
 size=$(du -sm "$tree" | cut -f1)
 rm -f "$img"
 mkfs.ext2 -q -F -b 4096 -L firefox -d "$tree" "$img" "$((size + size / 4 + 64))M"
+if [ "$platform" = linux-aarch64 ]; then              # an SD card: a power of two
+    have=$(stat -c %s "$img")
+    card=1048576
+    while [ "$card" -lt "$have" ]; do card=$((card * 2)); done
+    truncate -s "$card" "$img"
+fi
 echo "built $img ($(du -sm "$img" | cut -f1) MiB, $(find "$tree/lib" -type f | wc -l) libraries)"

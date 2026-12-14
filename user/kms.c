@@ -47,6 +47,14 @@ static void draw(uint32_t *p, uint32_t pitch, uint32_t w, uint32_t h, int shade)
     }
 }
 
+// The display's driver, as Linux names it: the PC's Bochs display, or a
+// Raspberry Pi's framebuffer from its firmware.
+#ifdef __aarch64__
+#define DRIVER "simpledrm"
+#else
+#define DRIVER "bochs-drm"
+#endif
+
 int main(int argc, char **argv) {
     int hold = argc > 1 ? atoi(argv[1]) : 0;
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -55,7 +63,7 @@ int main(int argc, char **argv) {
 
     char name[32] = { 0 };
     struct drm_version v = { .name_len = sizeof name - 1, .name = name };
-    check(ioctl(fd, DRM_IOCTL_VERSION, &v) == 0 && strcmp(name, "bochs-drm") == 0, "version: bochs-drm");
+    check(ioctl(fd, DRM_IOCTL_VERSION, &v) == 0 && strcmp(name, DRIVER) == 0, "version: " DRIVER);
     struct drm_get_cap cap = { .capability = DRM_CAP_DUMB_BUFFER };
     check(ioctl(fd, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value == 1, "dumb buffers");
     struct drm_set_client_cap cc = { .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1 };

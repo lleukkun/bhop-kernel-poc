@@ -1,0 +1,353 @@
+// The Raspberry Pi's DWC2 controller (Synopsys DesignWare HS OTG), as a
+// host, its one root port: on a Pi 4 the USB-C port. (The USB-A ports
+// are on a VL805 xHCI controller behind PCIe, which QEMU's raspi4b
+// doesn't have; QEMU puts a hub on the DWC2 port, and devices on it.)
+//
+// Its DMA reaches the first GiB of RAM, at bus address 0xC0000000 + pa:
+// what is above (or not 4-byte aligned) goes through a bounce buffer.
+// One channel does every transfer, from a task, or from the timer when
+// none is under way: then the endpoints listened on (interrupt, or a bulk
+// in) are tried, every 2 ms, a NAK meaning nothing new (an error, 100 ms later: the device may be gone, and
+// is let go when its hub says so). Data toggles are counted here. Not done: split
+// transactions (a full- or low-speed device on a high-speed hub), the
+// controller's interrupt, cache maintenance for the DMA (QEMU has none to
+// maintain; a Pi has).
+//
+// A device's handle is its address, 1 to 31.
+
+import "kernel/mm";
+import "kernel/clock";
+
+let BASE: usize = 0xFE980000;           // the Pi 4's; mm's direct map has it
+let BUS: usize = 0xC0000000;            // RAM as the controller's DMA sees it
+let BOUNCE_ORDER: usize = 4;            // 64 KiB: the most one transfer moves
+
+let GRSTCTL: usize = 0x010;
+let GUSBCFG: usize = 0x00C;
+let GAHBCFG: usize = 0x008;
+let GINTMSK: usize = 0x018;
+let GSNPSID: usize = 0x040;
+let HCFG: usize = 0x400;
+let HFNUM: usize = 0x408;
+let HPRT0: usize = 0x440;
+let PCGCTL: usize = 0xE00;
+let PORT_W1C: usize = 0x2E;             // HPRT0's bits a 1 clears: connect, enable (!), their changes
+
+// Endpoint types, as HCCHAR has them.
+let CONTROL: usize = 0;
+let ISOC: usize = 1;
+let BULK: usize = 2;
+let INTERRUPT: usize = 3;
+// PIDs, as HCTSIZ has them.
+let DATA0: usize = 0;
+let DATA1: usize = 2;
+let SETUP: usize = 3;
+let TOGGLE: usize = 0xFF;               // the endpoint's own, DATA0 or DATA1
+
+var regs: usize;
+var bounce: usize;                      // physical, below the first GiB
+var setup_pa: usize;                    // physical, below: the setup packet
+var dev_used: [32]bool;
+var dev_speed: [32]usize;
+var dev_mps0: [32]usize;
+var ep_mps: [1024]u16;                  // [address * 32 + DCI]
+var ep_toggle: [1024]u8;
+
+fn reg(off: usize) usize { return unsafe { regs } + off; }
+fn chan(off: usize) usize { return unsafe { regs } + 0x500 + off; }   // channel 0
+
+fn dma_end() usize { return mm.DMA32_END; }
+
+// len bytes from physical from to physical to.
+fn copy_pa(to: usize, from: usize, len: usize) {
+    for (k in 0..len) { set8(to + k, m8(from + k)); }
+}
+
+// One transfer on the channel: len bytes at pa through endpoint ep of
+// device h, of kind, with pid (or the endpoint's toggle). (0: done, 1: a
+// NAK, 2: it failed; the bytes moved.) A poll gives up at the first NAK,
+// and after a few ms.
+fn run(h: usize, ep: usize, kind: usize, pid: usize, pa: usize, len: usize, poll: bool) (usize, usize) {
+    let input = (ep & 0x80) != 0;
+    let e = (h & 31) * 32 + dci_of(ep);
+    let mps = if ((ep & 15) == 0) unsafe { dev_mps0[h & 31] } else unsafe { ep_mps[e] } as usize;
+    if (mps == 0 || len > (mm.PAGE << BOUNCE_ORDER)) { return (2, 0); }
+    let through = len == 0 || pa + len > dma_end() || (pa & 3) != 0;   // a ZLP: any address it can reach
+    let at = if (through) unsafe { bounce } else pa;
+    if (through && !input) { copy_pa(at, pa, len); }
+    let p = if (pid == TOGGLE) (if (unsafe { ep_toggle[e] } != 0) DATA1 else DATA0) else pid;
+    let packets = if (len == 0) 1 else (len + mps - 1) / mps;
+    let low = unsafe { dev_speed[h & 31] } == LOW;
+    // A second; a poll of an interrupt endpoint a few ms (QEMU never halts
+    // a channel for an address with no device on it: one gone, say).
+    let deadline = clock.ns() + (if (poll) 3000000 else 1000000000) as u64;
+    var code: usize = 2;
+    var moved: usize = 0;
+    while (true) {
+        w32(chan(8), 0x7FF);                                // HCINT cleared
+        w32(chan(0xC), 0x7FF);
+        w32(chan(4), 0);                                    // HCSPLT: none
+        w32(chan(0x10), (len | (packets << 19) | (p << 29)) as u32);
+        w32(chan(0x14), (BUS + at) as u32);
+        let odd = if (kind == INTERRUPT || kind == ISOC) (r32(reg(HFNUM)) as usize & 1) ^ 1 else 0;
+        w32(chan(0), (mps | ((ep & 15) << 11) | (if (input) (1 as usize) << 15 else 0)
+                      | (if (low) (1 as usize) << 17 else 0) | (kind << 18) | (1 << 20)
+                      | ((h & 127) << 22) | (odd << 29) | (1 << 31)) as u32);
+        var hi: usize = 0;
+        while (clock.ns() < deadline) {
+            hi = r32(chan(8)) as usize;
+            if ((hi & 2) != 0) { break; }                   // halted
+        }
+        if ((hi & 2) == 0) {                                // stop it
+            w32(chan(0), r32(chan(0)) | 0x40000000);
+            let stop = clock.ns() + 10000000;
+            while ((r32(chan(8)) & 2) == 0 && clock.ns() < stop) {}
+            break;
+        }
+        if ((hi & 1) != 0 && (hi & 0x58C) == 0) {           // done: no STALL, AHB, transaction or babble error
+            let left = min_u(r32(chan(0x10)) as usize & 0x7FFFF, len);
+            moved = len - left;
+            code = 0;
+            break;
+        }
+        if ((hi & 0x10) != 0 && (hi & 0x58C) == 0) {       // NAK: again, unless polling
+            code = 1;
+            if (poll || clock.ns() >= deadline) { break; }
+            continue;
+        }
+        break;
+    }
+    if (code == 0 && pid == TOGGLE) {                       // DATA0 and DATA1 alternate by packet
+        let sent = if (input) (if (moved == 0) 1 else (moved + mps - 1) / mps) else packets;
+        unsafe { ep_toggle[e] ^= (sent & 1) as u8; }
+    }
+    if (code == 0 && through && input) { copy_pa(pa, at, moved); }
+    return (code, moved);
+}
+
+// ---- transfers ----------------------------------------------------------------------
+
+fn hc_control(h: usize, rtype: usize, req: usize, value: usize, index: usize, len: usize, pa: usize) bool {
+    let s = unsafe { setup_pa };
+    set32(s, rtype | (req << 8) | (value << 16));
+    set32(s + 4, index | (len << 16));
+    let (c1, _) = run(h, 0, CONTROL, SETUP, s, 8, false);
+    if (c1 != 0) { return false; }
+    let input = (rtype & 0x80) != 0;
+    if (len > 0) {
+        let (c2, _) = run(h, if (input) 0x80 else 0, CONTROL, DATA1, pa, len, false);
+        if (c2 != 0) { return false; }
+    }
+    let (c3, _) = run(h, if (len > 0 && input) 0 else 0x80, CONTROL, DATA1, 0, 0, false);
+    return c3 == 0;
+}
+
+// Bulk: len bytes at pa through endpoint ep of h, a bounce buffer's worth
+// at a time. Whether it worked, and how many bytes were left.
+fn hc_transfer(h: usize, ep: usize, pa: usize, len: usize) (bool, usize) {
+    var done: usize = 0;
+    while (true) {
+        let part = min_u(len - done, mm.PAGE << BOUNCE_ORDER);
+        let (code, moved) = run(h, ep, BULK, TOGGLE, pa + done, part, false);
+        if (code != 0) { return (false, len - done); }
+        done += moved;
+        if (moved < part || done == len) { break; }
+    }
+    return (true, len - done);
+}
+
+// An isochronous packet out (a speaker's, DATA0 at full speed): whether
+// it went.
+fn hc_iso_supported() bool { return true; }
+fn hc_iso(h: usize, ep: usize, pa: usize, len: usize) bool {
+    let (code, _) = run(h, ep, ISOC, DATA0, pa, len, true);
+    return code == 0;
+}
+
+// Endpoints listened on, interrupt or bulk in: tried by hc_poll.
+let MAX_LISTEN: usize = 8;
+var l_h: [8]usize;                      // 0: none
+var l_ep: [8]usize;
+var l_pa: [8]usize;
+var l_len: [8]usize;
+var next_try: u64;
+
+fn hc_listen(h: usize, ep: usize, pa: usize, len: usize) bool {
+    if (h == 0) { return false; }
+    var free = MAX_LISTEN;
+    for (k in 0..MAX_LISTEN) {
+        if (unsafe { l_h[k] } == h && unsafe { l_ep[k] } == ep) { free = k; }
+    }
+    for (k in 0..MAX_LISTEN) {
+        if (free == MAX_LISTEN && unsafe { l_h[k] } == 0) { free = k; }
+    }
+    if (free == MAX_LISTEN) { return false; }
+    unsafe {
+        l_h[free] = h;
+        l_ep[free] = ep;
+        l_pa[free] = pa;
+        l_len[free] = len;
+    }
+    return true;
+}
+
+// The root port's changes, and what the interrupt endpoints have.
+fn hc_poll() {
+    let was = unsafe { busy };
+    unsafe { busy = true; }
+    if ((r32(reg(HPRT0)) & 0x0A) != 0) { mark_changed(1); } // connected or enabled changed
+    let now = clock.ns();
+    if (now >= unsafe { next_try }) {
+        unsafe { next_try = now + 2000000; }
+        for (k in 0..MAX_LISTEN) {
+            let h = unsafe { l_h[k] };
+            if (h == 0) { continue; }
+            let ep = unsafe { l_ep[k] };
+            // As an interrupt transfer, a bulk endpoint's too: the device sees
+            // the same IN token, and a NAK halts the channel (QEMU retries a
+            // bulk one's until it gets something, and so would a real DWC2).
+            let (code, moved) = run(h, ep, INTERRUPT, TOGGLE, unsafe { l_pa[k] }, unsafe { l_len[k] }, true);
+            if (code == 1) { continue; }                    // nothing new
+            if (code == 2) { unsafe { next_try = now + 100000000; } }   // not again soon: gone, likely
+            if (code == 0) { unsafe { next_try = now; } }   // more may be coming: again at the next tick
+            unsafe { l_h[k] = 0; }
+            pipe_done(h, ep, code == 0, moved);             // which listens again
+        }
+    }
+    unsafe { busy = was; }
+}
+
+// ---- devices ------------------------------------------------------------------------
+
+// The device at address 0 given an address: it, or 0.
+fn hc_address(root: usize, route: usize, speed: usize, tt_h: usize, tt_port: usize) usize {
+    _ = root;
+    _ = route;
+    _ = tt_h;
+    _ = tt_port;
+    var a: usize = 0;
+    for (k in 1..(32 as usize)) {
+        if (a == 0 && !unsafe { dev_used[k] }) { a = k; }
+    }
+    if (a == 0) { return 0; }
+    let mps0: usize = if (speed == HIGH) 64 else 8;
+    unsafe {
+        dev_speed[0] = speed;
+        dev_mps0[0] = mps0;
+    }
+    if (!hc_control(0, 0, 5, a, 0, 0, 0)) { return 0; }     // SET_ADDRESS
+    clock.delay_us(10000);
+    unsafe {
+        dev_used[a] = true;
+        dev_speed[a] = speed;
+        dev_mps0[a] = mps0;
+        for (k in 0..(32 as usize)) {
+            ep_mps[a * 32 + k] = 0;
+            ep_toggle[a * 32 + k] = 0;
+        }
+    }
+    return a;
+}
+
+fn hc_mps0(h: usize, mps: usize) bool {
+    unsafe { dev_mps0[h & 31] = mps; }
+    return true;
+}
+
+// Its endpoints, as the configuration set has them: their packet sizes,
+// DATA0 next.
+fn hc_configure(h: usize, speed: usize, hub_ports: usize, in_ep: usize, in_type: usize, in_mps: usize, bi: usize, out_ep: usize, out_mps: usize) bool {
+    _ = speed;
+    _ = hub_ports;
+    _ = bi;
+    _ = in_type;
+    unsafe {
+        if (in_ep != 0) {
+            ep_mps[(h & 31) * 32 + dci_of(in_ep)] = in_mps as u16;
+            ep_toggle[(h & 31) * 32 + dci_of(in_ep)] = 0;
+        }
+        if (out_ep != 0) {
+            ep_mps[(h & 31) * 32 + dci_of(out_ep)] = out_mps as u16;
+            ep_toggle[(h & 31) * 32 + dci_of(out_ep)] = 0;
+        }
+    }
+    return true;
+}
+
+fn hc_free(h: usize) {
+    if (h == 0 || h >= 32) { return; }
+    unsafe { dev_used[h] = false; }
+    for (k in 0..MAX_LISTEN) {
+        if (unsafe { l_h[k] } == h) { unsafe { l_h[k] = 0; } }
+    }
+}
+
+// ---- the root port ------------------------------------------------------------------
+
+fn hc_roots() usize { return 1; }
+
+// (connected, connected or not since last seen), the changes cleared.
+fn hc_root_status(p: usize) (bool, bool) {
+    _ = p;
+    let v = r32(reg(HPRT0)) as usize;
+    w32(reg(HPRT0), ((v & ~PORT_W1C) | (v & 0x2A)) as u32);
+    return ((v & 1) != 0, (v & 2) != 0);
+}
+
+// The port reset: the speed of what is on it, or 0.
+fn hc_root_reset(p: usize) usize {
+    _ = p;
+    var v = r32(reg(HPRT0)) as usize;
+    if ((v & 1) == 0) { return 0; }
+    w32(reg(HPRT0), ((v & ~PORT_W1C) | 0x100) as u32);     // PrtRst
+    clock.delay_us(60000);
+    v = r32(reg(HPRT0)) as usize;
+    w32(reg(HPRT0), (v & ~PORT_W1C & ~(0x100 as usize)) as u32);
+    clock.delay_us(20000);
+    v = r32(reg(HPRT0)) as usize;
+    w32(reg(HPRT0), ((v & ~PORT_W1C) | (v & 0x2A)) as u32);
+    if ((v & 4) == 0) { return 0; }                         // not enabled
+    return match ((v >> 17) & 3) { 0 => HIGH, 1 => FULL, _ => LOW };
+}
+
+// ---- the controller -----------------------------------------------------------------
+
+fn hc_start() bool {
+    unsafe { regs = mm.DIRECT + BASE; }
+    if ((r32(reg(GSNPSID)) >> 16) != 0x4F54) { return false; }   // "OT"
+    var n: usize = 0;
+    while ((r32(reg(GRSTCTL)) & 0x80000000) == 0 && n < 100) {   // AHB idle
+        clock.delay_us(1000);
+        n += 1;
+    }
+    w32(reg(GRSTCTL), 1);                                   // core soft reset
+    n = 0;
+    while ((r32(reg(GRSTCTL)) & 1) != 0 && n < 100) {
+        clock.delay_us(1000);
+        n += 1;
+    }
+    clock.delay_us(1000);
+    w32(reg(GUSBCFG), r32(reg(GUSBCFG)) | 0x20000000);      // host mode
+    clock.delay_us(25000);
+    w32(reg(GAHBCFG), 0x20);                                // DMA; no interrupt
+    w32(reg(GINTMSK), 0);
+    w32(reg(HCFG), (r32(reg(HCFG)) & ~(3 as u32)) | 1);     // full and low speed: 48 MHz
+    w32(reg(PCGCTL), 0);
+    let v = r32(reg(HPRT0)) as usize;
+    if ((v & 0x1000) == 0) {                                // the port's power
+        w32(reg(HPRT0), ((v & ~PORT_W1C) | 0x1000) as u32);
+        clock.delay_us(20000);
+    }
+    let b = mm.alloc_dma32(BOUNCE_ORDER);
+    let s = mm.alloc_dma32(0);
+    if (b == 0 || s == 0 || b + (mm.PAGE << BOUNCE_ORDER) > dma_end() || s + mm.PAGE > dma_end()) { return false; }
+    unsafe {
+        bounce = b;
+        setup_pa = s;
+    }
+    return true;
+}
+
+pub fn narrow_only() bool { return false; }
+pub fn enable_interrupts() {}
+pub fn interrupt() {}

@@ -95,6 +95,13 @@ fn serial_raw(u: usize, b: u8) {
     w32(u + DR, b as u32);
 }
 
+// A byte as it is (the OS kernel sends its own CR before LF).
+pub fn serial_put(b: u8) { serial_raw(unsafe { uart }, b); }
+
+// Whether a byte came (the receive FIFO isn't empty), and the next.
+pub fn serial_ready() bool { return (r32(unsafe { uart } + FR) & (1 << 4)) == 0; }
+pub fn serial_read() u8 { return (r32(unsafe { uart } + DR) & 0xFF) as u8; }
+
 // The generic timer's virtual count: 54 MHz on a Pi 4, 62.5 MHz in QEMU.
 pub fn clock() u64 { return unsafe { read_cntvct() }; }
 

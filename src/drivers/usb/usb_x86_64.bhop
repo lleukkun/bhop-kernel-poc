@@ -1,0 +1,520 @@
+// The PC's host controller: xHCI, the one on the PCI bus with class
+// 0C0330. Its rings, contexts and buffers are pages from mm, given to it
+// by physical address. A device's handle is its slot. (On x86 the order
+// of stores is all a doorbell needs; on arm64 they would want a barrier
+// before it, in ring().)
+
+import "kernel/mm";
+import "drivers/pci";
+import "kernel/clock";
+
+var base: usize;                        // capability registers, mapped
+var op: usize;                          // operational registers
+var rt: usize;                          // runtime registers
+var db: usize;                          // doorbells
+var ports: usize;
+var slots: usize;
+var csz: usize;                         // context size: 32 or 64 bytes
+var dcbaa: usize;                       // device context base address array, physical
+
+fn opr() usize { return unsafe { op }; }
+
+fn portsc(p: usize) usize { return opr() + 0x400 + 0x10 * (p - 1); }
+
+// ---- rings --------------------------------------------------------------------------
+
+// A ring is a page of TRBs (16 bytes each), its last a link back to the
+// first that toggles the cycle bit. Ring 0 is the command ring.
+let MAX_RINGS: usize = 32;
+var ring_pa: [32]usize;
+var ring_idx: [32]usize;
+var ring_cycle: [32]u32;
+var ring_done: [32]bool;                // an event came for it
+var ring_code: [32]usize;               // its completion code
+var ring_left: [32]usize;               // bytes not transferred
+var ring_listen: [32]usize;             // an interrupt endpoint's: the bytes asked for, or 0
+var ring_count: usize;
+var ring_used: [32]bool;
+var cmd_slot: usize;                    // the slot a command completion names
+var ep_ring: [512]u8;                   // [slot * 32 + endpoint (DCI)]: its ring
+
+fn trbs() usize { return mm.PAGE / 16; }
+
+// A ring: one a device that went left, cleared, or a new page.
+fn new_ring() usize {
+    unsafe {
+        for (r in 1..ring_count) {
+            if (!ring_used[r]) {
+                mm.zero(ring_pa[r], mm.PAGE);
+                ring_idx[r] = 0;
+                ring_cycle[r] = 1;
+                ring_used[r] = true;
+                ring_listen[r] = 0;
+                return r;
+            }
+        }
+        if (ring_count == MAX_RINGS) { return MAX_RINGS; }
+        let pa = mm.alloc_page();
+        if (pa == 0) { return MAX_RINGS; }
+        let r = ring_count;
+        ring_pa[r] = pa;
+        ring_idx[r] = 0;
+        ring_cycle[r] = 1;
+        ring_used[r] = true;
+        ring_listen[r] = 0;
+        ring_count = r + 1;
+        return r;
+    }
+}
+
+// Puts a TRB on ring r: its address.
+fn push(r: usize, param: usize, status: usize, control: usize) usize {
+    unsafe {
+        let at = ring_pa[r] + 16 * ring_idx[r];
+        set64(at, param);
+        set32(at + 8, status);
+        set32(at + 12, (control & ~(1 as usize)) | ring_cycle[r] as usize);   // the cycle bit last
+        ring_idx[r] += 1;
+        if (ring_idx[r] == trbs() - 1) {                    // the link
+            let link = ring_pa[r] + 16 * ring_idx[r];
+            set64(link, ring_pa[r]);
+            set32(link + 8, 0);
+            set32(link + 12, (6 << 10) | 2 | (control & 0x10) | ring_cycle[r] as usize);   // TC, CH as given
+            ring_idx[r] = 0;
+            ring_cycle[r] ^= 1;
+        }
+        return at;
+    }
+}
+
+fn ring(slot: usize, target: usize) { w32(unsafe { db } + 4 * slot, target as u32); }
+
+// ---- events -------------------------------------------------------------------------
+
+var er_pa: usize;
+var er_idx: usize;
+var er_cycle: u32;
+
+// Takes the events the controller has written: completions for what waits
+// on them, interrupt endpoints' reports, root ports' changes.
+fn hc_poll() {
+    var any = false;
+    unsafe {
+        while (true) {
+            let t = er_pa + 16 * er_idx;
+            let control = m32(t + 12) as usize;
+            if ((control & 1) as u32 != er_cycle) { break; }
+            any = true;
+            let kind = (control >> 10) & 63;
+            let status = m32(t + 8) as usize;
+            er_idx += 1;
+            if (er_idx == trbs()) {
+                er_idx = 0;
+                er_cycle ^= 1;
+            }
+            if (kind == 33) {                               // command completion
+                ring_done[0] = true;
+                ring_code[0] = status >> 24;
+                cmd_slot = control >> 24;
+            } else if (kind == 34) {                        // a port's status changed
+                let p = (m32(t) as usize >> 24) & 0xFF;
+                if (p < 64) { mark_changed(p); }
+            } else if (kind == 32) {                        // transfer
+                let slot = control >> 24;
+                let dci = (control >> 16) & 31;
+                let r = ep_ring[(slot * 32 + dci) & 511] as usize;
+                if (r != 0 && ring_listen[r] != 0) {
+                    let asked = ring_listen[r];
+                    ring_listen[r] = 0;
+                    let left = min_u(status & 0xFFFFFF, asked);
+                    pipe_done(slot, (dci / 2) | (if ((dci & 1) != 0) 0x80 as usize else 0), ok(status >> 24), asked - left);
+                } else if (r != 0) {
+                    ring_done[r] = true;
+                    ring_code[r] = status >> 24;
+                    ring_left[r] = status & 0xFFFFFF;
+                }
+            }
+        }
+        if (any) { w64(rt + 0x20 + 0x18, (er_pa + 16 * er_idx) | 8); }   // ERDP, EHB cleared
+    }
+}
+
+// Waits for ring r's event: its completion code, or 0xFF after about a
+// second without. With interrupts, the task sleeps until one comes.
+fn wait(r: usize) usize {
+    let until = clock.ns() + 1000000000;
+    while (clock.ns() < until) {
+        hc_poll();
+        if (unsafe { ring_done[r] }) { return unsafe { ring_code[r] }; }
+        if (unsafe { irq }) { unsafe { io_sleep(until); } }
+    }
+    return 0xFF;
+}
+
+var irq: bool;                          // the controller interrupts: wait sleeps
+
+// From then on the controller interrupts (its MSI set up by the kernel),
+// and init and every request sleep while they wait.
+pub fn enable_interrupts() { unsafe { irq = true; } }
+
+// The controller's interrupt: its events taken.
+pub fn interrupt() {
+    if (!unsafe { present }) { return; }
+    w32(opr() + 4, 8);                                      // USBSTS: EINT cleared
+    let ir = unsafe { rt } + 0x20;
+    w32(ir, r32(ir) | 1);                                   // IMAN: IP cleared, IE kept
+    hc_poll();
+}
+
+fn ok(code: usize) bool { return code == 1 || code == 13; }   // success, short packet
+
+// A command: (its completion code, the slot it names).
+fn command(param: usize, status: usize, control: usize) (usize, usize) {
+    unsafe { ring_done[0] = false; }
+    _ = push(0, param, status, control);
+    ring(0, 0);
+    let code = wait(0);
+    return (code, unsafe { cmd_slot });
+}
+
+// ---- transfers ----------------------------------------------------------------------
+
+// A request on slot's endpoint 0: len bytes of data at pa, in if the
+// request type says so. Whether it worked.
+fn hc_control(slot: usize, rtype: usize, req: usize, value: usize, index: usize, len: usize, pa: usize) bool {
+    let r = unsafe { ep_ring[slot * 32 + 1] } as usize;
+    let input = (rtype & 0x80) != 0;
+    let setup = rtype | (req << 8) | (value << 16) | (index << 32) | (len << 48);
+    let trt: usize = if (len == 0) 0 else if (input) 3 else 2;
+    unsafe { ring_done[r] = false; }
+    _ = push(r, setup, 8, (2 << 10) | (1 << 6) | (trt << 16));     // Setup, IDT
+    if (len > 0) {
+        _ = push(r, pa, len, (3 << 10) | ((if (input) 1 as usize else 0) << 16));
+    }
+    let status_in = len == 0 || !input;
+    _ = push(r, 0, 0, (4 << 10) | (1 << 5) | ((if (status_in) 1 as usize else 0) << 16));   // Status, IOC
+    ring(slot, 1);
+    return ok(wait(r));
+}
+
+// Bulk: len bytes at pa through slot's endpoint ep, in TRBs that don't
+// cross 64 KiB, the last interrupting. Whether it worked, and how many
+// bytes were left.
+fn hc_transfer(slot: usize, ep: usize, pa: usize, len: usize) (bool, usize) {
+    let dci = dci_of(ep);
+    let r = unsafe { ep_ring[slot * 32 + dci] } as usize;
+    unsafe { ring_done[r] = false; }
+    var at = pa;
+    let end = pa + len;
+    while (true) {
+        let next = min_u((at & ~(0xFFFF as usize)) + 0x10000, end);
+        let last = next == end;
+        let flags: usize = if (last) 1 << 5 else 1 << 4;    // IOC, else CH
+        _ = push(r, at, next - at, (1 << 10) | flags);
+        at = next;
+        if (last) { break; }
+    }
+    ring(slot, dci);
+    let code = wait(r);
+    return (ok(code), unsafe { ring_left[r] });
+}
+
+// Interrupt endpoint ep of slot: a report of up to len bytes at pa,
+// pipe_done when it comes.
+fn hc_listen(slot: usize, ep: usize, pa: usize, len: usize) bool {
+    if (slot == 0) { return false; }
+    let dci = dci_of(ep);
+    let r = unsafe { ep_ring[slot * 32 + dci] } as usize;
+    if (r == 0) { return false; }
+    unsafe { ring_listen[r] = len; }
+    _ = push(r, pa, len, (1 << 10) | (1 << 5) | (1 << 2)); // Normal, IOC, ISP
+    ring(slot, dci);
+    return true;
+}
+
+// Isochronous transfers (a speaker's): not done here.
+fn hc_iso_supported() bool { return false; }
+fn hc_iso(slot: usize, ep: usize, pa: usize, len: usize) bool {
+    _ = slot;
+    _ = ep;
+    _ = pa;
+    _ = len;
+    return false;
+}
+
+// ---- devices ------------------------------------------------------------------------
+
+var slot_out: [16]usize;                // physical: each slot's output context
+var slot_root: [16]usize;               // its root port
+var slot_route: [16]usize;              // its route string
+var slot_speed: [16]usize;
+var slot_tt: [16]usize;                 // its hub's slot | port << 8, for a transaction translator
+var slot_mps0: [16]usize;
+var input_ctx: usize;                   // physical: the one input context, used for one command at a time
+
+fn ctx(k: usize) usize { return unsafe { input_ctx + csz * k }; }   // 0: control, 1: slot, 1 + dci: endpoints
+
+fn clear_input() { mm.zero(unsafe { input_ctx }, mm.PAGE); }
+
+// The input context's slot context: its last endpoint, and if a hub, its
+// ports.
+fn slot_context(slot: usize, last: usize, hub_ports: usize) {
+    unsafe {
+        set32(ctx(1), slot_route[slot] | (slot_speed[slot] << 20) | (if (hub_ports > 0) (1 as usize) << 26 else 0) | (last << 27));
+        set32(ctx(1) + 4, (slot_root[slot] << 16) | (hub_ports << 24));
+        set32(ctx(1) + 8, slot_tt[slot]);
+    }
+}
+
+// Endpoint dci's context in the input context: its type (2 bulk out, 6
+// bulk in, 7 interrupt in, 4 control), packet size, interval, and a new ring
+// for it. Whether there was one.
+fn endpoint(slot: usize, dci: usize, kind: usize, mps: usize, interval: usize) bool {
+    let r = new_ring();
+    if (r == MAX_RINGS) { return false; }
+    unsafe { ep_ring[slot * 32 + dci] = r as u8; }
+    let e = ctx(1 + dci);
+    set32(e, interval << 16);
+    set32(e + 4, (3 << 1) | (kind << 3) | (mps << 16));    // CErr 3
+    set64(e + 8, unsafe { ring_pa[r] } | 1);                // dequeue pointer, DCS
+    set32(e + 16, (if (kind == 4) 8 else mps) | (if (kind == 7) mps << 16 else 0));
+    return true;
+}
+
+// A slot for the device at address 0 on root port root (through hubs by
+// route), addressed: the slot, or 0.
+fn hc_address(root: usize, route: usize, speed: usize, tt_h: usize, tt_port: usize) usize {
+    let (code, slot) = command(0, 0, 9 << 10);              // Enable Slot
+    if (!ok(code) || slot == 0) { return 0; }
+    if (slot >= unsafe { slots } + 1 || slot >= 16) {
+        _ = command(0, 0, (10 << 10) | (slot << 24));
+        return 0;
+    }
+    let out = mm.alloc_page();
+    if (out == 0) {
+        hc_free(slot);
+        return 0;
+    }
+    let mps0: usize = if (speed == SUPER) 512 else if (speed == HIGH) 64 else 8;
+    unsafe {
+        slot_out[slot] = out;
+        slot_root[slot] = root;
+        slot_route[slot] = route;
+        slot_speed[slot] = speed;
+        slot_tt[slot] = tt_h | (tt_port << 8);
+        slot_mps0[slot] = mps0;
+    }
+    set64(unsafe { dcbaa } + 8 * slot, out);
+    clear_input();
+    set32(ctx(0) + 4, 3);                                   // add the slot and endpoint 0
+    slot_context(slot, 1, 0);
+    if (!endpoint(slot, 1, 4, mps0, 0)) {
+        hc_free(slot);
+        return 0;
+    }
+    let (c2, _) = command(unsafe { input_ctx }, 0, (11 << 10) | (slot << 24));   // Address Device
+    if (!ok(c2)) {
+        hc_free(slot);
+        return 0;
+    }
+    return slot;
+}
+
+// Endpoint 0's real packet size: an Evaluate Context, if it differs.
+fn hc_mps0(slot: usize, mps: usize) bool {
+    if (mps == unsafe { slot_mps0[slot] }) { return true; }
+    unsafe { slot_mps0[slot] = mps; }
+    clear_input();
+    set32(ctx(0) + 4, 2);
+    set32(ctx(2) + 4, (3 << 1) | (4 << 3) | (mps << 16));
+    let (code, _) = command(unsafe { input_ctx }, 0, (13 << 10) | (slot << 24));
+    return ok(code);
+}
+
+// Configure Endpoint: in_ep (bulk, 2, or interrupt, 3, polled every
+// bInterval) and out_ep (bulk, or 0); for a hub, its ports.
+fn hc_configure(slot: usize, speed: usize, hub_ports: usize, in_ep: usize, in_type: usize, in_mps: usize, bi: usize, out_ep: usize, out_mps: usize) bool {
+    clear_input();
+    var add: usize = 1;
+    var top: usize = 1;
+    if (in_ep != 0) {
+        let dci = dci_of(in_ep);
+        var interval: usize = 0;
+        if (in_type == 3) {
+            // In units of 2^n * 125 us: bInterval ms at full and low speed.
+            if (speed == FULL || speed == LOW) {
+                interval = 3;
+                while (interval < 10 && ((1 as usize) << (interval - 3)) < bi) { interval += 1; }
+            } else {
+                interval = if (bi > 0) bi - 1 else 0;
+            }
+        }
+        if (!endpoint(slot, dci, if (in_type == 3) 7 else 6, in_mps, interval)) { return false; }
+        add |= (1 as usize) << dci;
+        top = dci;
+    }
+    if (out_ep != 0) {
+        let dci = dci_of(out_ep);
+        if (!endpoint(slot, dci, 2, out_mps, 0)) { return false; }
+        add |= (1 as usize) << dci;
+        if (dci > top) { top = dci; }
+    }
+    set32(ctx(0) + 4, add);
+    slot_context(slot, top, hub_ports);
+    let (code, _) = command(unsafe { input_ctx }, 0, (12 << 10) | (slot << 24));
+    return ok(code);
+}
+
+// Slot's device gone, or never set up: the slot disabled, its rings and
+// its context free again.
+fn hc_free(slot: usize) {
+    if (slot == 0 || slot >= 16) { return; }
+    _ = command(0, 0, (10 << 10) | (slot << 24));          // Disable Slot
+    unsafe {
+        for (dci in 1..(32 as usize)) {
+            let r = ep_ring[slot * 32 + dci] as usize;
+            if (r != 0) {
+                ring_used[r] = false;
+                ring_listen[r] = 0;
+            }
+            ep_ring[slot * 32 + dci] = 0;
+        }
+        set64(dcbaa + 8 * slot, 0);
+        if (slot_out[slot] != 0) { mm.free_pages(slot_out[slot], 0); }
+        slot_out[slot] = 0;
+    }
+}
+
+// ---- root ports ---------------------------------------------------------------------
+
+fn hc_roots() usize { return unsafe { ports }; }
+
+// Root port p: (connected, connected or not since last seen), its change
+// bits cleared.
+fn hc_root_status(p: usize) (bool, bool) {
+    let sc = portsc(p);
+    let v = r32(sc) as usize;
+    w32(sc, ((v & 0x0E00C3E0) | (v & 0x00FE0000)) as u32);  // the change bits it has cleared
+    return ((v & 1) != 0, (v & 0x20000) != 0);
+}
+
+// Root port p reset if it has to be (a USB 2 port): the speed of what is
+// on it, or 0.
+fn hc_root_reset(p: usize) usize {
+    let sc = portsc(p);
+    var v = r32(sc) as usize;
+    if ((v & 1) != 0 && (v & 2) == 0) {                     // not enabled: reset it
+        w32(sc, ((v & 0x0E00C3E0) | 0x10) as u32);
+        var n: usize = 0;
+        while ((r32(sc) & 0x200000) == 0 && n < 100) {
+            clock.delay_us(1000);
+            n += 1;
+        }
+        clock.delay_us(10000);
+        v = r32(sc) as usize;
+        w32(sc, ((v & 0x0E00C3E0) | 0x00FE0000) as u32);
+    }
+    if ((v & 3) != 3) { return 0; }
+    return (v >> 10) & 15;
+}
+
+// ---- the controller -----------------------------------------------------------------
+
+// Whether init passed over a controller that takes only 32-bit addresses,
+// there being RAM above 4 GiB.
+var narrow: bool;
+pub fn narrow_only() bool { return unsafe { narrow }; }
+
+// Resets the controller, gives it its rings and contexts, and starts it.
+// Whether there is one.
+fn hc_start() bool {
+    let p = pci.find(0x0C0330, 0);
+    if (p == pci.MAX) { return false; }
+    let (addr, size, io) = pci.bar(p, 0);
+    if (io || size == 0) { return false; }
+    let b = mm.map_device(addr, size);
+    if (b == 0) { return false; }
+    if ((r32(b + 0x10) & 1) == 0 && mm.ram_end() > mm.DMA32_END) {   // no AC64
+        unsafe { narrow = true; }
+        return false;
+    }
+    pci.enable(p);
+    unsafe {
+        base = b;
+        op = b + (r32(b) & 0xFF) as usize;
+        rt = b + (r32(b + 0x18) & ~(0x1F as u32)) as usize;
+        db = b + (r32(b + 0x14) & ~(3 as u32)) as usize;
+        let s1 = r32(b + 4) as usize;
+        slots = min_u(s1 & 0xFF, 15);
+        ports = min_u(s1 >> 24, 63);
+        csz = if ((r32(b + 0x10) & 4) != 0) 64 else 32;
+    }
+    // Halt, then reset.
+    w32(opr(), r32(opr()) & ~(1 as u32));
+    var n: usize = 0;
+    while ((r32(opr() + 4) & 1) == 0 && n < 100) {
+        clock.delay_us(1000);
+        n += 1;
+    }
+    w32(opr(), 2);
+    n = 0;
+    while (((r32(opr()) & 2) != 0 || (r32(opr() + 4) & 0x800) != 0) && n < 1000) {
+        clock.delay_us(1000);
+        n += 1;
+    }
+    if (n == 1000) { return false; }
+    w32(opr() + 0x38, unsafe { slots } as u32);              // CONFIG: slots enabled
+    // The device context base addresses, with scratchpad pages if it wants them.
+    let table = mm.alloc_page();
+    let input = mm.alloc_page();
+    if (table == 0 || input == 0) { return false; }
+    unsafe {
+        dcbaa = table;
+        input_ctx = input;
+    }
+    let s2 = r32(b + 8) as usize;
+    let scratch = (((s2 >> 21) & 31) << 5) | ((s2 >> 27) & 31);
+    if (scratch > 0) {
+        let list = mm.alloc_page();
+        if (list == 0) { return false; }
+        for (k in 0..min_u(scratch, mm.PAGE / 8)) {
+            let sp = mm.alloc_page();
+            if (sp == 0) { return false; }
+            set64(list + 8 * k, sp);
+        }
+        set64(table, list);
+    }
+    w64(opr() + 0x30, table);
+    // The command ring, ring 0.
+    unsafe { ring_count = 0; }
+    let cr = new_ring();
+    if (cr != 0) { return false; }
+    w64(opr() + 0x18, unsafe { ring_pa[0] } | 1);              // CRCR, RCS
+    // The event ring: one segment, for interrupter 0.
+    let er = mm.alloc_page();
+    let erst = mm.alloc_page();
+    if (er == 0 || erst == 0) { return false; }
+    unsafe {
+        er_pa = er;
+        er_idx = 0;
+        er_cycle = 1;
+    }
+    set64(erst, er);
+    set32(erst + 8, trbs());
+    let ir = unsafe { rt } + 0x20;
+    w32(ir + 8, 1);                                         // ERSTSZ
+    w64(ir + 0x18, er);                                     // ERDP
+    w64(ir + 0x10, erst);                                   // ERSTBA, last
+    if (unsafe { irq }) {
+        w32(ir + 4, 0);                                     // IMOD: at once
+        w32(ir, 3);                                         // IMAN: enabled
+    }
+    w32(opr(), if (unsafe { irq }) 5 else 1);              // run, and interrupt (INTE)
+    n = 0;
+    while ((r32(opr() + 4) & 1) != 0 && n < 100) {
+        clock.delay_us(1000);
+        n += 1;
+    }
+    clock.delay_us(20000);                                  // devices connect
+    return true;
+}

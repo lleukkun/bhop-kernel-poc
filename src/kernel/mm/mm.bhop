@@ -13,7 +13,8 @@
 // Memory below DMA32_END and above it are two zones with lists of their
 // own (a block never spans both: it is aligned to its size, at most 4
 // MiB): ordinary allocations take the memory above first, keeping the
-// memory below for devices that only reach 32-bit addresses (alloc_dma32).
+// memory below for devices that only reach that far (alloc_dma32): on a
+// PC 4 GiB, 32-bit addresses; on a Pi the first GiB, as its DMA sees RAM.
 // RAM comes to the allocator in the biggest aligned blocks it holds; none
 // of it is touched until it is used (a virtual machine's host backs it
 // only then).
@@ -40,7 +41,6 @@ pub let PAGE: usize = 4096;
 pub let USER_END: usize = 0x0000800000000000;
 
 let MAX_ORDER: usize = 10;
-pub let DMA32_END: usize = 0x100000000; // what devices with 32-bit DMA addresses (IDE's) reach
 pub let LARGE: u64 = 0x80;              // a 2 MiB page, in the table above the last
 let LARGE_PAGE: usize = 0x200000;
 
@@ -671,13 +671,13 @@ fn copy_level(from: usize, to: usize, level: usize, entries: usize) bool {
         }
         if (level == 0 && (v & (DEVICE | SHARED)) != 0) {   // the same page, not a copy
             if ((v & SHARED) != 0) { get_page(frame_of(v)); }
-            st(slot(to, i), v);
+            st_known(slot(to, i), v);
             continue;
         }
         if (level == 0) {                                   // both have it, copied when written (a boot module's page counts no owners)
             let w = if ((v & (WRITABLE | COW)) != 0) (v & ~WRITABLE) | COW else v;
-            st(slot(from, i), w);
-            st(slot(to, i), w);
+            st_known(slot(from, i), w);
+            st_known(slot(to, i), w);
             get_page(frame_of(v));
             continue;
         }

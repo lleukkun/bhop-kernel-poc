@@ -1,0 +1,23 @@
+// The sound card /dev/dsp plays on: 16-bit stereo frames, written into a
+// ring of RING bytes (PERIODS periods of PERIOD) after what is still to
+// play, and played from it, what has been played zeroed at once. Positions
+// count bytes from the start: written_bytes how far the ring has sound,
+// played_bytes how far the card has read. Each architecture's file has
+// the card it has: sound_x86_64.bhop Intel HD audio (drivers/hda),
+// sound_aarch64.bhop a USB speaker (drivers/usb), as a Raspberry Pi's
+// own sound in QEMU isn't there.
+//
+//   init() bool                     finds it: whether there is one
+//   set_rate(rate) usize            the rate it has nearest to rate (stopped first)
+//   rate() usize
+//   start(), stop(), is_running() bool
+//   room(limit) usize               bytes there is room for, of limit
+//   queued() usize                  bytes written and not played
+//   played_bytes(), written_bytes()
+//   write(src, len, mono, limit, go) usize   frames at src into the ring: the bytes taken
+//   open(), close()                 a writer comes, goes (what it wrote plays out)
+//   interrupt() bool                its interrupt: whether a period played
+//   tick() bool                     the timer: whether a period played
+
+// The bytes of a frame: 16 bits, stereo.
+pub let FRAME: usize = 4;

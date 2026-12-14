@@ -5,34 +5,51 @@
 # 24.04 too, for them to match). The packages are fetched once into
 # ../build/debs.
 #
+# ARCH=arm64: to the Raspberry Pi's tree, ../build/arm64/root (after
+# ARCH=arm64 build.sh), with Weston and every library it needs from
+# Ubuntu's arm64 packages (../tools/arm64-debs.lock): the libraries found
+# by each file's NEEDED, as there is no ldd for AArch64 here.
+#
 # On the OS:  weston-headless &   then   wl weston-simple-shm
 # Or boot straight into the desktop: ./os-desktop.sh
 set -eu
 cd "$(dirname "$0")"
-root=../build/root
-debs=../build/debs
-x=../build/weston
-mkdir -p "$debs"
-check() {
-    printf '%s  %s\n' "$1" "$debs/$2" | sha256sum -c --quiet -
-}
-fetch() {                       # package, version, file, sha256
-    if [ ! -f "$debs/$3" ]; then
-        (cd "$debs" && apt-get download "$1=$2")
-    fi
-    check "$4" "$3"
-}
-fetch weston 13.0.0-4build3 weston_13.0.0-4build3_amd64.deb \
-    bcf6f344c6d5bede9f3f601be1015b0550fa31dd8c7b3e51ac0fe34702dac73c
-fetch libweston-13-0 13.0.0-4build3 libweston-13-0_13.0.0-4build3_amd64.deb \
-    ad6a150d0a21674a797091107617ddc9884a9c8b5a4edd1465636b419b05b88f
-fetch libseat1 0.8.0-1 libseat1_0.8.0-1_amd64.deb \
-    d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f
-rm -rf "$x"
-mkdir -p "$x"
-for d in "$debs"/*.deb; do dpkg-deb -x "$d" "$x"; done
+if [ "${ARCH:-x86}" = arm64 ]; then
+    root=../build/arm64/root
+    triple=aarch64-linux-gnu
+    debs=../build/arm64/debs
+    x=../build/arm64/weston
+    ../tools/fetch-arm64-debs.sh
+    rm -rf "$x"
+    mkdir -p "$x"
+    for p in weston libweston-13-0 libseat1; do cp -a "$debs/$p/." "$x/"; done
+else
+    root=../build/root
+    triple=x86_64-linux-gnu
+    debs=../build/debs
+    x=../build/weston
+    mkdir -p "$debs"
+    check() {
+        printf '%s  %s\n' "$1" "$debs/$2" | sha256sum -c --quiet -
+    }
+    fetch() {                       # package, version, file, sha256
+        if [ ! -f "$debs/$3" ]; then
+            (cd "$debs" && apt-get download "$1=$2")
+        fi
+        check "$4" "$3"
+    }
+    fetch weston 13.0.0-4build3 weston_13.0.0-4build3_amd64.deb \
+        bcf6f344c6d5bede9f3f601be1015b0550fa31dd8c7b3e51ac0fe34702dac73c
+    fetch libweston-13-0 13.0.0-4build3 libweston-13-0_13.0.0-4build3_amd64.deb \
+        ad6a150d0a21674a797091107617ddc9884a9c8b5a4edd1465636b419b05b88f
+    fetch libseat1 0.8.0-1 libseat1_0.8.0-1_amd64.deb \
+        d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f
+    rm -rf "$x"
+    mkdir -p "$x"
+    for d in "$debs"/*.deb; do dpkg-deb -x "$d" "$x"; done
+fi
 
-lib=usr/lib/x86_64-linux-gnu
+lib=usr/lib/$triple
 mkdir -p "$root/usr/bin" "$root/usr/libexec" "$root/$lib/weston" "$root/$lib/libweston-13" "$root/usr/share/weston"
 for p in weston weston-simple-shm weston-terminal weston-flower weston-clickdot; do
     cp -L "$x/usr/bin/$p" "$root/usr/bin/"
@@ -48,17 +65,25 @@ done
 for m in headless-backend.so drm-backend.so; do
     cp -L "$x/$lib/libweston-13/$m" "$root/$lib/libweston-13/"
 done
-cp -L "$x/$lib/libweston-13.so.0" "$x/$lib/libseat.so.1" "$root/lib/x86_64-linux-gnu/"
+cp -L "$x/$lib/libweston-13.so.0" "$x/$lib/libseat.so.1" "$root/lib/$triple/"
 cp -L "$x"/usr/share/weston/*.png "$root/usr/share/weston/"
 
-# Every library these need that the tree doesn't have yet, from this machine.
-xl=$(cd "$x/$lib" && pwd)
-for f in "$root"/usr/bin/weston* "$root"/usr/libexec/weston-* "$root/$lib"/weston/*.so* "$root/$lib"/libweston-13/*.so; do
-    LD_LIBRARY_PATH="$xl:$xl/weston" ldd "$f" | awk '/=> \// { print $1, $3 }'
-done | sort -u | while read -r name path; do
-    case "$path" in "$xl"/*) continue ;; esac
-    [ -e "$root/lib/x86_64-linux-gnu/$name" ] || cp -L "$path" "$root/lib/x86_64-linux-gnu/$name"
-done
+# Every library these need that the tree doesn't have yet: from this
+# machine, or on the Pi from the packages, until none is missing.
+weston_files() {
+    echo "$root"/usr/bin/weston* "$root"/usr/libexec/weston-* "$root/$lib"/weston/*.so* "$root/$lib"/libweston-13/*.so
+}
+if [ "$triple" = aarch64-linux-gnu ]; then
+    ../tools/arm64-libs.sh -s "$root" "$root/lib/$triple" $(weston_files)
+else
+    xl=$(cd "$x/$lib" && pwd)
+    for f in $(weston_files); do
+        LD_LIBRARY_PATH="$xl:$xl/weston" ldd "$f" | awk '/=> \// { print $1, $3 }'
+    done | sort -u | while read -r name path; do
+        case "$path" in "$xl"/*) continue ;; esac
+        [ -e "$root/lib/$triple/$name" ] || cp -L "$path" "$root/lib/$triple/$name"
+    done
+fi
 
 # The keyboard description for a US layout (what xkbcommon reads to
 # compile one), from this machine.
@@ -105,8 +130,9 @@ exec /usr/bin/weston --backend=headless --renderer=pixman --shell=kiosk --socket
 SH
 cat > "$root/bin/weston-drm" <<'SH'
 #!/bin/ash
-# Weston on the screen: the Bochs display as /dev/dri/card0, libseat
-# opening devices itself (no seatd or logind).
+# Weston on the screen: the display (the PC's Bochs one, the Pi's
+# framebuffer) as /dev/dri/card0, libseat opening devices itself (no
+# seatd or logind).
 mkdir -p /run/user/0
 chmod 700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0 LIBSEAT_BACKEND=noop PATH=/bin:/usr/bin SHELL=/bin/ash HOME=/root
@@ -138,7 +164,7 @@ cat > "$root/bin/desktop" <<'SH'
 splash() { echo "$1" > /dev/splash 2>/dev/null; }
 splash hold
 splash '600 starting Weston'
-mount -t ext2 -o ro /dev/hda /mnt 2>/dev/null
+mount -t ext2 -o ro /dev/hda /mnt 2>/dev/null || mount -t ext2 -o ro /dev/mmcblk0 /mnt 2>/dev/null
 mkdir -p /opt/toolchain
 mount -t ext2 -o ro /dev/hdb /opt/toolchain 2>/dev/null
 if [ -x /bin/pulse ]; then
@@ -176,9 +202,10 @@ exec /bin/zsh
 SH
 cat > "$root/bin/firefox" <<'SH'
 #!/bin/ash
-# Firefox from its disk (user/firefox.sh) on /dev/hda, mounted on /mnt if
-# it isn't, in the compositor on wayland-0: a launcher for the panel.
-[ -x /mnt/run-firefox ] || mount -t ext2 -o ro /dev/hda /mnt
+# Firefox from its disk (user/firefox.sh) on /dev/hda (the Pi's SD card),
+# mounted on /mnt if it isn't, in the compositor on wayland-0: a launcher
+# for the panel.
+[ -x /mnt/run-firefox ] || mount -t ext2 -o ro /dev/hda /mnt 2>/dev/null || mount -t ext2 -o ro /dev/mmcblk0 /mnt
 exec /mnt/run-firefox "$@" < /dev/null >> /tmp/firefox.log 2>&1
 SH
 cat > "$root/bin/wl" <<'SH'

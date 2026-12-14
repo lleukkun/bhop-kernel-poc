@@ -1,0 +1,5 @@
+// The generic timer's virtual counter (CNTVCT_EL0); CNTFRQ_EL0 has its rate.
+
+extern fn read_cntvct() u64;
+
+fn counter() u64 { return unsafe { read_cntvct() }; }

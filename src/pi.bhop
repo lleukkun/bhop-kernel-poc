@@ -9,6 +9,7 @@
 
 import "arch/machine";
 import "arch/arm64/gic";
+import "arch/arm64/mbox";
 import "kernel/mm";
 import "kernel/elf";
 
@@ -19,7 +20,6 @@ extern fn timer_start(ticks: u64);
 extern fn timer_stop();
 extern fn read_cntfrq() u64;
 extern fn kernel_end() usize;
-extern fn dcache_flush(va: usize, len: usize);
 extern fn enter_user(pc: usize, sp: usize);
 extern fn read_esr() u64;
 extern fn read_far() usize;
@@ -84,46 +84,9 @@ fn kirq() {
 
 // ---- RAM, from the firmware ---------------------------------------------
 
-// The VideoCore's mailbox: a property request (channel 8) in a 16-byte
-// aligned buffer, which it reads and answers in place, by its bus address
-// (0xC0000000 and up: RAM, uncached).
-const DIRECT: usize = 0xFFFF800000000000;  // mm.DIRECT
-const MBOX: usize = DIRECT + 0xFE00B880;
-const MBOX_PI5: usize = DIRECT + 0x107C013880;
-let SCRATCH: usize = 0x7F000;             // a page below the kernel, for the buffer
-
-fn mbox_call(words: usize) bool {
-    let base = if (machine.pi5()) MBOX_PI5 else MBOX;
-    let buf = mm.DIRECT + SCRATCH;
-    let msg = ((SCRATCH | 0xC0000000) | 8) as u32;
-    unsafe {
-        dcache_flush(buf, words * 4);
-        while ((volatile_load(int_to_ptr[u32](base + 0x38)) & 0x80000000) != 0) {}   // status (write side): full
-        volatile_store(int_to_ptr[u32](base + 0x20), msg);
-        while (true) {
-            while ((volatile_load(int_to_ptr[u32](base + 0x18)) & 0x40000000) != 0) {}   // status: empty
-            if (volatile_load(int_to_ptr[u32](base)) == msg) { break; }
-        }
-        dcache_flush(buf, words * 4);
-        return *int_to_ptr[u32](buf + 4) == 0x80000000;
-    }
-}
-
-// The ARM's part of RAM from 0 (the GPU has the rest of the first GiB):
-// its size, or 0.
-fn arm_memory() usize {
-    let b = mm.DIRECT + SCRATCH;
-    let words = [8]u32{ 32, 0, 0x00010005, 8, 0, 0, 0, 0 };   // GET_ARM_MEMORY
-    unsafe {
-        for (i in 0..words.len()) { *int_to_ptr[u32](b + 4 * i) = words[i]; }
-        if (!mbox_call(8)) { return 0; }
-        return *int_to_ptr[u32](b + 24) as usize;
-    }
-}
-
 // mm's frame table after the kernel, and the rest of the ARM's RAM free.
 fn memory_init() bool {
-    let top = arm_memory();
+    let top = mbox.arm_memory();
     if (top == 0) { return false; }
     let table = (unsafe { kernel_end() } + mm.PAGE - 1) & ~(mm.PAGE - 1);
     let size = (mm.frames_size(0, top) + mm.PAGE - 1) & ~(mm.PAGE - 1);
@@ -148,7 +111,7 @@ var brk_now: usize = 0;
 var mmap_next: usize = 0x7F0000000000;   // MMAP_BASE, up
 var faults_in: u64 = 0;
 
-// A frame from boot.S: x0-x30, then ELR, SPSR and SP_EL0.
+// A frame from boot.S: x0-x30, then SP_EL0, ELR and SPSR.
 fn reg(frame: usize, n: usize) usize { return unsafe { *int_to_ptr[usize](frame + 8 * n) }; }
 fn set_reg(frame: usize, n: usize, v: usize) { unsafe { *int_to_ptr[usize](frame + 8 * n) = v; } }
 
@@ -259,11 +222,19 @@ fn finish(status: usize) {
     machine.exit(0x10);
 }
 
-// From boot.S, for a system call or fault of the program at EL0, with its
-// registers in frame; returning goes back to it.
+// From boot.S, for a system call or fault of the program at EL0 (or a
+// fault in the kernel), with its registers in frame; returning goes back.
 @export("kexc")
-fn kexc(frame: usize) {
+fn kexc(frame: usize, from_user: bool) {
     let esr = unsafe { read_esr() };
+    if (!from_user) {
+        say("KERNEL TRAP: ESR ");
+        say_hex(esr);
+        say(" at ");
+        say_hex(reg(frame, 32) as u64);
+        say("\n");
+        machine.exit(3);
+    }
     let class = esr >> 26;
     if (class == 0x15) {                                    // SVC from AArch64
         let nr = reg(frame, 8);
@@ -284,7 +255,7 @@ fn kexc(frame: usize) {
     say(" at ");
     say_hex(far as u64);
     say(", pc ");
-    say_hex(reg(frame, 31) as u64);
+    say_hex(reg(frame, 32) as u64);
     say("\n");
     machine.exit(3);
 }

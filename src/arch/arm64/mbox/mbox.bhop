@@ -1,0 +1,68 @@
+// The VideoCore's mailbox, on a Raspberry Pi 4 or 5: the firmware's
+// answers to property requests (the ARM's RAM, the framebuffer).
+
+import "arch/machine";
+
+extern fn dcache_flush(va: usize, len: usize);
+
+// The VideoCore's mailbox: a property request (channel 8) in a 16-byte
+// aligned buffer, which it reads and answers in place, by its bus address
+// (0xC0000000 and up: RAM, uncached).
+const DIRECT: usize = 0xFFFF800000000000;  // kernel/mm's direct map
+const MBOX: usize = DIRECT + 0xFE00B880;
+const MBOX_PI5: usize = DIRECT + 0x107C013880;
+let SCRATCH: usize = 0x7F000;             // a page below the kernel, for the buffer
+
+fn mbox_call(words: usize) bool {
+    let base = if (machine.pi5()) MBOX_PI5 else MBOX;
+    let buf = DIRECT + SCRATCH;
+    let msg = ((SCRATCH | 0xC0000000) | 8) as u32;
+    unsafe {
+        dcache_flush(buf, words * 4);
+        while ((volatile_load(int_to_ptr[u32](base + 0x38)) & 0x80000000) != 0) {}   // status (write side): full
+        volatile_store(int_to_ptr[u32](base + 0x20), msg);
+        while (true) {
+            while ((volatile_load(int_to_ptr[u32](base + 0x18)) & 0x40000000) != 0) {}   // status: empty
+            if (volatile_load(int_to_ptr[u32](base)) == msg) { break; }
+        }
+        dcache_flush(buf, words * 4);
+        return *int_to_ptr[u32](buf + 4) == 0x80000000;
+    }
+}
+
+// The ARM's part of RAM from 0 (the GPU has the rest of the first GiB):
+// its size, or 0.
+pub fn arm_memory() usize {
+    let b = DIRECT + SCRATCH;
+    let words = [8]u32{ 32, 0, 0x00010005, 8, 0, 0, 0, 0 };   // GET_ARM_MEMORY
+    unsafe {
+        for (i in 0..words.len()) { *int_to_ptr[u32](b + 4 * i) = words[i]; }
+        if (!mbox_call(8)) { return 0; }
+        return *int_to_ptr[u32](b + 24) as usize;
+    }
+}
+
+// The board's revision code (new style: bits 20-22 its RAM, 256 MiB
+// << n), or 0.
+pub fn board_revision() u32 {
+    let b = DIRECT + SCRATCH;
+    let words = [7]u32{ 28, 0, 0x00010002, 4, 0, 0, 0 };   // GET_BOARD_REVISION
+    unsafe {
+        for (i in 0..words.len()) { *int_to_ptr[u32](b + 4 * i) = words[i]; }
+        if (!mbox_call(7)) { return 0; }
+        return *int_to_ptr[u32](b + 20);
+    }
+}
+
+// A property request: words, its size and code first, then the tags, each
+// (id, its buffer's size, 0, the values), then the end tag, 0. The
+// firmware answers in place. Whether it took the request.
+pub fn call(words: []mut u32) bool {
+    let b = DIRECT + SCRATCH;
+    unsafe {
+        for (i in 0..words.len()) { *int_to_ptr[u32](b + 4 * i) = words[i]; }
+        if (!mbox_call(words.len())) { return false; }
+        for (i in 0..words.len()) { words[i] = *int_to_ptr[u32](b + 4 * i); }
+    }
+    return true;
+}

@@ -53,6 +53,17 @@ arm64)
         uvx --from ziglang==0.13.0 python -m ziglang cc -target aarch64-linux-musl -static -O2 -Wall -Wextra \
             -o $out/hello user/hello.c
     fi
+    if [ "$KERNEL" = os ]; then                  # the splash screen's logo, for os.S, and the files
+        [ build/png2bgra -nt tools/png2bgra.bhop ] || "$BHOPC" build --opt=3 -o build/png2bgra tools/png2bgra.bhop
+        build/png2bgra assets/oslogo.png build/oslogo.bgra
+        # The text screen's font, VGA's in code page 437, from the host's console-setup font
+        # (there is no VGA card to take it from, as the PC's kernel does).
+        python3 -I tools/psf2vga.py "${CONSOLE_FONT:-/usr/share/consolefonts/Uni2-VGA16.psf.gz}" $out/font.vga
+        [ -d $out/root ] || { echo "no $out/root: ARCH=arm64 user/build.sh" >&2; exit 1; }
+        tools/modules-s.sh $out/root > $out/modules.S
+        $cc -c -o $out/modules.o $out/modules.S
+        objs="$objs $out/modules.o"
+    fi
     if [ -f "$a/$KERNEL.S" ]; then
         $cc -c -o "$out/${KERNEL}-asm.o" "$a/$KERNEL.S"
         objs="$objs $out/${KERNEL}-asm.o"

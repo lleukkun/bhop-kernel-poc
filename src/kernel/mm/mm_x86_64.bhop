@@ -5,9 +5,12 @@ extern fn read_cr3() usize;
 extern fn write_cr3(root: usize);
 
 pub let BOOT_MAPPED: usize = 0x40000000;   // what boot.S maps: 1 GiB
+pub let DMA32_END: usize = 0x100000000;    // what devices with 32-bit DMA addresses (IDE's) reach
 
 fn ld(e: *u64) u64 { return unsafe { *e }; }
 fn st(e: *u64, v: u64) { unsafe { *e = v; } }
+fn st_known(e: *u64, v: u64) { st(e, v); }   // a page already mapped elsewhere (the Pi's caches)
+pub fn dma_sync(pa: usize, len: usize) { _ = pa; _ = len; }   // a PC's DMA sees its caches
 fn tld(e: *u64) u64 { return unsafe { *e }; }
 fn tst(e: *u64, v: u64) { unsafe { *e = v; } }
 

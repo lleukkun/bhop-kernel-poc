@@ -1,0 +1,128 @@
+# Ubuntu 24.04's arm64 packages for the Raspberry Pi's tree (ARCH=arm64
+# user/build.sh), fetched by tools/fetch-arm64-debs.sh from the ports
+# archive and checked against these SHA-256s, which are the ones Ubuntu's
+# signed indexes give (dists/noble*/InRelease, then main/ and universe/
+# binary-arm64/Packages.xz): tools/pin-arm64-debs.py chooses them, and
+# prints these lines. Each at least two weeks old when pinned. libc6 is
+# noble's release one: the current update (8.13, 2026-12-08) was too new,
+# and the archive keeps no signed index of the one before it.
+#
+# package version pool-path sha256
+busybox-static 1:1.36.1-6ubuntu3.1 pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb d96535e0402c011e0ee43449799df2f4504d44b842e4f2b3a6cbc845508eaafc
+libc6 2.39-0ubuntu8 pool/main/g/glibc/libc6_2.39-0ubuntu8_arm64.deb 04d7cb73e608b41713b63ef915577f7f5d75e95b1b33174e82e05687fdb6cfaf
+libgcc-s1 14.2.0-4ubuntu2~24.04.1 pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.1_arm64.deb 5b191f79ad985a9a653dbba45214619f729f9178a9bdf92f7c68db06c50d070b
+zsh 5.9-6ubuntu2 pool/main/z/zsh/zsh_5.9-6ubuntu2_arm64.deb 3793dc77fa48800593cbef52339c6b3259faa845b0c2220bd64ea84861e548f6
+libcap2 1:2.66-5ubuntu2.4 pool/main/libc/libcap2/libcap2_2.66-5ubuntu2.4_arm64.deb 3c4459762b9ee61c773209bc45db1ca7cf34e1254cc047260d309a8db11b3490
+libtinfo6 6.4+20240113-1ubuntu2.2 pool/main/n/ncurses/libtinfo6_6.4+20240113-1ubuntu2.2_arm64.deb 00570dce13bd89b31e4f433001fb0a55436e57a76370afbae6c5ac491b3dd3e9
+# Weston (ARCH=arm64 user/weston.sh) and the libraries it needs.
+weston 13.0.0-4build3 pool/universe/w/weston/weston_13.0.0-4build3_arm64.deb 3e354cf9d1b6a9e5cb9c01c42d36a1d7a3c6b5340b5be684e018cd6f8c61752e
+libweston-13-0 13.0.0-4build3 pool/universe/w/weston/libweston-13-0_13.0.0-4build3_arm64.deb ba13ec0bb30edea3a515226805b565972d8b960e42a89010795e7e81f29b90de
+libseat1 0.8.0-1 pool/universe/s/seatd/libseat1_0.8.0-1_arm64.deb a3d939c077115295ea758297bb1a03661d3a4d8569d53c09972e44ee06de328c
+libaudit1 1:3.1.2-2.1ubuntu0.1 pool/main/a/audit/libaudit1_3.1.2-2.1ubuntu0.1_arm64.deb 0230419be4e85736d7bb45f981f08d1eb62cd9c37f386bccec6d6a42a882a56d
+libblkid1 2.39.3-9ubuntu6 pool/main/u/util-linux/libblkid1_2.39.3-9ubuntu6_arm64.deb 274fa3f3fce678479ad85e834ef99247c0874fe56c6c4a76f086a1110614ffef
+libbrotli1 1.1.0-2ubuntu0.1 pool/main/b/brotli/libbrotli1_1.1.0-2ubuntu0.1_arm64.deb 911411fb6fdfb4ab91dd4242f5a0a5e1f47b38e003a25c8dc7730238cb323e18
+libbsd0 0.12.1-1build1.1 pool/main/libb/libbsd/libbsd0_0.12.1-1build1.1_arm64.deb cdf9ff601244e64482584d9d9b98aa54a573c081ab5956227c737307196c1ce3
+libbz2-1.0 1.0.8-5.1ubuntu0.1 pool/main/b/bzip2/libbz2-1.0_1.0.8-5.1ubuntu0.1_arm64.deb 1a92811105f89bf948a629de99715ef23941ef93c901e0942883029069db3f94
+libcairo2 1.18.0-3build1 pool/main/c/cairo/libcairo2_1.18.0-3build1_arm64.deb d7820deae45510a3ca1c1f6e32baa2e8b12a234a410d185e42e75e9dd5fcd6da
+libcap-ng0 0.8.4-2build2 pool/main/libc/libcap-ng/libcap-ng0_0.8.4-2build2_arm64.deb ffaaedcfab1d1cc48997f09e88b6664f2cc7cba1c7e15bf1078084f512697d4d
+libdatrie1 0.2.13-3build1 pool/main/libd/libdatrie/libdatrie1_0.2.13-3build1_arm64.deb cb148b2bb3c4ee4be7c1316ba4970e60d9aade63d71d41ae5b2897f5004704d0
+libdrm2 2.4.125-1ubuntu0.1~24.04.2 pool/main/libd/libdrm/libdrm2_2.4.125-1ubuntu0.1~24.04.2_arm64.deb 6ed8a3f9da5fdc36a289503341a608c21fb33b77acf1604c83265c3f70ca9018
+libevdev2 1.13.1+dfsg-1build1 pool/main/libe/libevdev/libevdev2_1.13.1+dfsg-1build1_arm64.deb 4fd17e552a00e3a2dc5d39a6578b26a1ac973afc80384d165647d72441f3a064
+libexpat1 2.6.1-2build1 pool/main/e/expat/libexpat1_2.6.1-2build1_arm64.deb f6cea0cbe617519480ab3501166eab7092a9a75332cb186c30eee8107da381b9
+libffi8 3.4.6-1build1 pool/main/libf/libffi/libffi8_3.4.6-1build1_arm64.deb a4d4607144bc599328a913d7312761fd8f4a650d67c7d5058f1f3667d771d37c
+libfontconfig1 2.15.0-1.1ubuntu2 pool/main/f/fontconfig/libfontconfig1_2.15.0-1.1ubuntu2_arm64.deb 4df2aefa7395140499033b339a96164925f1fd3039df52669b87acb6bec20f19
+libfreetype6 2.13.2+dfsg-1ubuntu0.2 pool/main/f/freetype/libfreetype6_2.13.2+dfsg-1ubuntu0.2_arm64.deb d334b74c57a7c7b7847c1851161ead832a66e4160cf8393bbd142bd3864ee75e
+libfribidi0 1.0.13-3build1 pool/main/f/fribidi/libfribidi0_1.0.13-3build1_arm64.deb 52d3d13602ec19e01932d653b53ea9fe43252ff39aa196b81f96b69006e4c3a2
+libgbm1 25.2.8-0ubuntu0.24.04.5 pool/main/m/mesa/libgbm1_25.2.8-0ubuntu0.24.04.5_arm64.deb 40e1967e56bcc69bcb0443bb0f4e0fae9991a272b566c78364c712dcd9be0a26
+libgcrypt20 1.10.3-2ubuntu0.2 pool/main/libg/libgcrypt20/libgcrypt20_1.10.3-2ubuntu0.2_arm64.deb ee18187ed456e97171adbbf116c9ddc303134e2dc4183d89dec44dcad75c80fe
+libglib2.0-0t64 2.80.0-6ubuntu3.10 pool/main/g/glib2.0/libglib2.0-0t64_2.80.0-6ubuntu3.10_arm64.deb 2bfe91a671013e938cdf228f87ea98123a93b328c0ab7654388c04a285e438b5
+libgpg-error0 1.47-3build2.1 pool/main/libg/libgpg-error/libgpg-error0_1.47-3build2.1_arm64.deb cb14ae76d098421ee58c0b6796ce836a9fd386fa4824894a029089062b485b09
+libgraphite2-3 1.3.14-2ubuntu0.24.04.1 pool/main/g/graphite2/libgraphite2-3_1.3.14-2ubuntu0.24.04.1_arm64.deb 52fbc13dfd5e756cda8e033d5f225e733e7b83e908e508703cedeb029bd02a9c
+libgudev-1.0-0 1:238-5ubuntu1 pool/main/libg/libgudev/libgudev-1.0-0_238-5ubuntu1_arm64.deb ce395eea11fdbd542597c35d10cb931e288243467e9d2e14654225cd8e80dac5
+libharfbuzz0b 8.3.0-2build2 pool/main/h/harfbuzz/libharfbuzz0b_8.3.0-2build2_arm64.deb f6917480f6e2df79563398f4fcfc25167fcaa512f35fe1f595a6e3fa7b78a46d
+libinput10 1.25.0-1ubuntu3.7 pool/main/libi/libinput/libinput10_1.25.0-1ubuntu3.7_arm64.deb c83589bfe0be2e7d219a77966f80aed9acbdda55e93478fa1a0f509b5292aaf8
+libjpeg-turbo8 2.1.5-2ubuntu2 pool/main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.5-2ubuntu2_arm64.deb 119ddd97c19d970c5e21b97cff353afef138b05f1a3bd9e2c01b814dd193adce
+liblz4-1 1.9.4-1build1.1 pool/main/l/lz4/liblz4-1_1.9.4-1build1.1_arm64.deb 65ab8cfe4aeb8205ef4f980500d2c8cb397cb49901ef12efad59f4ed7685cbe0
+liblzma5 5.6.1+really5.4.5-1ubuntu0.4 pool/main/x/xz-utils/liblzma5_5.6.1+really5.4.5-1ubuntu0.4_arm64.deb a1b42103a0fcf3264c3a124cf20ed89d593b8e27dfb6e05e71a0fe7504da827b
+libmd0 1.1.0-2build1.1 pool/main/libm/libmd/libmd0_1.1.0-2build1.1_arm64.deb c28583825f7191cdc8b6b71c6150e2cbfc29616d6570680e5284fabc19765ea5
+libmount1 2.39.3-9ubuntu6 pool/main/u/util-linux/libmount1_2.39.3-9ubuntu6_arm64.deb c25e54d256ad15e8b183165bf47021bc97f4604372b3264c63904d56955c9098
+libmtdev1t64 1.1.6-1.1build1 pool/main/m/mtdev/libmtdev1t64_1.1.6-1.1build1_arm64.deb 82822446ba3ca3afcfdafa7648b22686d058bacf1b0c7576668733b545d688d9
+libpam0g 1.5.3-5ubuntu5.7 pool/main/p/pam/libpam0g_1.5.3-5ubuntu5.7_arm64.deb 00c9618121e9b040748db3b1ad2e42c08898c567044a7f6ccde3627e3650588c
+libpango-1.0-0 1.52.1+ds-1build1 pool/main/p/pango1.0/libpango-1.0-0_1.52.1+ds-1build1_arm64.deb 4964bc4c61df425e41a32108e58a493cf311a8366a9cb2522e8ca07e30a81eb4
+libpangocairo-1.0-0 1.52.1+ds-1build1 pool/main/p/pango1.0/libpangocairo-1.0-0_1.52.1+ds-1build1_arm64.deb 702129315e19f1bbf04a03d8c68c740b147b4d04ab677207e4b725c5ea174478
+libpangoft2-1.0-0 1.52.1+ds-1build1 pool/main/p/pango1.0/libpangoft2-1.0-0_1.52.1+ds-1build1_arm64.deb 2fd4f45be306fbd8c9479a5180b496c9a98a33e5eee57d46e0e839a9cdb2b7c9
+libpcre2-8-0 10.42-4ubuntu2.2 pool/main/p/pcre2/libpcre2-8-0_10.42-4ubuntu2.2_arm64.deb 3209171ab2f528843351af0cb51fced4eab5b5f3456f3f2b025c40bec70bf7a0
+libpixman-1-0 0.42.2-1build1 pool/main/p/pixman/libpixman-1-0_0.42.2-1build1_arm64.deb 81065c180e30302950a1bd39428d335797126ef89dc2922f89216678720d4eca
+libpng16-16t64 1.6.43-5ubuntu0.7 pool/main/libp/libpng1.6/libpng16-16t64_1.6.43-5ubuntu0.7_arm64.deb 6e724abe81e94ff73d9b28b545a13329c0b7e4ea6fd8022ecbcd2b3492d0117d
+libselinux1 3.5-2ubuntu2.1 pool/main/libs/libselinux/libselinux1_3.5-2ubuntu2.1_arm64.deb 56630c4f009754e76808bf755072e634f8785a4dfbc8b1445213149e682f1502
+libsharpyuv0 1.3.2-0.4build3 pool/main/libw/libwebp/libsharpyuv0_1.3.2-0.4build3_arm64.deb 6c43a11b85602d88ab1886c9e703a9f1667e159f686ffd7ec510914771bce03f
+libsystemd0 255.4-1ubuntu8.19 pool/main/s/systemd/libsystemd0_255.4-1ubuntu8.19_arm64.deb e31335e465b7663df4f50c1b639bfff01a704ab2a030a25169be9ba2f05f4780
+libthai0 0.1.29-2build1 pool/main/libt/libthai/libthai0_0.1.29-2build1_arm64.deb c4c01317f90cec985253f360451df9cf3f45ef68cf409c8e21ab5d379ee1e883
+libudev1 255.4-1ubuntu8.19 pool/main/s/systemd/libudev1_255.4-1ubuntu8.19_arm64.deb 538a9a233ac8b6355d9c4fa103e4dc5d00da08a96c61a5705f16e8ca4ac02410
+libva2 2.20.0-2ubuntu0.2 pool/universe/libv/libva/libva2_2.20.0-2ubuntu0.2_arm64.deb 5b2d103a48eff750159de741c890ab6ebfe8eb59e8bc9ad5ee2331455ae7c76b
+libva-drm2 2.20.0-2ubuntu0.2 pool/universe/libv/libva/libva-drm2_2.20.0-2ubuntu0.2_arm64.deb b823bf0d4455c844bec97f6404b1248d0a2278682f227649eee4b9df09d1b276
+libwacom9 2.10.0-2 pool/main/libw/libwacom/libwacom9_2.10.0-2_arm64.deb b3f966d819a14690963357a1b9a46ce6da6540cb690783fae461d5d885fc3846
+libwayland-client0 1.22.0-2.1build1 pool/main/w/wayland/libwayland-client0_1.22.0-2.1build1_arm64.deb f1d258e71fd42820cbc7ddd0cae3ae0b928e27b46e0b63877caa6affbe653752
+libwayland-cursor0 1.22.0-2.1build1 pool/main/w/wayland/libwayland-cursor0_1.22.0-2.1build1_arm64.deb ee69ed1d5ff3c430cb09173809b73dfb044a9c3595e21ee1a31f67f9d5c07451
+libwayland-server0 1.22.0-2.1build1 pool/main/w/wayland/libwayland-server0_1.22.0-2.1build1_arm64.deb 2b6dec0d40070685f4ce346d20b064fc5e118a3149f30be88465251985b496ed
+libwebp7 1.3.2-0.4build3 pool/main/libw/libwebp/libwebp7_1.3.2-0.4build3_arm64.deb 528e8ceaeb592c368288a78255bb6eb257d94a4b0dec4187b594537cdfee96aa
+libx11-6 2:1.8.7-1ubuntu0.1 pool/main/libx/libx11/libx11-6_1.8.7-1ubuntu0.1_arm64.deb 57f0bee78ea23caa31520a565fb12fcbea1ee5ecfd4f2055f12dd0ac3698f439
+libxau6 1:1.0.9-1build6 pool/main/libx/libxau/libxau6_1.0.9-1build6_arm64.deb 348d0732ff9571f95d6ff18373a93e827bfe00474d792ef5e9071e6dd618605c
+libxcb1 1.15-1ubuntu2 pool/main/libx/libxcb/libxcb1_1.15-1ubuntu2_arm64.deb 5483e5d19bbfa28e961d951645944e7763e943262ac17e216b2870d83597f319
+libxcb-render0 1.15-1ubuntu2 pool/main/libx/libxcb/libxcb-render0_1.15-1ubuntu2_arm64.deb de6dafb552bab55a848b4017087eb0d9ce25fc0e1fd083a4fca5f71de9058934
+libxcb-shm0 1.15-1ubuntu2 pool/main/libx/libxcb/libxcb-shm0_1.15-1ubuntu2_arm64.deb 1d3f59159910a43ec798a0bf467ca2f78d1f9e1351ac04fb8d3db8469d4a516c
+libxdmcp6 1:1.1.3-0ubuntu6 pool/main/libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu6_arm64.deb 6b96dbbae4e515ac8f32d6dacfcb6afd1266118400a85ae7cb3f887895017f53
+libxext6 2:1.3.4-1build2 pool/main/libx/libxext/libxext6_1.3.4-1build2_arm64.deb 1140abacd8d23cb83cc63fb9aebb15a201e2dddbf5ca79fd999c0cbd181d0088
+libxkbcommon0 1.6.0-1build1 pool/main/libx/libxkbcommon/libxkbcommon0_1.6.0-1build1_arm64.deb 4ef68b9d56971a3119f40684f52a200be5c7c1bf8c5ef430a2d502e910bf8b61
+libxrender1 1:0.9.10-1.1ubuntu0.1 pool/main/libx/libxrender/libxrender1_0.9.10-1.1ubuntu0.1_arm64.deb f910031ed49174ab9a86adc7978226584d15cbe87eecc3afadfec9af2adaeec4
+libzstd1 1.5.5+dfsg2-2build1 pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1_arm64.deb 98568129024af1a71702d5a13f2e01c53afd5e2c3f71b2ee97fdd9a19cd97eda
+zlib1g 1:1.3.dfsg-3.1ubuntu2.3 pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_arm64.deb 84536bcf440cf0f988899b24b6c7df32cb9ff9f0dfa97d5e7efcc2dc088d15dc
+# PulseAudio (ARCH=arm64 user/pulse.sh) and the libraries it needs past those.
+pulseaudio 1:16.1+dfsg1-2ubuntu10.1 pool/universe/p/pulseaudio/pulseaudio_16.1+dfsg1-2ubuntu10.1_arm64.deb 6d4c212c43fdeb9f0e50012601c6babbcd1a957443e0b9629e241c4ea6864c75
+pulseaudio-utils 1:16.1+dfsg1-2ubuntu10.1 pool/universe/p/pulseaudio/pulseaudio-utils_16.1+dfsg1-2ubuntu10.1_arm64.deb 84e2bc869fb9ae499b0a96fe3689efff3b812f4bd6333222aeaf90901520ecee
+libpulse0 1:16.1+dfsg1-2ubuntu10.1 pool/main/p/pulseaudio/libpulse0_16.1+dfsg1-2ubuntu10.1_arm64.deb 863bf58ca712b687873c9f57bac2968555b0f1bcdeeb79265da4130d0102fea3
+libapparmor1 4.0.1really4.0.1-0ubuntu0.24.04.9 pool/main/a/apparmor/libapparmor1_4.0.1really4.0.1-0ubuntu0.24.04.9_arm64.deb 4af41833a547112a434bf5f9f83ca9607f8b1cd981197e5b2b14e5bf4c58b820
+libasyncns0 0.8-6build4 pool/main/liba/libasyncns/libasyncns0_0.8-6build4_arm64.deb acda11529a3bdc32961cec888060417d835be9626b00ab8f34607f7935cda11f
+libdbus-1-3 1.14.10-4ubuntu4 pool/main/d/dbus/libdbus-1-3_1.14.10-4ubuntu4_arm64.deb c269be28a2ed45d08f85ca2e7eb8a333f7ef5b01a052f4ad561e6834fe4c8964
+libflac12t64 1.4.3+ds-2.1ubuntu2 pool/main/f/flac/libflac12t64_1.4.3+ds-2.1ubuntu2_arm64.deb 9738c071c167b2baa8dd1a509d85076150108953a1429de839280f87b0b01b83
+libgomp1 14.2.0-4ubuntu2~24.04.1 pool/main/g/gcc-14/libgomp1_14.2.0-4ubuntu2~24.04.1_arm64.deb cd49d2e8834d41a6618f097b678980defeebc47271bc7c5aa8ea2c2f1a53b7a6
+libltdl7 2.4.7-7build1 pool/main/libt/libtool/libltdl7_2.4.7-7build1_arm64.deb 69f28804222d37670e19417cc21e54d5ec0ca3a149cbdbf0a5714d5e407e30d1
+libmp3lame0 3.100-6build1 pool/main/l/lame/libmp3lame0_3.100-6build1_arm64.deb a12e5e953294f424fba8a9fa0c47e081a0216150b277c4b02da1468d4b78507f
+libmpg123-0t64 1.32.5-1ubuntu1.1 pool/main/m/mpg123/libmpg123-0t64_1.32.5-1ubuntu1.1_arm64.deb 7f78498103c42cebe15f1283fb2dd98286069a59f29aca4de372bc98f70d06d2
+libogg0 1.3.5-3build1 pool/main/libo/libogg/libogg0_1.3.5-3build1_arm64.deb ed92eb736754ccdea645db7a12734961d2e686369f4fb4c070126b70462b02e1
+libopus0 1.4-1build1 pool/main/o/opus/libopus0_1.4-1build1_arm64.deb 9e0b07689ce79772e62f8d4d1849bde1b1fc5b041bef85b791b61d7e3fee0ff7
+liborc-0.4-0t64 1:0.4.38-1ubuntu0.1 pool/main/o/orc/liborc-0.4-0t64_0.4.38-1ubuntu0.1_arm64.deb fb8248d89d37a06145b8112aed200ffd2f4960d294d95ddc8471a0b43beafb3c
+libsndfile1 1.2.2-1ubuntu5 pool/main/libs/libsndfile/libsndfile1_1.2.2-1ubuntu5_arm64.deb 99917aec7c96b056ff237b752c708fd922e3f15beeb3f99a0203c97943d04bb4
+libsoxr0 0.1.3-4build3 pool/universe/libs/libsoxr/libsoxr0_0.1.3-4build3_arm64.deb 46efb96163ac0dd618f30242c78f4a2900b970a9ed0aac2b5bbd9970102b5aa4
+libspeexdsp1 1.2.1-1ubuntu3 pool/main/s/speexdsp/libspeexdsp1_1.2.1-1ubuntu3_arm64.deb 8b88a84272b56722272c695a4c61e441a59e23055278d621a02ddf0141e05461
+libtdb1 1.4.10-1build1 pool/main/t/tdb/libtdb1_1.4.10-1build1_arm64.deb 354a4072b64674dc81cd7ddc90380feef9ea0035d4a610c0ef98ea3500033fc3
+libvorbis0a 1.3.7-1build3 pool/main/libv/libvorbis/libvorbis0a_1.3.7-1build3_arm64.deb e21bd74f3bf593b4697f77c6b52bfbd34cb5dfc5ed5f115545d31e43599c1ef8
+libvorbisenc2 1.3.7-1build3 pool/main/libv/libvorbis/libvorbisenc2_1.3.7-1build3_arm64.deb a6ab660d303d44fbf040c07816a7072a40240d1639c37f6246624dba8d28407a
+libwrap0 7.6.q-33 pool/main/t/tcp-wrappers/libwrap0_7.6.q-33_arm64.deb cb7aec6dd9e6e26df584d2e33f3c00b2d9c17430251f41bdf2a2878098b70db6
+libx11-xcb1 2:1.8.7-1ubuntu0.1 pool/main/libx/libx11/libx11-xcb1_1.8.7-1ubuntu0.1_arm64.deb 07eda00a142945e2da4e8e122323ec44c295588398657d1e26f9a1ee2817f5d9
+# GTK 3 and the rest Firefox needs (ARCH=arm64 user/firefox.sh) past those.
+libasound2t64 1.2.11-1build2 pool/main/a/alsa-lib/libasound2t64_1.2.11-1build2_arm64.deb 793a0961cad1540bdc6217f14b544eb1b27eda952675f4d7d150f547f0c196d7
+libatk1.0-0t64 2.52.0-1build1 pool/main/a/at-spi2-core/libatk1.0-0t64_2.52.0-1build1_arm64.deb 8939633b3912c6476f3f501c2e8aa0fcc681dbd343b0a8138bf0ed5af8e9a77a
+libatk-bridge2.0-0t64 2.52.0-1build1 pool/main/a/at-spi2-core/libatk-bridge2.0-0t64_2.52.0-1build1_arm64.deb 7a2ce532caa857c4d7d8bced0a8143d1c7cf8a3093f8da926e025252ef70117f
+libatspi2.0-0t64 2.52.0-1build1 pool/main/a/at-spi2-core/libatspi2.0-0t64_2.52.0-1build1_arm64.deb c65f137507a665c969f9d158c8f63188b308037e66b48bca85ea2e7cf31bb84e
+libcairo-gobject2 1.18.0-3build1 pool/main/c/cairo/libcairo-gobject2_1.18.0-3build1_arm64.deb 413153d7898f726cd993a4e0f2f80d412ac42c8d717d49041d71342cc1d581cb
+libdeflate0 1.19-1build1.1 pool/main/libd/libdeflate/libdeflate0_1.19-1build1.1_arm64.deb d44e59929098dd04ad94bbc8d581696847a2b4e0e5fae90c025c49ca8ed03cae
+libepoxy0 1.5.10-1build1 pool/main/libe/libepoxy/libepoxy0_1.5.10-1build1_arm64.deb 103381283fcdbb4af06c155568c1e945f0a647d75f2522e0c2418ebb70b855ba
+libgdk-pixbuf-2.0-0 2.42.10+dfsg-3ubuntu3.3 pool/main/g/gdk-pixbuf/libgdk-pixbuf-2.0-0_2.42.10+dfsg-3ubuntu3.3_arm64.deb c6ccee122fe76846e04e0dbb9789bee63e1f3a9ab3dc1c383ff2087f941fdf90
+libgtk-3-0t64 3.24.41-4ubuntu1.3 pool/main/g/gtk+3.0/libgtk-3-0t64_3.24.41-4ubuntu1.3_arm64.deb a6ce0b0e2a6553aa18e12cc4136b1e1bb5a85b9bd2bc04de3338369791af68c7
+libicu74 74.2-1ubuntu3 pool/main/i/icu/libicu74_74.2-1ubuntu3_arm64.deb 041df33ab32c57287a62ba141890a82512bf092854be455259c8034ab7ae9fbc
+libjbig0 2.1-6.1ubuntu2 pool/main/j/jbigkit/libjbig0_2.1-6.1ubuntu2_arm64.deb cf9e3ba2e2b6baae84f84a080c30e2eb97248bcc0212350f793d19a73e844e97
+liblerc4 4.0.0+ds-4ubuntu2 pool/main/l/lerc/liblerc4_4.0.0+ds-4ubuntu2_arm64.deb 465b42ee07a203d3f2c009535fbe464233460d1b99f5059da33400cbe03ca896
+libstdc++6 14.2.0-4ubuntu2~24.04.1 pool/main/g/gcc-14/libstdc++6_14.2.0-4ubuntu2~24.04.1_arm64.deb f84a05ac45a6884109b6527e911081a38263b89e042fc94a338cf975f61a330c
+libtiff6 4.5.1+git230720-4ubuntu2 pool/main/t/tiff/libtiff6_4.5.1+git230720-4ubuntu2_arm64.deb 05c90fe2f62a893f5b2a73274c8ee85d92671033d5cdf7d154351c486e02252b
+libwayland-egl1 1.22.0-2.1build1 pool/main/w/wayland/libwayland-egl1_1.22.0-2.1build1_arm64.deb 50e4ac8e2714b9eb84a47b8fe84d51a806104ec998530c61de349ec5b659ff43
+libwebpdemux2 1.3.2-0.4build3 pool/main/libw/libwebp/libwebpdemux2_1.3.2-0.4build3_arm64.deb 234d050c6710e104ce91cf4f6dead4d61cee0c03af2e494d50af0a2f05908333
+libwebpmux3 1.3.2-0.4build3 pool/main/libw/libwebp/libwebpmux3_1.3.2-0.4build3_arm64.deb 9bbb0b872fc59f84609b1a0cba524b13b401689c1ceaa93fb3edb47eb1d0439e
+libxcomposite1 1:0.4.5-1build3 pool/main/libx/libxcomposite/libxcomposite1_0.4.5-1build3_arm64.deb 94f0d6d602d00e9ac53d307509897672f1132c875e2576a06fd9f3dcd00dd81e
+libxcursor1 1:1.2.1-1build1 pool/main/libx/libxcursor/libxcursor1_1.2.1-1build1_arm64.deb c059273cab51ca26f4776ce169dbfa8d4a442ea15fd1e478b0683156eb430e6b
+libxdamage1 1:1.1.6-1build1 pool/main/libx/libxdamage/libxdamage1_1.1.6-1build1_arm64.deb 6f54865fd13492e6bd9045e18c48270cd6c422c447c5531a17358a26748e5d50
+libxfixes3 1:6.0.0-2build1 pool/main/libx/libxfixes/libxfixes3_6.0.0-2build1_arm64.deb 884fc6560c5a8bc91fb6b7d067f557d8088ccee86ad1974b6a57085ac121e8de
+libxi6 2:1.8.1-1ubuntu0.1 pool/main/libx/libxi/libxi6_1.8.1-1ubuntu0.1_arm64.deb 0ee6dd06dab78055caf0d8d1dab1ada11ef1eb372a49e8cd0c6d99db172a4815
+libxinerama1 2:1.1.4-3build1 pool/main/libx/libxinerama/libxinerama1_1.1.4-3build1_arm64.deb d93a71ccaced2ccac4efb25c23238ceee7b4fc352118f105a1265be7b55c638b
+libxml2 2.9.14+dfsg-1.3ubuntu3.10 pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3.10_arm64.deb a80d5bb7f41abae8cf3bd822672f732bd91eef8f2fabdadec3beab02acd1ca01
+libxrandr2 2:1.5.2-2build1 pool/main/libx/libxrandr/libxrandr2_1.5.2-2build1_arm64.deb 7470632764f1fde987e760850c2be58973e265f41b2bb8015c415d247898d2c4

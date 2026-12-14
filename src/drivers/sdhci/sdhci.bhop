@@ -1,0 +1,310 @@
+// SD cards on an SD Host Controller (the SDHCI standard, version 3): a
+// Raspberry Pi 4's EMMC2, its card slot, and its EMMC, the Wi-Fi's on a
+// real Pi and the card's on QEMU's raspi4b. Read and written by the
+// controller's own DMA (ADMA2, 32-bit) where its capabilities say it has
+// it, as the EMMC2 has, through a bounce buffer for memory above what it
+// reaches; else a word at a time through its data port. Polled (no
+// interrupts yet), sectors of 512 bytes.
+//
+// The registers are only ever touched 32 bits at a time, as the BCM2835's
+// controller needs and Linux does for these: the 16-bit transfer mode
+// goes out with the command, in one write.
+
+import "kernel/clock";
+import "kernel/mm";
+
+const DIRECT: usize = 0xFFFF800000000000;  // kernel/mm's direct map: devices too, on a Pi
+
+let BLOCKS: usize = 0x04;               // the block's size, and above it their count
+let ARGUMENT: usize = 0x08;
+let COMMAND: usize = 0x0C;              // the transfer mode, and above it the command
+let RESPONSE: usize = 0x10;             // four words
+let DATA: usize = 0x20;
+let STATE: usize = 0x24;
+let CONTROL: usize = 0x28;              // host control 1, and above it the power
+let CLOCK: usize = 0x2C;                // the clock, the data timeout above it, the resets above that
+let STATUS: usize = 0x30;               // the normal interrupts, and above them the errors
+let STATUS_ON: usize = 0x34;
+let SIGNAL_ON: usize = 0x38;
+let CAPABILITIES: usize = 0x40;
+let ADMA_ADDRESS: usize = 0x58;         // the descriptor table's
+
+let HAS_ADMA2: u32 = 0x80000;           // in the capabilities
+let SELECT_ADMA2: u32 = 0x10;           // host control 1's DMA select: ADMA2, 32-bit addresses
+let DMA: u32 = 0x01;                    // the transfer mode's: by DMA
+let MOST: usize = 256;                  // blocks in one transfer
+let PIECE: usize = 0x8000;              // bytes one descriptor moves, at most
+
+// STATUS's bits.
+let DONE: u32 = 1;                      // the command
+let XFER_DONE: u32 = 2;
+let WRITE_READY: u32 = 0x10;
+let READ_READY: u32 = 0x20;
+let ERROR: u32 = 0x8000;
+
+// The command register's: the response's kind, its checks, and data.
+let R_NONE: u32 = 0;
+let R_136: u32 = 0x09;                  // R2: 136 bits, its CRC checked
+let R_48: u32 = 0x1A;                   // R1, R6, R7: CRC and index checked
+let R_48_PLAIN: u32 = 0x02;             // R3: neither
+let R_BUSY: u32 = 0x1B;                 // R1b: and the card busy after it
+let WITH_DATA: u32 = 0x20;
+
+// The transfer mode's bits.
+let COUNTED: u32 = 0x02;                // the block count register counts
+let AUTO_STOP: u32 = 0x04;              // CMD12 after the last block
+let READ: u32 = 0x10;
+let MULTIPLE: u32 = 0x20;
+
+let MAX: usize = 2;
+var regs: [2]usize;
+var count_: usize;
+var size: [2]u64;                       // sectors
+var high: [2]bool;                      // SDHC and SDXC: addressed by block, not byte
+var rca: [2]u32;
+var response: [4]u32;
+var adma: [2]bool;
+var table: usize;                       // physical: the descriptors, then the bounce buffer
+var bounce: usize;
+
+fn rd(u: usize, r: usize) u32 { unsafe { return volatile_load(int_to_ptr[u32](regs[u] + r)); } }
+fn wr(u: usize, r: usize, v: u32) { unsafe { volatile_store(int_to_ptr[u32](regs[u] + r), v); } }
+
+// Waits up to ms for (rd(u, r) & mask) to be want: whether it came.
+fn wait(u: usize, r: usize, mask: u32, want: u32, ms: u64) bool {
+    let until = clock.ns() + ms * 1000000;
+    while ((rd(u, r) & mask) != want) {
+        if (clock.ns() > until) { return false; }
+    }
+    return true;
+}
+
+// Resets the controller's command and data lines (bits 1 and 2) or all of
+// it (bit 0).
+fn reset(u: usize, lines: u32) bool {
+    wr(u, CLOCK, (rd(u, CLOCK) & 0x00FFFFFF) | (lines << 24));
+    return wait(u, CLOCK, lines << 24, 0, 100);
+}
+
+// A failed command or transfer: the error bits cleared and the lines reset.
+fn failed(u: usize) bool {
+    wr(u, STATUS, 0xFFFF0000 | ERROR);
+    _ = reset(u, 6);
+    return false;
+}
+
+// Command index with arg, its response's kind and (with data) its transfer
+// mode: whether the card answered, its answer in response.
+fn command(u: usize, index: u32, arg: u32, kind: u32, mode: u32) bool {
+    let busy = if ((kind & WITH_DATA) != 0 || (kind & 3) == 3) (3 as u32) else 1;
+    if (!wait(u, STATE, busy, 0, 500)) {
+        _ = reset(u, 6);
+        return false;
+    }
+    wr(u, STATUS, 0xFFFFFFFF);
+    wr(u, ARGUMENT, arg);
+    wr(u, COMMAND, (((index << 8) | kind) << 16) | mode);
+    if (!wait(u, STATUS, DONE | ERROR, DONE, 1000) || (rd(u, STATUS) & ERROR) != 0) { return failed(u); }
+    wr(u, STATUS, DONE);
+    unsafe { for (k in (0 as usize)..4) { response[k] = rd(u, RESPONSE + 4 * k); } }
+    if ((kind & 3) == 3) {
+        if (!wait(u, STATUS, XFER_DONE | ERROR, XFER_DONE, 1000)) { return failed(u); }
+        wr(u, STATUS, XFER_DONE);
+    }
+    return true;
+}
+
+// An application command: CMD55 first.
+fn app_command(u: usize, index: u32, arg: u32, kind: u32) bool {
+    return command(u, 55, unsafe { rca[u] } << 16, R_48, 0) && command(u, index, arg, kind, 0);
+}
+
+// The SD clock at hz at most, from the base clock in the capabilities (in
+// MHz; 100 if they don't say).
+fn set_clock(u: usize, hz: u32) bool {
+    var base = (((rd(u, CAPABILITIES) >> 8) & 0xFF) * 1000000) as u32;
+    if (base == 0) { base = 100000000; }
+    var div: u32 = 0;                                       // base / (2 * div); 0: base itself
+    if (base > hz) {
+        div = (base + 2 * hz - 1) / (2 * hz);
+        if (div > 0x3FF) { div = 0x3FF; }
+    }
+    let keep = rd(u, CLOCK) & 0x00FF0000;                   // the timeout
+    wr(u, CLOCK, keep);                                     // the clock off
+    wr(u, CLOCK, keep | ((div & 0xFF) << 8) | (((div >> 8) & 3) << 6) | 1);
+    if (!wait(u, CLOCK, 2, 2, 100)) { return false; }       // stable
+    wr(u, CLOCK, (rd(u, CLOCK) & 0x00FFFFFF) | 4);         // and out to the card
+    return true;
+}
+
+// Bits first to first + n - 1 (n at most 32) of the 120 bits of an R2
+// answer: a CSD's bit b is its bit b - 8.
+fn bits(first: usize, n: usize) u64 {
+    var v: u64 = 0;
+    for (k in (0 as usize)..n) {
+        let b = first + k;
+        let word = unsafe { response[b / 32] };
+        v |= (((word >> (b % 32) as u32) & 1) as u64) << k as u64;
+    }
+    return v;
+}
+
+// The card on the controller at physical address at, made ready: whether
+// there is one.
+fn start(u: usize, at: usize) bool {
+    unsafe { regs[u] = DIRECT + at; }
+    if (!reset(u, 1)) { return false; }
+    if ((rd(u, STATE) & 0x10000) == 0) { return false; }    // no card
+    wr(u, CONTROL, (rd(u, CONTROL) & 0xFFFF00FF) | (0x0F << 8));   // 3.3 V, on
+    wr(u, STATUS_ON, 0xFFFFFFFF);
+    wr(u, SIGNAL_ON, 0);
+    wr(u, CLOCK, (rd(u, CLOCK) & 0x0000FFFF) | (0x0E << 16));       // the longest data timeout
+    if (!set_clock(u, 400000)) { return false; }
+    clock.delay_us(1000);
+    unsafe { rca[u] = 0; }
+    _ = command(u, 0, 0, R_NONE, 0);                        // GO_IDLE_STATE
+    let v2 = command(u, 8, 0x1AA, R_48, 0) && (unsafe { response[0] } & 0xFFF) == 0x1AA;   // SEND_IF_COND
+    let until = clock.ns() + 1000000000;
+    var ready = false;
+    while (!ready && clock.ns() < until) {                  // SD_SEND_OP_COND until it isn't busy
+        if (!app_command(u, 41, if (v2) (0x40FF8000 as u32) else 0x00FF8000, R_48_PLAIN)) { return false; }
+        ready = (unsafe { response[0] } & 0x80000000) != 0;
+        if (!ready) { clock.delay_us(10000); }
+    }
+    if (!ready) { return false; }
+    unsafe { high[u] = (response[0] & 0x40000000) != 0; }
+    if (!command(u, 2, 0, R_136, 0)) { return false; }    // ALL_SEND_CID
+    if (!command(u, 3, 0, R_48, 0)) { return false; }     // SEND_RELATIVE_ADDR
+    unsafe { rca[u] = response[0] >> 16; }
+    if (!command(u, 9, unsafe { rca[u] } << 16, R_136, 0)) { return false; }   // SEND_CSD
+    var sectors: u64 = 0;
+    if (bits(118, 2) == 1) {                                // CSD 2.0: C_SIZE, units of 512 KiB
+        sectors = (bits(40, 22) + 1) * 1024;
+    } else {                                                // 1.0: C_SIZE, C_SIZE_MULT, READ_BL_LEN
+        let blocks = (bits(54, 12) + 1) << (bits(39, 3) + 2);
+        sectors = (blocks << bits(72, 4)) / 512;
+    }
+    if (!command(u, 7, unsafe { rca[u] } << 16, R_BUSY, 0)) { return false; }   // SELECT_CARD
+    if (!unsafe { high[u] } && !command(u, 16, 512, R_48, 0)) { return false; }   // SET_BLOCKLEN
+    if (app_command(u, 6, 2, R_48)) {                       // SET_BUS_WIDTH: 4 bits
+        wr(u, CONTROL, rd(u, CONTROL) | 2);
+    }
+    if (!set_clock(u, 25000000)) { return false; }
+    unsafe {
+        size[u] = sectors;
+        adma[u] = (rd(u, CAPABILITIES) & HAS_ADMA2) != 0 && dma_memory();
+        if (adma[u]) { wr(u, CONTROL, (rd(u, CONTROL) & ~(0x18 as u32)) | SELECT_ADMA2); }
+    }
+    return sectors > 0;
+}
+
+// A page for the descriptors and a transfer's worth of bounce buffer,
+// below DMA32_END (the EMMC2 reaches 1 GiB on the first Pi 4s, 3 on the
+// later): whether there is one.
+fn dma_memory() bool {
+    unsafe {
+        if (table != 0) { return true; }
+        var order: usize = 0;
+        while ((mm.PAGE << order) < mm.PAGE + 512 * MOST) { order += 1; }
+        let at = mm.alloc_dma32(order);
+        if (at == 0) { return false; }
+        table = at;
+        bounce = at + mm.PAGE;
+        return true;
+    }
+}
+
+// Finds the cards, on the Pi 4's EMMC2 and EMMC, in that order: how many.
+pub fn init() usize {
+    if (unsafe { count_ } != 0) { return unsafe { count_ }; }
+    for (at in [2]usize{ 0xFE340000, 0xFE300000 }) {
+        let u = unsafe { count_ };
+        if (u < MAX && start(u, at)) { unsafe { count_ = u + 1; } }
+    }
+    return unsafe { count_ };
+}
+
+pub fn count() usize { return unsafe { count_ }; }
+pub fn sectors(u: usize) u64 { return unsafe { size[u] }; }
+pub fn dma(u: usize) bool { return unsafe { adma[u] }; }
+
+// n blocks from block b of card u, to or from physical memory at pa:
+// whether it worked.
+pub fn io(u: usize, b: u64, n: usize, pa: usize, write: bool) bool {
+    var done: usize = 0;
+    while (done < n) {
+        let c = if (n - done > MOST) MOST else n - done;
+        if (!transfer(u, b + done as u64, c, pa + 512 * done, write)) { return false; }
+        done += c;
+    }
+    return true;
+}
+
+fn transfer(u: usize, b: u64, n: usize, pa: usize, write: bool) bool {
+    if (u >= unsafe { count_ } || b + n as u64 > unsafe { size[u] }) { return false; }
+    wr(u, BLOCKS, ((n as u32) << 16) | 512);
+    let arg = if (unsafe { high[u] }) b as u32 else (b * 512) as u32;
+    let many = n > 1;
+    let index: u32 = if (write) (if (many) (25 as u32) else 24) else (if (many) (18 as u32) else 17);
+    var mode: u32 = if (many) COUNTED | AUTO_STOP | MULTIPLE else 0;
+    if (!write) { mode |= READ; }
+    if (unsafe { adma[u] }) { return by_dma(u, index, arg, mode, n * 512, pa, write); }
+    if (!command(u, index, arg, R_48 | WITH_DATA, mode)) { return false; }
+    let ready = if (write) WRITE_READY else READ_READY;
+    for (k in (0 as usize)..n) {
+        if (!wait(u, STATUS, ready | ERROR, ready, 1000)) { return failed(u); }
+        wr(u, STATUS, ready);
+        let at = DIRECT + pa + 512 * k;
+        unsafe {
+            for (w in (0 as usize)..128) {
+                if (write) {
+                    wr(u, DATA, *int_to_ptr[u32](at + 4 * w));
+                } else {
+                    *int_to_ptr[u32](at + 4 * w) = rd(u, DATA);
+                }
+            }
+        }
+    }
+    if (!wait(u, STATUS, XFER_DONE | ERROR, XFER_DONE, 2000)) { return failed(u); }
+    wr(u, STATUS, XFER_DONE);
+    return true;
+}
+
+// The same by ADMA2: a descriptor for each PIECE of the len bytes at pa,
+// or of the bounce buffer, which the data goes through if the controller
+// can't reach pa.
+fn by_dma(u: usize, index: u32, arg: u32, mode: u32, len: usize, pa: usize, write: bool) bool {
+    let through = pa + len > mm.DMA32_END;
+    let at = if (through) unsafe { bounce } else pa;
+    if (through && write) { copy(at, pa, len); }
+    var k: usize = 0;
+    while (k * PIECE < len) {
+        let piece = if (len - k * PIECE > PIECE) PIECE else len - k * PIECE;
+        let last = (k + 1) * PIECE >= len;
+        let d = DIRECT + unsafe { table } + 8 * k;
+        unsafe {                                            // valid, transfer, and the end at the last
+            *int_to_ptr[u32](d) = (0x21 | (if (last) (2 as u32) else 0)) | ((piece as u32) << 16);
+            *int_to_ptr[u32](d + 4) = (at + k * PIECE) as u32;
+        }
+        k += 1;
+    }
+    mm.dma_sync(unsafe { table }, 8 * k);
+    mm.dma_sync(at, len);
+    wr(u, ADMA_ADDRESS, unsafe { table } as u32);
+    wr(u, ADMA_ADDRESS + 4, 0);
+    if (!command(u, index, arg, R_48 | WITH_DATA, mode | DMA)) { return false; }
+    if (!wait(u, STATUS, XFER_DONE | ERROR, XFER_DONE, 5000)) { return failed(u); }
+    wr(u, STATUS, XFER_DONE | 8);                          // and the DMA interrupt, if it came
+    if (!write) {
+        mm.dma_sync(at, len);
+        if (through) { copy(pa, at, len); }
+    }
+    return true;
+}
+
+// len bytes (a multiple of 8) from physical from to physical to.
+fn copy(to: usize, from: usize, len: usize) {
+    unsafe {
+        for (k in 0..(len / 8)) { *int_to_ptr[u64](DIRECT + to + 8 * k) = *int_to_ptr[u64](DIRECT + from + 8 * k); }
+    }
+}

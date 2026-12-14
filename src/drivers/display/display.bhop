@@ -1,0 +1,19 @@
+// The display the kernel's DRM device and splash screen show: a mode
+// (width x height at 32 bits a pixel, 0x00RRGGBB) showing video memory from
+// an offset with a pitch, so that a page flip is a new offset. Each
+// architecture's file has the one it has: display_x86_64.bhop the Bochs
+// display (QEMU's -vga std), display_aarch64.bhop a Raspberry Pi's
+// framebuffer from its firmware.
+//
+//   init() bool               finds it: whether there is one (again: the same)
+//   present() bool
+//   memory() usize            its video memory: physical
+//   memory_size() usize
+//   mapped() usize            the kernel's address of it
+//   mode() (usize, usize)     what shows: width and height, 0 if nothing
+//   set_mode(w, h, offset, pitch)
+//   set_base(offset, pitch)   another buffer, the same mode
+//   off()
+
+// The bytes of a pixel.
+pub let PIXEL: usize = 4;
