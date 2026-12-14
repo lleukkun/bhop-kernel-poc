@@ -5,14 +5,17 @@
 #   runtime in itself and unpacks them into $XDG_CACHE_HOME (or
 #   ~/.cache) the first time;
 # - what bhopc links with, `cc` (this machine's gcc driver), and what gcc
-#   runs and reads for that: collect2 and its LTO plugin, ld (binutils', with its libraries
-#   in lib/ and found through its RPATH), the C runtime's start files,
-#   libgcc, and glibc's files for linking (libc_nonshared.a, and libc.so
-#   and libm.so, linker scripts that name where the libraries are on the
-#   OS). The tree is laid out as gcc's is under /usr here, so that gcc,
-#   which finds its parts relative to itself, finds them on the disk. No
-#   cc1 or as: bhopc writes object files itself, and gcc only links;
-# - src/: this project's BunnyHopper sources (git's copy), and hello.bhop.
+#   runs and reads for that: collect2 and its LTO plugin, ld (binutils',
+#   with its libraries in lib/ and found through its RPATH), the C
+#   runtime's start files, libgcc, and glibc's files for linking
+#   (libc_nonshared.a, and libc.so and libm.so, linker scripts that name
+#   where the libraries are on the OS). The tree is laid out as gcc's is
+#   under /usr here, so that gcc, which finds its parts relative to
+#   itself, finds them on the disk;
+# - what else the kernel's build.sh runs: cc1, gcc's C compiler (and its
+#   own headers), for shims.c, as for the .S files, and objcopy;
+# - src/: this project's sources (git's copy) that build the kernel and
+#   the BunnyHopper programs, and hello.bhop.
 # The programs bhopc builds link to the boot tree's glibc (build.sh copies
 # it from this machine, like these).
 #
@@ -20,6 +23,7 @@
 #   mount -t ext2 -o ro /dev/hdb /opt/toolchain
 #   cd /tmp && bhopc build /opt/toolchain/hello.bhop -o hello && ./hello
 #   cd /opt/toolchain/src && bhopc build -o /tmp/wlbunny wlbunny.bhop
+#   cp -r /opt/toolchain/src /tmp/src && cd /tmp/src && KERNEL=os ash ./build.sh
 # /etc/zsh/zshrc puts /opt/toolchain/bin on PATH, and /bin/desktop mounts
 # hdb there when it holds the toolchain (os-desktop.sh gives it as DISK2).
 set -eu
@@ -39,19 +43,27 @@ cp "$(cc -print-prog-name=collect2)" "$tree/libexec/gcc/$triple/$ver/collect2"
 # it reads LTO objects only, which bhopc does not write.
 cp "$(cc -print-prog-name=liblto_plugin.so)" "$tree/libexec/gcc/$triple/$ver/"
 cp "$(readlink -f "$(command -v ld.bfd)")" "$tree/bin/ld"
-# ld's libraries, beside the tree's other ones, found by its RPATH (an
-# RPATH, not a RUNPATH, so that it serves libbfd's own libraries too).
-ldd "$tree/bin/ld" | awk '/=> \// { print $3 }' | while read -r path; do
-    case "$(basename "$path")" in libc.so.6|libm.so.6) continue ;; esac
-    cp -L "$path" "$tree/lib/"
-done
-patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$tree/bin/ld"
+cp "$(readlink -f "$(command -v as)")" "$tree/bin/as"
+cp "$(readlink -f "$(command -v objcopy)")" "$tree/bin/objcopy"
+cp "$(cc -print-prog-name=cc1)" "$tree/libexec/gcc/$triple/$ver/cc1"
+# Their libraries, in lib/, found by an RPATH (an RPATH, not a RUNPATH, so
+# that it serves libbfd's own libraries too). glibc's are the boot tree's.
+uses() {
+    ldd "$1" | awk '/=> \// { print $3 }' | while read -r path; do
+        case "$(basename "$path")" in libc.so.6|libm.so.6) continue ;; esac
+        cp -L "$path" "$tree/lib/"
+    done
+    patchelf --force-rpath --set-rpath "$2" "$1"
+}
+for p in ld as objcopy; do uses "$tree/bin/$p" '$ORIGIN/../lib'; done
+uses "$tree/libexec/gcc/$triple/$ver/cc1" '$ORIGIN/../../../../lib'
 
 # gcc's own files: the start and end files around a program, and libgcc.
 gccdir=$(dirname "$(cc -print-libgcc-file-name)")
 for f in crtbegin.o crtbeginS.o crtend.o crtendS.o libgcc.a libgcc_eh.a libgcc_s.so; do
     cp "$gccdir/$f" "$tree/lib/gcc/$triple/$ver/"
 done
+cp -r "$gccdir/include" "$tree/lib/gcc/$triple/$ver/"      # stddef.h, stdint.h and the like
 # glibc's: the start files, and the libraries to link against. libatomic
 # and libgcc_s are copied whole (bhopc's programs link -latomic); libc and
 # libm are linker scripts naming the boot tree's copies.
@@ -72,10 +84,13 @@ OUTPUT_FORMAT(elf64-x86-64)
 GROUP ( /lib/$triple/libm.so.6  AS_NEEDED ( /opt/toolchain/lib/$triple/libmvec.so.1 ) )
 EOF
 
-# This project's BunnyHopper sources, as they are in git, to build on the
-# OS: the kernel (os.bhop and its modules), the shell, the demos.
+# This project's sources, as they are in git (and what isn't in it yet,
+# but not what git ignores), to build on the OS: the kernel (build.sh,
+# os.bhop and its modules, arch/x86, the logo and tools/png2bgra.bhop),
+# the shell, the demos.
 mkdir -p "$tree/src"
-git -C .. ls-files -z --cached --others --exclude-standard '*.bhop' 'pkg/*' | (cd .. && xargs -0 cp --parents -t "user/$tree/src")
+git -C .. ls-files -z --cached --others --exclude-standard '*.bhop' 'pkg/*' 'arch/*' build.sh assets/oslogo.png |
+    (cd .. && xargs -0 cp --parents -t "user/$tree/src")
 # A first program, to try.
 cat > "$tree/hello.bhop" <<'EOF'
 import "std/io";

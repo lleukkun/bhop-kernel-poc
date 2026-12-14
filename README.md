@@ -578,24 +578,32 @@ before it reaches the card: the card's queue stays full.)
 
 ### bhopc on the OS
 
-`user/toolchain.sh` makes `build/toolchain.img`: `bhopc` itself, the
-`gcc` driver, `collect2` and `ld` it links with (and the libraries they
-need, found through their `RPATH`), the C start files and static
-libraries a program links against, and the kernel's own sources in
-`src/`. Mounted at `/opt/toolchain` (`os-desktop.sh` gives it as hdb,
-and zsh has `/opt/toolchain/bin` on its path), it builds BunnyHopper
-programs on the OS:
+`user/toolchain.sh` makes `build/toolchain.img` (65 MiB): `bhopc`
+itself, the `gcc` driver, `collect2` and `ld` it links with, `cc1` (gcc's
+C compiler), `as` and `objcopy` (and the libraries they need, found
+through their `RPATH`), the C start files and static libraries a program
+links against, and this project's sources in `src/`. Mounted at
+`/opt/toolchain` (`os-desktop.sh` gives it as hdb, and zsh has
+`/opt/toolchain/bin` on its path), it builds BunnyHopper programs on the
+OS, and the OS itself:
 
 ```
 DISK=build/toolchain.img INIT=/bin/zsh ./os-run.sh
 /# mount -t ext2 -o ro /dev/hda /opt/toolchain
 /# cd /tmp && bhopc build /opt/toolchain/hello.bhop -o hello && ./hello
 hello from BunnyHopper, built on BunnyHopper OS
+/# cp -r /opt/toolchain/src /tmp/src && cd /tmp/src && KERNEL=os ash ./build.sh
+built build/os.bin
 ```
 
-`hello` builds in a tenth of a second; `bsh` too, and the kernel's
-`os.bhop` compiles in 1.5 s, to the same machine code as on the host.
-`tests/os-toolchain-test.sh` checks those.
+(`ash`, since `/bin/sh` is `bsh`.) `hello` builds in a tenth of a
+second, and the whole kernel in 2 s: `os.bhop` with `bhopc`, `shims.c`
+with `cc1`, the `.S` files with `as`, the splash screen's logo with
+`tools/png2bgra.bhop` (built first), then `ld` and `objcopy`.
+`tests/os-toolchain-test.sh` builds the kernel on the OS and on the host,
+in the same place with the same `bhopc`, checks that the two `os.bin`
+are the same byte for byte, and boots the one built on the OS
+(`OSBIN=FILE ./os-run.sh` boots another kernel than `build/os.bin`).
 
 `/proc/tasks` lists every thread: its pid and process, whether it runs
 or waits (and on what), its last system call and its name (`prctl

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Boots the OS kernel (build/os.bin) with the file tree in build/root
+# Boots the OS kernel (build/os.bin, or OSBIN=FILE) with the file tree in build/root
 # (user/build.sh) as modules, each with its path in the tree after its name,
 # and the console on stdio. KEYMAP=fi picks the PS/2 keyboard's keymap (us
 # by default); INIT=/bin/zsh starts zsh instead of /bin/sh (bsh); DISK=FILE
@@ -55,5 +55,5 @@ if [ "${NIC:-e1000e}" = none ]; then
 else
     set -- -nic "user,model=${NIC:-e1000e}${HOSTFWD:+,hostfwd=$HOSTFWD}" "$@"
 fi
-exec qemu-system-x86_64 -accel "${ACCEL:-kvm}" -accel tcg -cpu max -m "${MEM:-512}" -kernel build/os.bin -initrd "$mods" \
+exec qemu-system-x86_64 -accel "${ACCEL:-kvm}" -accel tcg -cpu max -m "${MEM:-512}" -kernel "${OSBIN:-build/os.bin}" -initrd "$mods" \
     -serial stdio -display none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 "$@"
