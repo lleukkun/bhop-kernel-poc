@@ -1,5 +1,6 @@
-// Loads ELF64 x86-64 programs, and builds the stack a Linux program starts
-// with: argc, argv, envp and the auxiliary vector.
+// Loads ELF64 programs for this machine (MACHINE: elf_x86_64.bhop or
+// elf_aarch64.bhop), and builds the stack a Linux program starts with:
+// argc, argv, envp and the auxiliary vector.
 //
 // Both run with the new program's page tables loaded (write_cr3(root)), so
 // they write straight to its addresses once the pages are mapped. load
@@ -26,7 +27,7 @@ pub let MAX_SEGMENTS: usize = 16;
 pub fn error_text(err: usize) str {
     return match (err) {
         1 => "not an ELF file",
-        2 => "not a 64-bit little-endian x86-64 executable",
+        2 => NOT_OURS,
         3 => "a header lies outside the file",
         4 => "a segment lies outside the address space",
         5 => "out of memory",
@@ -65,7 +66,7 @@ fn zero_out(dst: []mut u8) {
 pub fn load(f: []u8, size: usize, root: usize, base: usize, segs: []mut usize) Image {
     if (f.len() < 64 || f[0] != 0x7F || f[1] != 0x45 || f[2] != 0x4C || f[3] != 0x46) { return failed(1); }
     let kind = rd(f, 16, 2);
-    if (f[4] != 2 || f[5] != 1 || rd(f, 18, 2) != 62 || (kind != 2 && kind != 3)) { return failed(2); }
+    if (f[4] != 2 || f[5] != 1 || rd(f, 18, 2) != MACHINE || (kind != 2 && kind != 3)) { return failed(2); }
     let phoff = rd(f, 32, 8);
     let phent = rd(f, 54, 2);
     let phnum = rd(f, 56, 2);
@@ -184,7 +185,7 @@ pub fn build_stack(text: []u8, starts: []usize, lens: []usize, argc_in: usize, s
     let random = sp;
     put(random, s.random as usize);
     put(random + 8, (s.random ^ 0x9E3779B97F4A7C15) as usize);
-    let platform = put_str(sp, "x86_64".bytes());
+    let platform = put_str(sp, PLATFORM.bytes());
     sp = platform;
     var i = envc;
     while (i > 0) {

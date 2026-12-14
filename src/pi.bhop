@@ -1,0 +1,386 @@
+// The OS kernel's AArch64 bring-up, on a Raspberry Pi 4 (QEMU's raspi4b)
+// or 5: the pieces src/os.bhop needs there, one at a time, each checked by
+// tests/arm64-test.sh, until os.bhop can take them (docs/arm64.md). So far:
+// the serial line, the GIC and the generic timer's tick; RAM from the
+// firmware (the mailbox) to mm's allocator; and a Linux program, user/hello.c
+// for AArch64 musl (in the image: arch/arm64/pi.S), loaded by kernel/elf
+// into an address space of mm's and run at EL0, with its system calls and
+// its pages made when first touched.
+
+import "arch/machine";
+import "arch/arm64/gic";
+import "kernel/mm";
+import "kernel/elf";
+
+extern fn irq_on();
+extern fn irq_off();
+extern fn wait_irq();
+extern fn timer_start(ticks: u64);
+extern fn timer_stop();
+extern fn read_cntfrq() u64;
+extern fn kernel_end() usize;
+extern fn dcache_flush(va: usize, len: usize);
+extern fn enter_user(pc: usize, sp: usize);
+extern fn read_esr() u64;
+extern fn read_far() usize;
+extern fn user_image() usize;
+extern fn user_image_size() usize;
+
+let HZ: u64 = 100;
+let TIMER: u32 = 27;                      // the EL1 virtual timer's PPI
+
+var ticks: u64 = 0;
+var per_tick: u64 = 0;
+var strays: u64 = 0;
+
+fn say(s: str) {
+    for (b in s.bytes()) { machine.serial_byte(b); }
+}
+
+fn say_hex(n: u64) {
+    say("0x");
+    var shift: u64 = 64;
+    while (shift > 0) {
+        shift -= 4;
+        let d = ((n >> shift) & 15) as u8;
+        machine.serial_byte(if (d < 10) 48 + d else 87 + d);
+    }
+}
+
+fn say_u64(n: u64) {
+    var buf = [20]u8{};
+    var i: usize = 0;
+    var v = n;
+    while (true) {
+        buf[i] = (48 + v % 10) as u8;
+        i += 1;
+        v /= 10;
+        if (v == 0) { break; }
+    }
+    while (i > 0) {
+        i -= 1;
+        machine.serial_byte(buf[i]);
+    }
+}
+
+// From boot.S's vectors, for an IRQ: everything the GIC has for this core.
+@export("kirq")
+fn kirq() {
+    while (true) {
+        let iar = gic.ack();
+        let irq = iar & 0x3FF;
+        if (irq == gic.SPURIOUS) { break; }
+        if (irq == TIMER) {
+            unsafe {
+                ticks += 1;
+                timer_start(per_tick);
+            }
+        } else {
+            unsafe { strays += 1; }
+        }
+        gic.eoi(iar);
+    }
+}
+
+// ---- RAM, from the firmware ---------------------------------------------
+
+// The VideoCore's mailbox: a property request (channel 8) in a 16-byte
+// aligned buffer, which it reads and answers in place, by its bus address
+// (0xC0000000 and up: RAM, uncached).
+const DIRECT: usize = 0xFFFF800000000000;  // mm.DIRECT
+const MBOX: usize = DIRECT + 0xFE00B880;
+const MBOX_PI5: usize = DIRECT + 0x107C013880;
+let SCRATCH: usize = 0x7F000;             // a page below the kernel, for the buffer
+
+fn mbox_call(words: usize) bool {
+    let base = if (machine.pi5()) MBOX_PI5 else MBOX;
+    let buf = mm.DIRECT + SCRATCH;
+    let msg = ((SCRATCH | 0xC0000000) | 8) as u32;
+    unsafe {
+        dcache_flush(buf, words * 4);
+        while ((volatile_load(int_to_ptr[u32](base + 0x38)) & 0x80000000) != 0) {}   // status (write side): full
+        volatile_store(int_to_ptr[u32](base + 0x20), msg);
+        while (true) {
+            while ((volatile_load(int_to_ptr[u32](base + 0x18)) & 0x40000000) != 0) {}   // status: empty
+            if (volatile_load(int_to_ptr[u32](base)) == msg) { break; }
+        }
+        dcache_flush(buf, words * 4);
+        return *int_to_ptr[u32](buf + 4) == 0x80000000;
+    }
+}
+
+// The ARM's part of RAM from 0 (the GPU has the rest of the first GiB):
+// its size, or 0.
+fn arm_memory() usize {
+    let b = mm.DIRECT + SCRATCH;
+    let words = [8]u32{ 32, 0, 0x00010005, 8, 0, 0, 0, 0 };   // GET_ARM_MEMORY
+    unsafe {
+        for (i in 0..words.len()) { *int_to_ptr[u32](b + 4 * i) = words[i]; }
+        if (!mbox_call(8)) { return 0; }
+        return *int_to_ptr[u32](b + 24) as usize;
+    }
+}
+
+// mm's frame table after the kernel, and the rest of the ARM's RAM free.
+fn memory_init() bool {
+    let top = arm_memory();
+    if (top == 0) { return false; }
+    let table = (unsafe { kernel_end() } + mm.PAGE - 1) & ~(mm.PAGE - 1);
+    let size = (mm.frames_size(0, top) + mm.PAGE - 1) & ~(mm.PAGE - 1);
+    mm.init_frames(0, top, table);
+    mm.add_memory(table + size, top);
+    mm.init();
+    say("memory: ");
+    say_u64((top >> 20) as u64);
+    say(" MiB for the ARM, ");
+    say_u64((mm.free_page_count() * mm.PAGE >> 20) as u64);
+    say(" MiB of it free\n");
+    return true;
+}
+
+// ---- a program at EL0 ---------------------------------------------------
+
+let PIE_BASE: usize = 0x555555554000;
+
+var space: usize = 0;
+var brk_start: usize = 0;
+var brk_now: usize = 0;
+var mmap_next: usize = 0x7F0000000000;   // MMAP_BASE, up
+var faults_in: u64 = 0;
+
+// A frame from boot.S: x0-x30, then ELR, SPSR and SP_EL0.
+fn reg(frame: usize, n: usize) usize { return unsafe { *int_to_ptr[usize](frame + 8 * n) }; }
+fn set_reg(frame: usize, n: usize, v: usize) { unsafe { *int_to_ptr[usize](frame + 8 * n) = v; } }
+
+let ENOMEM: i64 = 12;
+let EINVAL: i64 = 22;
+let ENOTTY: i64 = 25;
+let ENOSYS: i64 = 38;
+
+fn put_field(at: usize, s: str) {
+    var i: usize = 0;
+    for (b in s.bytes()) {
+        unsafe { *int_to_ptr[u8](at + i) = b; }
+        i += 1;
+    }
+    unsafe { *int_to_ptr[u8](at + i) = 0; }
+}
+
+fn write_out(buf: usize, len: usize) {
+    for (i in 0..len) { machine.serial_byte(unsafe { *int_to_ptr[u8](buf + i) }); }
+}
+
+fn prot_flags(prot: usize) u64 {
+    var f = mm.USER | mm.NO_EXEC;
+    if ((prot & 2) != 0) { f |= mm.WRITABLE; }
+    if ((prot & 4) != 0) { f &= ~mm.NO_EXEC; }
+    return f;
+}
+
+fn page_up(n: usize) usize { return (n + mm.PAGE - 1) & ~(mm.PAGE - 1); }
+
+// AArch64 Linux's system calls (the generic table), as many as hello needs.
+fn syscall(nr: usize, a: [6]usize) i64 {
+    let root = unsafe { space };
+    if (nr == 64) {                                         // write
+        if (a[0] != 1 && a[0] != 2) { return -9; }
+        write_out(a[1], a[2]);
+        return a[2] as i64;
+    }
+    if (nr == 66) {                                         // writev
+        var n: usize = 0;
+        for (i in 0..a[2]) {
+            let base = unsafe { *int_to_ptr[usize](a[1] + 16 * i) };
+            let len = unsafe { *int_to_ptr[usize](a[1] + 16 * i + 8) };
+            write_out(base, len);
+            n += len;
+        }
+        return n as i64;
+    }
+    if (nr == 29) { return -ENOTTY; }                       // ioctl: no terminal
+    if (nr == 96 || nr == 172 || nr == 178) { return 1; }   // set_tid_address, getpid, gettid
+    if (nr == 134 || nr == 135 || nr == 233) { return 0; }  // rt_sigaction, rt_sigprocmask, madvise
+    if (nr == 160) {                                        // uname
+        unsafe { for (i in 0..(6 * 65 as usize)) { *int_to_ptr[u8](a[0] + i) = 0; } }
+        put_field(a[0], "BunnyHopper");
+        put_field(a[0] + 65, "bhop");
+        put_field(a[0] + 130, "0.2");
+        put_field(a[0] + 195, "#2 a kernel in BunnyHopper");
+        put_field(a[0] + 260, "aarch64");
+        return 0;
+    }
+    if (nr == 214) {                                        // brk
+        if (a[0] <= unsafe { brk_start }) { return unsafe { brk_now } as i64; }
+        if (!mm.map_lazy(root, page_up(unsafe { brk_now }), page_up(a[0]), mm.USER | mm.WRITABLE | mm.NO_EXEC)) { return unsafe { brk_now } as i64; }
+        unsafe { brk_now = a[0]; }
+        return a[0] as i64;
+    }
+    if (nr == 222) {                                        // mmap: anonymous only
+        if ((a[3] & 0x20) == 0 || a[1] == 0) { return -ENOSYS; }
+        let len = page_up(a[1]);
+        var at = a[0] & ~(mm.PAGE - 1);
+        if ((a[3] & 0x10) == 0) {                           // not MAP_FIXED: ours to choose
+            unsafe {
+                at = mmap_next;
+                mmap_next += len + mm.PAGE;
+            }
+        } else {
+            mm.unmap(root, at, at + len);
+        }
+        if (!mm.map_lazy(root, at, at + len, prot_flags(a[2]))) { return -ENOMEM; }
+        return at as i64;
+    }
+    if (nr == 215) {                                        // munmap
+        mm.unmap(root, a[0] & ~(mm.PAGE - 1), page_up(a[0] + a[1]));
+        return 0;
+    }
+    if (nr == 226) {                                        // mprotect
+        var va = a[0] & ~(mm.PAGE - 1);
+        while (va < a[0] + a[1]) {
+            mm.set_flags(root, va, prot_flags(a[2]));
+            va += mm.PAGE;
+        }
+        mm.flush();
+        return 0;
+    }
+    say("[syscall ");
+    say_u64(nr as u64);
+    say(": not yet]\n");
+    return -ENOSYS;
+}
+
+fn finish(status: usize) {
+    say("[hello exited with status ");
+    say_u64(status as u64);
+    say(", ");
+    say_u64(unsafe { faults_in });
+    say(" pages made when first touched]\n");
+    say("bye\n");
+    machine.exit(0x10);
+}
+
+// From boot.S, for a system call or fault of the program at EL0, with its
+// registers in frame; returning goes back to it.
+@export("kexc")
+fn kexc(frame: usize) {
+    let esr = unsafe { read_esr() };
+    let class = esr >> 26;
+    if (class == 0x15) {                                    // SVC from AArch64
+        let nr = reg(frame, 8);
+        if (nr == 93 || nr == 94) { finish(reg(frame, 0) & 0xFF); }   // exit, exit_group
+        let r = syscall(nr, [6]usize{ reg(frame, 0), reg(frame, 1), reg(frame, 2), reg(frame, 3), reg(frame, 4), reg(frame, 5) });
+        set_reg(frame, 0, unsafe { bitcast[u64](r) } as usize);   // -errno, as Linux returns it
+        return;
+    }
+    let far = unsafe { read_far() };
+    if ((class == 0x24 || class == 0x20) && (esr & 0x3C) == 0x04) {   // an abort, a translation fault
+        if (mm.fault_in(unsafe { space }, far)) {
+            unsafe { faults_in += 1; }
+            return;
+        }
+    }
+    say("hello: a fault, ESR ");
+    say_hex(esr);
+    say(" at ");
+    say_hex(far as u64);
+    say(", pc ");
+    say_hex(reg(frame, 31) as u64);
+    say("\n");
+    machine.exit(3);
+}
+
+// Loads the embedded program into a new address space and starts it.
+fn run_hello() {
+    let root = mm.new_space();
+    if (root == 0) { say("hello: no memory\n"); return; }
+    unsafe { space = root; }
+    mm.set_space(root);
+    unsafe { load_and_enter(root, raw_slice(int_to_ptr[u8](user_image()), user_image_size())); }
+}
+
+fn load_and_enter(root: usize, f: []u8) {
+    var segs = [80]usize{};
+    let img = elf.load(f, f.len(), root, PIE_BASE, mut segs[..]);
+    if (img.err != 0) {
+        say("hello: ");
+        say(elf.error_text(img.err));
+        say("\n");
+        return;
+    }
+    for (k in 0..img.segments) {                            // the segments' bytes, to their pages
+        for (i in 0..segs[5 * k + 2]) {
+            unsafe { *int_to_ptr[u8](segs[5 * k + 1] + i) = f[segs[5 * k] + i]; }
+        }
+    }
+    for (k in 0..img.segments) {                            // filled: each page its own flags now
+        var page = segs[5 * k + 1] & ~(mm.PAGE - 1);
+        while (page < segs[5 * k + 1] + segs[5 * k + 3]) {
+            mm.set_flags(root, page, elf.final_flags(segs[..], img.segments, page));
+            page += mm.PAGE;
+        }
+    }
+    mm.flush();
+    if (!mm.map_fresh(root, elf.STACK_TOP - 16 * mm.PAGE, elf.STACK_TOP, mm.USER | mm.WRITABLE | mm.NO_EXEC)) {
+        say("hello: no memory for its stack\n");
+        return;
+    }
+    unsafe {
+        brk_start = page_up(img.end);
+        brk_now = brk_start;
+    }
+    let starts = [4]usize{ 0, 6, 14, 21 };                 // two arguments, then the environment
+    let lens = [4]usize{ 5, 7, 6, 10 };
+    let sp = elf.build_stack("hello\x00on a Pi\x00HOME=/\x00TERM=vt100\x00".bytes(), starts[..], lens[..], 2,
+                             elf.Start{ image = img, base = 0, entry = img.entry, random = machine.clock() });
+    say("hello: entry ");
+    say_hex(img.entry as u64);
+    say(", to EL0\n");
+    unsafe { enter_user(img.entry, sp); }
+}
+
+@export("kmain")
+fn kmain(dtb: usize) {
+    machine.serial_init();
+    say("BunnyHopper on ");
+    say(machine.board());
+    say(": the OS kernel's AArch64 bring-up\n");
+
+    let lines = gic.init(machine.pi5());
+    say("gic: ");
+    say_u64(lines as u64);
+    say(" interrupts\n");
+
+    let freq = unsafe { read_cntfrq() };
+    unsafe { per_tick = freq / HZ; }
+    gic.enable(TIMER);
+    let t0 = machine.clock();
+    unsafe {
+        timer_start(per_tick);
+        irq_on();
+        while (ticks < 10) { wait_irq(); }
+        irq_off();
+        timer_stop();
+    }
+    let ms = (machine.clock() - t0) * 1000 / freq;
+    say("timer: 10 ticks at ");
+    say_u64(HZ);
+    say(" Hz in ");
+    say_u64(ms);
+    say(" ms, counting at ");
+    say_u64(freq);
+    say(" Hz");
+    if (unsafe { strays } > 0) {
+        say(", and ");
+        say_u64(unsafe { strays });
+        say(" other interrupts");
+    }
+    say("\n");
+    if (!memory_init()) {
+        say("memory: the firmware didn't say\n");
+        machine.exit(3);
+    }
+    run_hello();
+    machine.exit(3);
+}
+
+pub fn main() {}

@@ -1,39 +1,12 @@
-// The kernel proper. boot.S calls kmain in 64-bit long mode, with paging on,
-// interrupts off and an 8 MiB stack. Nothing here allocates: no List, Map or
+// The kernel proper, for x86-64 and AArch64: the arch's boot.S calls kmain
+// with paging on and interrupts off, and arch/machine is the hardware. Nothing here allocates: no List, Map or
 // Box, because there is no heap.
 
 import "pkg/digest";
-
-// Privileged instructions live in shims.c: BunnyHopper has no inline assembly.
-extern fn outb(port: u16, value: u8);
-extern fn inb(port: u16) u8;
-extern fn rdtsc() u64;
-extern fn qemu_exit(code: u8);
-
-let COM1: u16 = 0x3F8;
-let VGA_TEXT: usize = 0xB8000;
-
-fn serial_init() {
-    unsafe {
-        outb(COM1 + 1, 0x00);     // no interrupts
-        outb(COM1 + 3, 0x80);     // DLAB on
-        outb(COM1 + 0, 0x01);     // 115200 baud
-        outb(COM1 + 1, 0x00);
-        outb(COM1 + 3, 0x03);     // 8N1, DLAB off
-        outb(COM1 + 2, 0xC7);     // FIFO on
-        outb(COM1 + 4, 0x0B);
-    }
-}
-
-fn serial_byte(b: u8) {
-    unsafe {
-        while ((inb(COM1 + 5) & 0x20) == 0) {}
-        outb(COM1, b);
-    }
-}
+import "arch/machine";
 
 fn serial_str(s: str) {
-    for (b in s.bytes()) { serial_byte(b); }
+    for (b in s.bytes()) { machine.serial_byte(b); }
 }
 
 fn serial_u64(n: u64) {
@@ -48,7 +21,7 @@ fn serial_u64(n: u64) {
     }
     while (i > 0) {
         i -= 1;
-        serial_byte(buf[i]);
+        machine.serial_byte(buf[i]);
     }
 }
 
@@ -58,30 +31,8 @@ fn hex_digit(v: u8) u8 {
 
 fn serial_hex(data: []u8) {
     for (b in data) {
-        serial_byte(hex_digit(b >> 4));
-        serial_byte(hex_digit(b & 15));
-    }
-}
-
-// The VGA text screen: 80x25 cells of character and colour, bounds-checked.
-fn vga_clear(screen: []mut u16) {
-    for (i in 0..screen.len()) { screen[i] = 0x0720; }
-}
-
-fn vga_write(screen: []mut u16, row: usize, text: str, colour: u8) {
-    var col: usize = 0;
-    for (b in text.bytes()) {
-        screen[row * 80 + col] = b as u16 | ((colour as u16) << 8);
-        col += 1;
-    }
-}
-
-fn screen_banner() {
-    unsafe {
-        let vga = int_to_ptr[u16](VGA_TEXT);
-        vga_clear(mut raw_slice_mut(vga, 80 * 25));
-        vga_write(mut raw_slice_mut(vga, 80 * 25), 0, "Hello from BunnyHopper, in x86-64 long mode!", 0x0A);
-        vga_write(mut raw_slice_mut(vga, 80 * 25), 2, "No OS, no libc, no runtime: just bhopc --emit-obj.", 0x0F);
+        machine.serial_byte(hex_digit(b >> 4));
+        machine.serial_byte(hex_digit(b & 15));
     }
 }
 
@@ -104,18 +55,27 @@ fn count_primes() u64 {
 
 @export("kmain")
 fn kmain() {
-    serial_init();
-    screen_banner();
-    serial_str("Hello from BunnyHopper, in x86-64 long mode!\n");
+    machine.serial_init();
+    machine.banner("No OS, no libc, no runtime: just bhopc --emit-obj.");
+    serial_str("Hello from BunnyHopper, in ");
+    serial_str(machine.NAME);
+    serial_str("!\n");
+    if (machine.board().byte_len() > 0) {
+        serial_str("on ");
+        serial_str(machine.board());
+        serial_str("\n");
+    }
 
-    let t0 = unsafe { rdtsc() };
+    let t0 = machine.clock();
     let primes = count_primes();
-    let t1 = unsafe { rdtsc() };
+    let t1 = machine.clock();
     serial_str("primes below 200000: ");
     serial_u64(primes);
     serial_str(" (");
     serial_u64(t1 - t0);
-    serial_str(" cycles)\n");
+    serial_str(" ");
+    serial_str(machine.CLOCK_UNIT);
+    serial_str(")\n");
 
     let d = digest.sha256("abc".bytes());
     serial_str("sha256(\"abc\") = ");
@@ -123,7 +83,7 @@ fn kmain() {
     serial_str("\n");
 
     serial_str("bye\n");
-    unsafe { qemu_exit(0x10); }
+    machine.exit(0x10);
 }
 
 pub fn main() {}

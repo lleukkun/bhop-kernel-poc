@@ -1,0 +1,79 @@
+// The GIC-400, a Raspberry Pi 4's and 5's interrupt controller (GICv2): the
+// distributor, which routes each interrupt, and this core's CPU interface,
+// where it takes them. Interrupts 0-15 are software generated, 16-31 each
+// core's own (the generic timer's: 27 the virtual one, 30 the physical
+// one), 32 and up shared peripherals. The secure side has put them all in
+// group 1 (the firmware's armstub, or boot.S under QEMU).
+
+// Devices are reached through the direct map, like RAM (boot.S).
+const DIRECT: usize = 0xFFFF800000000000;
+const PI4_DIST: usize = DIRECT + 0xFF841000;
+const PI4_CPU: usize = DIRECT + 0xFF842000;
+const PI5_DIST: usize = DIRECT + 0x107FFF9000;
+const PI5_CPU: usize = DIRECT + 0x107FFFA000;
+
+// Distributor registers.
+let D_CTLR: usize = 0x000;
+let D_TYPER: usize = 0x004;
+let D_ISENABLER: usize = 0x100;           // a bit an interrupt
+let D_ICENABLER: usize = 0x180;
+let D_ICPENDR: usize = 0x280;
+let D_IPRIORITYR: usize = 0x400;          // a byte an interrupt
+let D_ITARGETSR: usize = 0x800;           // a byte an interrupt: the cores it goes to
+
+// CPU interface registers.
+let C_CTLR: usize = 0x00;
+let C_PMR: usize = 0x04;
+let C_IAR: usize = 0x0C;
+let C_EOIR: usize = 0x10;
+
+pub let SPURIOUS: u32 = 1023;
+
+var dist: usize = 0;
+var cpu: usize = 0;
+
+fn r32(at: usize) u32 { return unsafe { volatile_load(int_to_ptr[u32](at)) }; }
+fn w32(at: usize, v: u32) { unsafe { volatile_store(int_to_ptr[u32](at), v); } }
+fn w8(at: usize, v: u8) { unsafe { volatile_store(int_to_ptr[u8](at), v); } }
+
+// Sets the GIC up with every interrupt off, at the Pi 4's addresses or, with
+// pi5, the Pi 5's. Returns how many interrupts it has.
+pub fn init(pi5: bool) u32 {
+    unsafe {
+        dist = if (pi5) PI5_DIST else PI4_DIST;
+        cpu = if (pi5) PI5_CPU else PI4_CPU;
+    }
+    let d = unsafe { dist };
+    let c = unsafe { cpu };
+    let lines = ((r32(d + D_TYPER) & 31) + 1) * 32;
+    w32(d + D_CTLR, 0);
+    var i: u32 = 0;
+    while (i < lines) {
+        w32(d + D_ICENABLER + (i / 8) as usize, 0xFFFFFFFF);
+        w32(d + D_ICPENDR + (i / 8) as usize, 0xFFFFFFFF);
+        i += 32;
+    }
+    i = 0;
+    while (i < lines) {
+        w8(d + D_IPRIORITYR + i as usize, 0xA0);
+        if (i >= 32) { w8(d + D_ITARGETSR + i as usize, 1); }   // shared ones to core 0
+        i += 1;
+    }
+    w32(d + D_CTLR, 1);
+    w32(c + C_PMR, 0xF0);                  // let every priority above 0xF0 through
+    w32(c + C_CTLR, 1);
+    return lines;
+}
+
+pub fn enable(irq: u32) {
+    w32(unsafe { dist } + D_ISENABLER + (irq / 32 * 4) as usize, (1 as u32) << (irq % 32));
+}
+
+pub fn disable(irq: u32) {
+    w32(unsafe { dist } + D_ICENABLER + (irq / 32 * 4) as usize, (1 as u32) << (irq % 32));
+}
+
+// The interrupt this core is to handle now, or SPURIOUS; then eoi(it).
+pub fn ack() u32 { return r32(unsafe { cpu } + C_IAR); }
+
+pub fn eoi(iar: u32) { w32(unsafe { cpu } + C_EOIR, iar); }

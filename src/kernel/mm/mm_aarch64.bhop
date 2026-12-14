@@ -1,0 +1,124 @@
+// AArch64's side of mm's page tables. Its descriptors differ from mm's
+// (x86-64's) format, so ld and st translate a page's entry, and tld and tst
+// a table's:
+//
+//   mm's                   an AArch64 page (or block) descriptor
+//   PRESENT                valid (bit 0); bit 1 set for a page or a table,
+//                          clear for a block; the access flag (bit 10), so
+//                          that a first touch doesn't fault
+//   WRITABLE               AP[2] (bit 7) clear: there is no "writable" bit,
+//                          only a "read-only" one
+//   USER                   AP[1] (bit 6): EL0 may use it; and not global
+//                          (bit 11), and never executed by the kernel (PXN)
+//   NO_EXEC                UXN for a user page, PXN for the kernel's
+//   UNCACHED               memory attribute 0 (device nGnRnE, MAIR in boot.S)
+//                          and not shareable; else attribute 1 (normal,
+//                          write-back) and inner shareable
+//   DEVICE, SHARED, COW    the software bits 55, 56 and 57
+//   LARGE (tables only)    a block, not a table
+//
+// An entry that isn't present is mm's as it is: the hardware ignores all of
+// it but bit 0. TTBR0 holds a program's half of the address space and
+// TTBR1 the kernel's, so a new space starts empty.
+
+extern fn read_ttbr0() usize;
+extern fn write_ttbr0(root: usize);
+extern fn read_ttbr1() usize;
+extern fn tlb_flush();
+extern fn pte_sync();
+
+pub let BOOT_MAPPED: usize = 0x400000000; // what boot.S maps as RAM: 16 GiB
+
+let V_VALID: u64 = 1;
+let V_PAGE: u64 = 2;                      // a page or a table; a block without it
+let V_NORMAL: u64 = (1 << 2) | (3 << 8);  // attribute 1, inner shareable
+let V_EL0: u64 = 1 << 6;
+let V_RDONLY: u64 = 1 << 7;
+let V_AF: u64 = 1 << 10;
+let V_NG: u64 = 1 << 11;
+let V_PXN: u64 = 1 << 53;
+let V_UXN: u64 = 1 << 54;
+let V_DEVICE: u64 = 1 << 55;
+let V_SHARED: u64 = 1 << 56;
+let V_COW: u64 = 1 << 57;
+let V_ADDR: u64 = 0x0000FFFFFFFFF000;
+
+fn to_desc(v: u64, page: bool) u64 {
+    var d = (v & V_ADDR) | V_VALID | V_AF;
+    if (page) { d |= V_PAGE; }
+    if ((v & UNCACHED) == 0) { d |= V_NORMAL; }
+    if ((v & WRITABLE) == 0) { d |= V_RDONLY; }
+    if ((v & USER) != 0) {
+        d |= V_EL0 | V_NG | V_PXN;
+        if ((v & NO_EXEC) != 0) { d |= V_UXN; }
+    } else {
+        d |= V_UXN;
+        if ((v & NO_EXEC) != 0) { d |= V_PXN; }
+    }
+    if ((v & DEVICE) != 0) { d |= V_DEVICE; }
+    if ((v & SHARED) != 0) { d |= V_SHARED; }
+    if ((v & COW) != 0) { d |= V_COW; }
+    return d;
+}
+
+fn from_desc(d: u64) u64 {
+    var v = (d & V_ADDR) | PRESENT;
+    if ((d & V_RDONLY) == 0) { v |= WRITABLE; }
+    if ((d & (7 << 2)) == 0) { v |= UNCACHED; }
+    if ((d & V_EL0) != 0) {
+        v |= USER;
+        if ((d & V_UXN) != 0) { v |= NO_EXEC; }
+    } else if ((d & V_PXN) != 0) {
+        v |= NO_EXEC;
+    }
+    if ((d & V_DEVICE) != 0) { v |= DEVICE; }
+    if ((d & V_SHARED) != 0) { v |= SHARED; }
+    if ((d & V_COW) != 0) { v |= COW; }
+    return v;
+}
+
+fn ld(e: *u64) u64 {
+    let d = unsafe { *e };
+    return if ((d & V_VALID) == 0) d else from_desc(d);
+}
+
+fn st(e: *u64, v: u64) {
+    unsafe {
+        *e = if ((v & PRESENT) == 0) v else to_desc(v, true);
+        pte_sync();
+    }
+}
+
+fn tld(e: *u64) u64 {
+    let d = unsafe { *e };
+    if ((d & V_VALID) == 0) { return d; }
+    if ((d & V_PAGE) != 0) { return (d & V_ADDR) | PRESENT | WRITABLE | USER; }
+    return from_desc(d) | LARGE;
+}
+
+fn tst(e: *u64, v: u64) {
+    unsafe {
+        if ((v & PRESENT) == 0) {
+            *e = v;
+        } else if ((v & LARGE) != 0) {
+            *e = to_desc(v, false);
+        } else {
+            *e = (v & V_ADDR) | V_VALID | V_PAGE;
+        }
+        pte_sync();
+    }
+}
+
+// The program's address space loaded now (TTBR0), and loading another,
+// which forgets the old one's translations.
+pub fn space() usize { return unsafe { read_ttbr0() } & (V_ADDR as usize); }
+pub fn set_space(root: usize) { unsafe { write_ttbr0(root); } }
+
+// Forgets every translation, both halves (TLBI VMALLE1).
+pub fn flush() { unsafe { tlb_flush(); } }
+
+// The kernel's tables, as boot.S left them: TTBR1's.
+fn kernel_tables() usize { return unsafe { read_ttbr1() } & (V_ADDR as usize); }
+
+// The kernel's half has a table of its own (TTBR1): nothing to share.
+fn share_kernel(root: usize, kern: usize) {}

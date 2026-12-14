@@ -8,9 +8,10 @@
 # with os-keys-test.py, zsh with os-zsh-test.sh, disks with os-ext2-test.sh, a USB stick with os-usb-test.sh, SATA with os-sata-test.sh, USB hotplug
 # with os-hotplug-test.py, the mouse's wheel with os-mouse-test.sh, Weston with os-weston-test.sh, the network
 # with os-net-test.sh, bhopc on the OS with os-toolchain-test.sh and sound with
-# os-sound-test.sh. Needs build/os.bin
-# (KERNEL=os ./build.sh), build/root (user/build.sh, with BHOPC set) and
-# build/toolchain.img (user/toolchain.sh).
+# os-sound-test.sh; and the first kernel on a Raspberry Pi 4 with
+# arm64-test.sh. Needs build/os.bin (KERNEL=os ./build.sh), build/root
+# (user/build.sh, with BHOPC set), build/toolchain.img (user/toolchain.sh),
+# build/arm64 (ARCH=arm64 ./build.sh) and build/qemu (tools/build-qemu.sh).
 set -u
 cd "$(dirname "$0")/.."
 out=$(mktemp)
@@ -148,4 +149,5 @@ tests/os-mouse-test.sh || status=1
 tests/os-weston-test.sh || status=1
 tests/os-toolchain-test.sh || status=1
 tests/os-sound-test.sh || status=1
+tests/arm64-test.sh || status=1
 exit $status

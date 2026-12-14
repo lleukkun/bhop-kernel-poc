@@ -1,0 +1,4 @@
+// AArch64's ELF facts.
+let MACHINE: usize = 183;                 // EM_AARCH64
+let PLATFORM: str = "aarch64";            // AT_PLATFORM
+let NOT_OURS: str = "not a 64-bit little-endian AArch64 executable";

@@ -1,28 +1,69 @@
 #!/bin/sh
-# Builds build/$KERNEL.bin, a flat Multiboot image for qemu-system-x86_64
-# -kernel, from src/arch/x86 (boot.S, shims.c, linker.ld), src/$KERNEL.bhop
-# and, if there is one, src/arch/x86/$KERNEL.S. KERNEL is kernel (the
-# default), demo, bunny or os.
+# Builds a kernel from src/$KERNEL.bhop, src/arch/runtime.c and the
+# architecture's files in src/arch/$ARCH (boot.S, shims.c, linker.ld and, if
+# there is one, $KERNEL.S). KERNEL is kernel (the default), demo, bunny or os.
+#   ARCH=x86 (the default): build/$KERNEL.bin, a flat Multiboot image for
+#       qemu-system-x86_64 -kernel.
+#   ARCH=arm64: build/arm64/$KERNEL.elf for qemu-system-aarch64 -M raspi4b
+#       -kernel, and build/arm64/${KERNEL}8.img, the same as a flat image for
+#       a Raspberry Pi 4's or 5's firmware (kernel, and pi: the OS kernel's
+#       bring-up, with user/hello.c for AArch64 musl in it). Needs clang,
+#       llvm-objcopy-18, and lld from zig (uvx).
 # BHOPC selects the compiler (default: bhopc on PATH).
 set -eu
 cd "$(dirname "$0")"
 BHOPC=${BHOPC:-bhopc}
 OPT=${OPT:-3}
 KERNEL=${KERNEL:-kernel}
-mkdir -p build
-"$BHOPC" build --opt="$OPT" --emit-obj "build/$KERNEL.o" "src/$KERNEL.bhop"
-cc -c -m64 -mcmodel=kernel -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mgeneral-regs-only -O2 \
-    -Wall -Wextra -o build/shims.o src/arch/x86/shims.c
-cc -c -m64 -o build/boot.o src/arch/x86/boot.S
-objs="build/boot.o build/shims.o build/$KERNEL.o"
-if [ "$KERNEL" = os ]; then                  # the splash screen's logo, for os.S
-    [ build/png2bgra -nt tools/png2bgra.bhop ] || "$BHOPC" build --opt=3 -o build/png2bgra tools/png2bgra.bhop
-    build/png2bgra assets/oslogo.png build/oslogo.bgra
-fi
-if [ -f "src/arch/x86/$KERNEL.S" ]; then
-    cc -c -m64 -o "build/${KERNEL}-asm.o" "src/arch/x86/$KERNEL.S"
-    objs="$objs build/${KERNEL}-asm.o"
-fi
-ld -n -nostdlib -static --no-warn-rwx-segments -T src/arch/x86/linker.ld -o "build/$KERNEL.elf" $objs
-objcopy -O binary "build/$KERNEL.elf" "build/$KERNEL.bin"
-echo "built build/$KERNEL.bin"
+ARCH=${ARCH:-x86}
+a=src/arch/$ARCH
+case $ARCH in
+x86)
+    out=build
+    mkdir -p $out
+    "$BHOPC" build --opt="$OPT" --emit-obj "$out/$KERNEL.o" "src/$KERNEL.bhop"
+    cflags="-m64 -mcmodel=kernel -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra"
+    cc -c $cflags -o $out/shims.o $a/shims.c
+    cc -c $cflags -o $out/runtime.o src/arch/runtime.c
+    cc -c -m64 -o $out/boot.o $a/boot.S
+    objs="$out/boot.o $out/shims.o $out/runtime.o $out/$KERNEL.o"
+    if [ "$KERNEL" = os ]; then                  # the splash screen's logo, for os.S
+        [ build/png2bgra -nt tools/png2bgra.bhop ] || "$BHOPC" build --opt=3 -o build/png2bgra tools/png2bgra.bhop
+        build/png2bgra assets/oslogo.png build/oslogo.bgra
+    fi
+    if [ -f "$a/$KERNEL.S" ]; then
+        cc -c -m64 -o "$out/${KERNEL}-asm.o" "$a/$KERNEL.S"
+        objs="$objs $out/${KERNEL}-asm.o"
+    fi
+    ld -n -nostdlib -static --no-warn-rwx-segments -T $a/linker.ld -o "$out/$KERNEL.elf" $objs
+    objcopy -O binary "$out/$KERNEL.elf" "$out/$KERNEL.bin"
+    echo "built $out/$KERNEL.bin"
+    ;;
+arm64)
+    out=build/arm64
+    mkdir -p $out
+    "$BHOPC" build --opt="$OPT" --target=aarch64-linux --emit-obj "$out/$KERNEL.o" "src/$KERNEL.bhop"
+    cc="clang --target=aarch64-none-elf"
+    cflags="-ffreestanding -fno-pic -fno-stack-protector -mgeneral-regs-only -O2 -Wall -Wextra"
+    $cc -c $cflags -o $out/shims.o $a/shims.c
+    $cc -c $cflags -o $out/runtime.o src/arch/runtime.c
+    $cc -c -o $out/boot.o $a/boot.S
+    objs="$out/boot.o $out/shims.o $out/runtime.o $out/$KERNEL.o"
+    if [ "$KERNEL" = pi ]; then                  # the program it runs, for pi.S
+        uvx --from ziglang==0.13.0 python -m ziglang cc -target aarch64-linux-musl -static -O2 -Wall -Wextra \
+            -o $out/hello user/hello.c
+    fi
+    if [ -f "$a/$KERNEL.S" ]; then
+        $cc -c -o "$out/${KERNEL}-asm.o" "$a/$KERNEL.S"
+        objs="$objs $out/${KERNEL}-asm.o"
+    fi
+    uvx --from ziglang==0.13.0 python -m ziglang ld.lld -nostdlib -static -T $a/linker.ld \
+        -o "$out/$KERNEL.elf" $objs
+    llvm-objcopy-18 -O binary "$out/$KERNEL.elf" "$out/${KERNEL}8.img"
+    echo "built $out/$KERNEL.elf and $out/${KERNEL}8.img"
+    ;;
+*)
+    echo "ARCH is x86 or arm64" >&2
+    exit 2
+    ;;
+esac

@@ -621,6 +621,31 @@ and `waitid`'s usage, the CPU-time clocks of `clock_gettime` and
 the OS takes `1.08s user 0.75s system 98% cpu 1.856 total`. `user/cputime`
 checks them.
 
+## AArch64: a Raspberry Pi 4
+
+The first kernel also builds for AArch64 and boots on QEMU's Raspberry Pi 4B:
+the same `kernel.bhop`, with `arch/machine`'s AArch64 file for the hardware
+(the PL011 UART, the generic timer) and `src/arch/arm64/` to start it (EL1,
+the MMU and caches, three cores parked).
+
+```
+$ tools/build-qemu.sh && ARCH=arm64 ./build.sh && ARCH=arm64 tools/run.sh
+Hello from BunnyHopper, in AArch64 EL1!
+on Raspberry Pi 4 (BCM2711, Cortex-A72)
+primes below 200000: 17984 (169469 timer ticks)
+sha256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+bye
+```
+
+`build/arm64/kernel8.img` is the same for a real Pi's firmware, and the image
+tells a Pi 5 from a Pi 4 by its CPU. The OS kernel's AArch64 parts grow in a
+bring-up kernel, `src/pi.bhop` (`KERNEL=pi`): so far the GIC and the timer's
+tick, RAM from the firmware, and `user/hello.c` built for AArch64 musl,
+running at EL0 through the OS's own `kernel/mm` and `kernel/elf`, which
+now serve both architectures. [docs/arm64.md](docs/arm64.md) has what
+porting the OS kernel takes, and what differs on a Pi 5 (which QEMU doesn't
+have).
+
 ## How
 
 The tree: `src/` holds the kernels and demos in BunnyHopper, their root
@@ -636,10 +661,14 @@ the OS runs and the scripts that build its file tree and disks, and
 | File | Role |
 |---|---|
 | `src/arch/x86/boot.S` | Multiboot header; maps 1 GiB three times (above), enables SSE and no-execute, enters long mode with an 8 MiB stack, calls `kmain` with the Multiboot information |
-| `src/kernel.bhop` | the kernel: `@export("kmain")`, MMIO through `int_to_ptr` and `raw_slice_mut`, port I/O through `extern fn` |
-| `src/arch/x86/shims.c` | what BunnyHopper can't express or would get from its runtime: `inb`/`outb`/`rdtsc`, `bhop_panic`, stubs for `@export`'s enter/leave, the allocator and formatting, and `memcpy` & co. |
+| `src/kernel.bhop` | the kernel, for x86-64 and AArch64: `@export("kmain")`, the hardware through `arch/machine` |
+| `src/arch/machine/` | `machine_x86_64.bhop` (COM1 and VGA by port I/O and `int_to_ptr`, the TSC) and `machine_aarch64.bhop` (a Raspberry Pi's PL011, the generic timer): bhopc compiles the one for its target |
+| `src/arch/x86/shims.c`, `src/arch/runtime.c` | what BunnyHopper can't express (`inb`/`outb`/`rdtsc`), and what it would get from its runtime, for every architecture: `bhop_panic`, stubs for `@export`'s enter/leave, the allocator and formatting, and `memcpy` & co. |
+| `src/pi.bhop`, `src/arch/arm64/gic/` | the OS kernel's AArch64 bring-up (`KERNEL=pi ARCH=arm64`): the GIC-400 and the generic timer's tick, RAM from the firmware, and `user/hello.c` for AArch64 at EL0 through `kernel/mm` and `kernel/elf`, so far |
+| `src/kernel/mm/mm_x86_64.bhop`, `mm_aarch64.bhop`, `src/kernel/elf/elf_*.bhop` | what differs: the page tables' entries (`mm` sees x86-64's format, AArch64's descriptors are translated) and the address space's register; the ELF machine |
+| `src/arch/arm64/` | the Raspberry Pi 4 and 5: `boot.S` (EL1, the MMU, `kmain` at `0x80000`), `shims.c` (system registers, semihosting's exit, exception reports), `linker.ld`; see [docs/arm64.md](docs/arm64.md) |
 | `src/arch/x86/linker.ld` | the boot code at 1 MiB, the rest at `0xFFFFFFFF80100000` |
-| `build.sh` | `bhopc build --emit-obj`, `cc -ffreestanding -mcmodel=kernel`, `ld`, then `objcopy` to a flat `build/$KERNEL.bin`; `KERNEL=bunny`, `demo` or `os` builds another kernel, with `src/arch/x86/$KERNEL.S` if there is one |
+| `build.sh` | `bhopc build --emit-obj`, `cc -ffreestanding -mcmodel=kernel`, `ld`, then `objcopy` to a flat `build/$KERNEL.bin`; `KERNEL=bunny`, `demo` or `os` builds another kernel, with `src/arch/x86/$KERNEL.S` if there is one; `ARCH=arm64` builds `build/arm64/kernel.elf` and `kernel8.img` |
 | `src/bunny.bhop`, `src/demo.bhop` | the mode 13h demos (above) |
 | `src/demos/hop/hop.bhop`, `src/demos/gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
 | `src/os.bhop`, `src/arch/x86/os.S`, `src/kernel/mm/`, `src/kernel/elf/` | the OS kernel (above); `src/arch/x86/os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
@@ -651,13 +680,18 @@ the OS runs and the scripts that build its file tree and disks, and
 | `os-run.sh`, `os-desktop.sh`, `tests/` | run it (or straight into the desktop), test it (`tests/os-test.sh` runs every test; the keyboard too, through QEMU's `sendkey`), picture it (`tests/os-screenshot.py`) |
 | `tools/` | `png2bgra.bhop`, the splash screen's logo for the kernel (by `build.sh`, here and on the OS); `pngscale.py`, the panel's icon |
 | `src/drivers/vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
-| `tools/run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success |
+| `tools/run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success. `ARCH=arm64`: QEMU's Raspberry Pi 4B, ending through semihosting, 33 too |
+| `tools/build-qemu.sh` | QEMU 11.1.3 for AArch64, pinned, into `build/qemu`: `raspi4b` needs 9.0 or later |
 | `tools/screenshot.py`, `tools/record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |
 
 Requires `qemu-system-x86_64`, GCC, binutils and a `bhopc` built from
 https://github.com/bhop-lang/bhop with bhop-lang/bhop#15 (`volatile_store`,
 which every kernel's `vga` module uses), tested at commit da3cb9c with #15
 on top. Older compilers miscompile the OS kernel (bhop-lang/bhop#26, below).
+The AArch64 build also needs clang, `llvm-objcopy-18`, zig 0.13.0 (from
+`uvx`, for its lld), and a bhopc that picks a module's `_aarch64` files by
+`--target` rather than by the host (branch `target-sources`; see
+[docs/arm64.md](docs/arm64.md)).
 `BHOPC` selects
 the compiler, by default `bhopc` on `PATH`:
 

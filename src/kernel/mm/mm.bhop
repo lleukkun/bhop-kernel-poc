@@ -26,18 +26,22 @@
 // The kernel reaches physical memory through the direct map at DIRECT, so
 // this works whichever page tables are loaded: boot.S maps the first GiB,
 // map_ram the RAM above it (2 MiB pages where it can).
-
-extern fn read_cr3() usize;
-extern fn write_cr3(root: usize);
+//
+// Page tables are the same shape on x86-64 and AArch64 (four levels of 512
+// entries, 4 KiB pages, 48-bit addresses), and the code here is for both: it
+// sees every entry in x86-64's format, the bits below, and goes through
+// mm_x86_64.bhop or mm_aarch64.bhop to read and write one (ld and st a
+// page's, tld and tst a table's), to load an address space (space,
+// set_space) and to forget old translations (flush). On x86-64 those are the
+// entries themselves and CR3; on AArch64, its descriptors, TTBR0 and TTBR1.
 
 pub let DIRECT: usize = 0xFFFF800000000000;
 pub let PAGE: usize = 4096;
 pub let USER_END: usize = 0x0000800000000000;
 
 let MAX_ORDER: usize = 10;
-pub let BOOT_MAPPED: usize = 0x40000000;   // what boot.S maps: 1 GiB
 pub let DMA32_END: usize = 0x100000000; // what devices with 32-bit DMA addresses (IDE's) reach
-let LARGE: u64 = 0x80;                  // a 2 MiB page, in the table above the last
+pub let LARGE: u64 = 0x80;              // a 2 MiB page, in the table above the last
 let LARGE_PAGE: usize = 0x200000;
 
 // Page table entry bits.
@@ -53,7 +57,7 @@ pub let FILE: u64 = 0x0020000000000000; // with LAZY: a page of a private file m
                                         // first touched (by the kernel's fault handler: not fault_in)
 pub let COW: u64 = 0x800;               // available to software: writable, but shared since a fork, so
                                         // mapped read-only and copied at the first write (break_cow)
-let UNCACHED: u64 = 0x18;               // PCD and PWT: every access goes to the device
+pub let UNCACHED: u64 = 0x18;           // PCD and PWT: every access goes to the device
 pub let ADDR: u64 = 0x000FFFFFFFFFF000;
 
 // A physical page.
@@ -312,20 +316,19 @@ pub fn alloc_page() usize {
 // ---- page tables --------------------------------------------------------
 
 pub fn init() {
-    unsafe { kernel_root = read_cr3(); }
+    unsafe { kernel_root = kernel_tables(); }
 }
 
 fn slot(table: usize, index: usize) *u64 {
     return unsafe { int_to_ptr[u64](DIRECT + table + index * 8) };
 }
 
-// A new address space: an empty lower half, and the kernel's upper half.
+// A new address space: an empty lower half, and the kernel's upper half
+// (where the architecture has both in one table).
 pub fn new_space() usize {
     let root = alloc_page();
     if (root == 0) { return 0; }
-    unsafe {
-        for (i in (256 as usize)..512) { *slot(root, i) = *slot(kernel_root, i); }
-    }
+    share_kernel(root, unsafe { kernel_root });
     return root;
 }
 
@@ -335,12 +338,12 @@ fn leaf(root: usize, va: usize, create: bool) ?*u64 {
     var table = root;
     for (shift in [3]usize{ 39, 30, 21 }) {
         let e = slot(table, (va >> shift) & 511);
-        let v = unsafe { *e };
+        let v = tld(e);
         if ((v & PRESENT) == 0) {
             if (!create) { return null; }
             let t = alloc_page();
             if (t == 0) { return null; }
-            unsafe { *e = (t as u64) | PRESENT | WRITABLE | USER; }
+            tst(e, (t as u64) | PRESENT | WRITABLE | USER);
             table = t;
         } else {
             table = (v & ADDR) as usize;
@@ -351,7 +354,7 @@ fn leaf(root: usize, va: usize, create: bool) ?*u64 {
 
 pub fn map(root: usize, va: usize, pa: usize, flags: u64) bool {
     if let (e = leaf(root, va, true)) {
-        unsafe { *e = (pa as u64) | flags | PRESENT; }
+        st(e, (pa as u64) | flags | PRESENT);
         return true;
     }
     return false;
@@ -360,7 +363,7 @@ pub fn map(root: usize, va: usize, pa: usize, flags: u64) bool {
 // The page table entry of va, or 0.
 pub fn lookup(root: usize, va: usize) u64 {
     if (va >= USER_END) { return 0; }
-    if let (e = leaf(root, va, false)) { return unsafe { *e }; }
+    if let (e = leaf(root, va, false)) { return ld(e); }
     return 0;
 }
 
@@ -371,17 +374,16 @@ pub fn mapped(entry: u64) bool { return (entry & (PRESENT | LAZY)) != 0; }
 // fork) is made copy-on-write, not writable.
 pub fn set_flags(root: usize, va: usize, flags: u64) {
     if let (e = leaf(root, va, false)) {
-        unsafe {
-            if ((*e & PRESENT) == 0) {
-                if ((*e & LAZY) != 0) { *e = (flags & ~(PRESENT | COW | SHARED | DEVICE)) | LAZY | (*e & FILE); }
-                return;
-            }
-            var f = flags & ~COW;
-            if ((f & WRITABLE) != 0 && (f & (SHARED | DEVICE)) == 0 && ((*e & COW) != 0 || page_refs(frame_of(*e)) != 1)) {   // others' too (or a boot module's)
-                f = (f & ~WRITABLE) | COW;
-            }
-            *e = (*e & ADDR) | f | PRESENT;
+        let v = ld(e);
+        if ((v & PRESENT) == 0) {
+            if ((v & LAZY) != 0) { st(e, (flags & ~(PRESENT | COW | SHARED | DEVICE)) | LAZY | (v & FILE)); }
+            return;
         }
+        var f = flags & ~COW;
+        if ((f & WRITABLE) != 0 && (f & (SHARED | DEVICE)) == 0 && ((v & COW) != 0 || page_refs(frame_of(v)) != 1)) {   // others' too (or a boot module's)
+            f = (f & ~WRITABLE) | COW;
+        }
+        st(e, (v & ADDR) | f | PRESENT);
     }
 }
 
@@ -392,7 +394,7 @@ pub fn map_lazy(root: usize, start: usize, end: usize, flags: u64) bool {
     var va = start & ~(PAGE - 1);
     while (va < end) {
         if let (e = leaf(root, va, true)) {
-            unsafe { if (*e == 0) { *e = (flags & ~(PRESENT | COW)) | LAZY; } }
+            if (ld(e) == 0) { st(e, (flags & ~(PRESENT | COW)) | LAZY); }
         } else {
             return false;
         }
@@ -406,11 +408,11 @@ pub fn map_lazy(root: usize, start: usize, end: usize, flags: u64) bool {
 pub fn fault_in(root: usize, va: usize) bool {
     if (va >= USER_END) { return false; }
     if let (e = leaf(root, va, false)) {
-        let v = unsafe { *e };
+        let v = ld(e);
         if ((v & PRESENT) != 0 || (v & LAZY) == 0 || (v & FILE) != 0) { return false; }
         let pa = alloc_page();
         if (pa == 0) { return false; }
-        unsafe { *e = (pa as u64) | (v & ~LAZY) | PRESENT; }   // was not present: nothing to forget
+        st(e, (pa as u64) | (v & ~LAZY) | PRESENT);   // was not present: nothing to forget
         return true;
     }
     return false;
@@ -420,7 +422,7 @@ pub fn fault_in(root: usize, va: usize) bool {
 // for the page tables ran out.
 pub fn put_entry(root: usize, va: usize, v: u64) bool {
     if let (e = leaf(root, va, true)) {
-        unsafe { *e = v; }
+        st(e, v);
         return true;
     }
     return false;
@@ -433,23 +435,23 @@ pub fn put_entry(root: usize, va: usize, v: u64) bool {
 pub fn break_cow(root: usize, va: usize) bool {
     if (va >= USER_END) { return false; }
     if let (e = leaf(root, va, false)) {
-        let v = unsafe { *e };
+        let v = ld(e);
         if ((v & PRESENT) == 0 || (v & COW) == 0) { return false; }
         let pa = frame_of(v);
         let flags = (v & ~(ADDR | COW)) | WRITABLE;
         if (page_refs(pa) == 1) {
-            unsafe { *e = (pa as u64) | flags; }
+            st(e, (pa as u64) | flags);
         } else {
             let page = alloc_pages(0);
             if (page == 0) { return false; }
             unsafe {
                 copy_words(mut raw_slice_mut(int_to_ptr[u64](DIRECT + page), 512),
                            raw_slice(int_to_ptr[u64](DIRECT + pa), 512));
-                *e = (page as u64) | flags;
             }
+            st(e, (page as u64) | flags);
             put_page(pa);
         }
-        unsafe { if (read_cr3() == root) { write_cr3(root); } }
+        if (space() == root) { flush(); }
         return true;
     }
     return false;
@@ -470,13 +472,13 @@ pub fn next_region(root: usize, from: usize) (usize, usize, u64) {
         var gap: usize = 0;                 // the size of the absent table met, or 0
         for (shift in [3]usize{ 39, 30, 21 }) {
             if (gap == 0) {
-                let v = unsafe { *slot(table, (va >> shift) & 511) };
+                let v = tld(slot(table, (va >> shift) & 511));
                 if ((v & PRESENT) == 0) { gap = (1 as usize) << shift; } else { table = frame_of(v); }
             }
         }
         var e: u64 = 0;
         if (gap == 0) {
-            e = unsafe { *slot(table, (va >> 12) & 511) };
+            e = ld(slot(table, (va >> 12) & 511));
             if (!mapped(e)) { gap = PAGE; }
         }
         if (gap != 0) {
@@ -506,7 +508,7 @@ pub fn present_pages(root: usize) usize { return present_level(root, 3, 256); }
 fn present_level(table: usize, level: usize, entries: usize) usize {
     var n: usize = 0;
     for (i in 0..entries) {
-        let v = unsafe { *slot(table, i) };
+        let v = if (level == 0) ld(slot(table, i)) else tld(slot(table, i));
         if ((v & PRESENT) == 0) { continue; }
         n += if (level == 0) 1 else present_level(frame_of(v), level - 1, 512);
     }
@@ -532,18 +534,17 @@ pub fn unmap(root: usize, start: usize, end: usize) {
     var va = start & ~(PAGE - 1);
     while (va < end) {
         if let (e = leaf(root, va, false)) {
-            unsafe {
-                if ((*e & PRESENT) != 0) {
-                    if ((*e & DEVICE) == 0) { put_page(frame_of(*e)); }
-                    *e = 0;
-                } else if ((*e & LAZY) != 0) {
-                    *e = 0;
-                }
+            let v = ld(e);
+            if ((v & PRESENT) != 0) {
+                if ((v & DEVICE) == 0) { put_page(frame_of(v)); }
+                st(e, 0);
+            } else if ((v & LAZY) != 0) {
+                st(e, 0);
             }
         }
         va += PAGE;
     }
-    unsafe { write_cr3(read_cr3()); }       // forget the old translations
+    flush();                                // forget the old translations
 }
 
 // Frees an address space: every page and table of its lower half.
@@ -553,7 +554,7 @@ pub fn free_space(root: usize) {
 
 fn free_level(table: usize, level: usize, entries: usize) {
     for (i in 0..entries) {
-        let v = unsafe { *slot(table, i) };
+        let v = if (level == 0) ld(slot(table, i)) else tld(slot(table, i));
         if ((v & PRESENT) != 0) {
             if (level == 0) {
                 if ((v & DEVICE) == 0) { put_page(frame_of(v)); }
@@ -581,11 +582,11 @@ fn upper_leaf(root: usize, va: usize) ?*u64 {
     var table = root;
     for (shift in [2]usize{ 39, 30 }) {
         let e = slot(table, (va >> shift) & 511);
-        let v = unsafe { *e };
+        let v = tld(e);
         if ((v & PRESENT) == 0) {
             let t = alloc_page();
             if (t == 0) { return null; }
-            unsafe { *e = (t as u64) | PRESENT | WRITABLE; }
+            tst(e, (t as u64) | PRESENT | WRITABLE);
             table = t;
         } else {
             table = (v & ADDR) as usize;
@@ -610,7 +611,7 @@ pub fn map_ram(start: usize, end: usize) bool {
     while (pa < top) {
         if ((pa & (LARGE_PAGE - 1)) == 0 && pa + LARGE_PAGE <= top) {
             if let (e = upper_leaf(unsafe { kernel_root }, DIRECT + pa)) {
-                unsafe { *e = (pa as u64) | PRESENT | WRITABLE | LARGE | NO_EXEC; }
+                tst(e, (pa as u64) | PRESENT | WRITABLE | LARGE | NO_EXEC);
             } else {
                 return false;
             }
@@ -620,7 +621,7 @@ pub fn map_ram(start: usize, end: usize) bool {
             pa += PAGE;
         }
     }
-    unsafe { write_cr3(read_cr3()); }
+    flush();
     return true;
 }
 
@@ -653,7 +654,7 @@ pub fn copy_space(root: usize) usize {
     let copy = new_space();
     if (copy == 0) { return 0; }
     let ok = copy_level(root, copy, 3, 256);
-    unsafe { if (read_cr3() == root) { write_cr3(root); } }    // its pages read-only now: forget the writable translations
+    if (space() == root) { flush(); }       // its pages read-only now: forget the writable translations
     if (!ok) {
         free_space(copy);
         return 0;
@@ -663,28 +664,26 @@ pub fn copy_space(root: usize) usize {
 
 fn copy_level(from: usize, to: usize, level: usize, entries: usize) bool {
     for (i in 0..entries) {
-        let v = unsafe { *slot(from, i) };
+        let v = if (level == 0) ld(slot(from, i)) else tld(slot(from, i));
         if ((v & PRESENT) == 0) {
-            if (level == 0 && (v & LAZY) != 0) { unsafe { *slot(to, i) = v; } }   // each its own zeros, when touched
+            if (level == 0 && (v & LAZY) != 0) { st(slot(to, i), v); }   // each its own zeros, when touched
             continue;
         }
         if (level == 0 && (v & (DEVICE | SHARED)) != 0) {   // the same page, not a copy
             if ((v & SHARED) != 0) { get_page(frame_of(v)); }
-            unsafe { *slot(to, i) = v; }
+            st(slot(to, i), v);
             continue;
         }
         if (level == 0) {                                   // both have it, copied when written (a boot module's page counts no owners)
             let w = if ((v & (WRITABLE | COW)) != 0) (v & ~WRITABLE) | COW else v;
-            unsafe {
-                *slot(from, i) = w;
-                *slot(to, i) = w;
-            }
+            st(slot(from, i), w);
+            st(slot(to, i), w);
             get_page(frame_of(v));
             continue;
         }
         let page = alloc_pages(0);                          // a table of its own
         if (page == 0) { return false; }
-        unsafe { *slot(to, i) = (page as u64) | (v & ~ADDR); }
+        tst(slot(to, i), (page as u64) | (v & ~ADDR));
         zero(page, PAGE);
         if (!copy_level(frame_of(v), page, level - 1, 512)) { return false; }
     }

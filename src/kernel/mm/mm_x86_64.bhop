@@ -1,0 +1,29 @@
+// x86-64's side of mm's page tables: its entries are mm's format as they
+// are, and CR3 holds the address space, both halves of it.
+
+extern fn read_cr3() usize;
+extern fn write_cr3(root: usize);
+
+pub let BOOT_MAPPED: usize = 0x40000000;   // what boot.S maps: 1 GiB
+
+fn ld(e: *u64) u64 { return unsafe { *e }; }
+fn st(e: *u64, v: u64) { unsafe { *e = v; } }
+fn tld(e: *u64) u64 { return unsafe { *e }; }
+fn tst(e: *u64, v: u64) { unsafe { *e = v; } }
+
+// The address space loaded now, and loading another.
+pub fn space() usize { return unsafe { read_cr3() }; }
+pub fn set_space(root: usize) { unsafe { write_cr3(root); } }
+
+// Forgets every translation of the lower half (reloading CR3 does).
+pub fn flush() { unsafe { write_cr3(read_cr3()); } }
+
+// The kernel's tables, as boot.S left them.
+fn kernel_tables() usize { return unsafe { read_cr3() }; }
+
+// Every address space has the kernel's upper half in its own table.
+fn share_kernel(root: usize, kern: usize) {
+    unsafe {
+        for (i in (256 as usize)..512) { *slot(root, i) = *slot(kern, i); }
+    }
+}

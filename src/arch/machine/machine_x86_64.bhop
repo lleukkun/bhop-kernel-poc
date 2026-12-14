@@ -1,0 +1,68 @@
+// The PC, as the first kernel (kernel.bhop) sees it: COM1 by port I/O, the
+// VGA text screen, the TSC, and QEMU's isa-debug-exit. bhopc takes this
+// file for an x86-64 target and machine_aarch64.bhop for an AArch64 one.
+
+// Privileged instructions live in shims.c: BunnyHopper has no inline assembly.
+extern fn outb(port: u16, value: u8);
+extern fn inb(port: u16) u8;
+extern fn rdtsc() u64;
+extern fn qemu_exit(code: u8);
+
+pub let NAME: str = "x86-64 long mode";
+pub let CLOCK_UNIT: str = "cycles";
+
+let COM1: u16 = 0x3F8;
+let VGA_TEXT: usize = 0xB8000;
+
+pub fn serial_init() {
+    unsafe {
+        outb(COM1 + 1, 0x00);     // no interrupts
+        outb(COM1 + 3, 0x80);     // DLAB on
+        outb(COM1 + 0, 0x01);     // 115200 baud
+        outb(COM1 + 1, 0x00);
+        outb(COM1 + 3, 0x03);     // 8N1, DLAB off
+        outb(COM1 + 2, 0xC7);     // FIFO on
+        outb(COM1 + 4, 0x0B);
+    }
+}
+
+pub fn serial_byte(b: u8) {
+    unsafe {
+        while ((inb(COM1 + 5) & 0x20) == 0) {}
+        outb(COM1, b);
+    }
+}
+
+pub fn board() str { return ""; }
+
+// The time stamp counter, in cycles.
+pub fn clock() u64 { return unsafe { rdtsc() }; }
+
+// The VGA text screen: 80x25 cells of character and colour, bounds-checked.
+fn vga_clear(screen: []mut u16) {
+    for (i in 0..screen.len()) { screen[i] = 0x0720; }
+}
+
+fn vga_write(screen: []mut u16, row: usize, from: usize, text: str, colour: u8) {
+    var col = from;
+    for (b in text.bytes()) {
+        screen[row * 80 + col] = b as u16 | ((colour as u16) << 8);
+        col += 1;
+    }
+}
+
+// Two lines on the screen: the greeting in green and a note in white.
+pub fn banner(note: str) {
+    unsafe {
+        let vga = int_to_ptr[u16](VGA_TEXT);
+        vga_clear(mut raw_slice_mut(vga, 80 * 25));
+        let title = "Hello from BunnyHopper, in ";
+        vga_write(mut raw_slice_mut(vga, 80 * 25), 0, 0, title, 0x0A);
+        vga_write(mut raw_slice_mut(vga, 80 * 25), 0, title.byte_len(), NAME, 0x0A);
+        vga_write(mut raw_slice_mut(vga, 80 * 25), 0, title.byte_len() + NAME.byte_len(), "!", 0x0A);
+        vga_write(mut raw_slice_mut(vga, 80 * 25), 2, 0, note, 0x0F);
+    }
+}
+
+// Ends QEMU with status (code << 1) | 1: 33 for 0x10.
+pub fn exit(code: u8) { unsafe { qemu_exit(code); } }

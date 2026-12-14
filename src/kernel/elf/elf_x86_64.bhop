@@ -1,0 +1,4 @@
+// x86-64's ELF facts.
+let MACHINE: usize = 62;                  // EM_X86_64
+let PLATFORM: str = "x86_64";             // AT_PLATFORM
+let NOT_OURS: str = "not a 64-bit little-endian x86-64 executable";

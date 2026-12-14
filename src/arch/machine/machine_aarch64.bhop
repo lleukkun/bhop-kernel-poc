@@ -1,0 +1,106 @@
+// A Raspberry Pi, as the first kernel (kernel.bhop) sees it: the PL011 UART
+// by MMIO, the generic timer's counter, and QEMU's semihosting exit. The
+// board is told apart by its CPU (MIDR_EL1), so one image runs on either:
+//
+//   Raspberry Pi 4  BCM2711, Cortex-A72; peripherals at 0xFE000000 (the
+//                   "low peripheral" mode the firmware leaves on); UART0 on
+//                   GPIO 14 and 15, which is the one QEMU's raspi4b puts
+//                   on -serial
+//   Raspberry Pi 5  BCM2712, Cortex-A76; its own debug UART (the three-pin
+//                   connector between the HDMI ports) at 0x107D001000. The
+//                   GPIO header's UARTs are on RP1, behind PCIe.
+
+extern fn read_midr() u64;
+extern fn read_cntvct() u64;
+extern fn con_use(base: usize);
+extern fn qemu_exit(code: u8);
+
+pub let NAME: str = "AArch64 EL1";
+pub let CLOCK_UNIT: str = "timer ticks";
+
+let PART_A72: u64 = 0xD08;
+let PART_A76: u64 = 0xD0B;
+
+// Devices are reached through the direct map, like RAM (boot.S).
+const DIRECT: usize = 0xFFFF800000000000;
+const PI4_GPIO: usize = DIRECT + 0xFE200000;
+const PI4_UART: usize = DIRECT + 0xFE201000;
+const PI5_UART: usize = DIRECT + 0x107D001000;
+
+// PL011 registers.
+let DR: usize = 0x00;
+let FR: usize = 0x18;                     // flags: bit 5 is "transmit FIFO full"
+let IBRD: usize = 0x24;
+let FBRD: usize = 0x28;
+let LCRH: usize = 0x2C;
+let CR: usize = 0x30;
+let IMSC: usize = 0x38;
+let ICR: usize = 0x44;
+
+var uart: usize = 0;
+
+fn r32(at: usize) u32 { return unsafe { volatile_load(int_to_ptr[u32](at)) }; }
+fn w32(at: usize, v: u32) { unsafe { volatile_store(int_to_ptr[u32](at), v); } }
+
+fn part() u64 { return (unsafe { read_midr() } >> 4) & 0xFFF; }
+
+pub fn pi5() bool { return part() == PART_A76; }
+
+pub fn board() str {
+    let p = part();
+    if (p == PART_A72) { return "Raspberry Pi 4 (BCM2711, Cortex-A72)"; }
+    if (p == PART_A76) { return "Raspberry Pi 5 (BCM2712, Cortex-A76)"; }
+    return "an unknown AArch64 board";
+}
+
+pub fn serial_init() {
+    if (part() == PART_A76) {
+        // The firmware has set the debug UART up (uart_2ndstage or
+        // enable_uart in config.txt): keep its baud rate.
+        unsafe { uart = PI5_UART; }
+    } else {
+        unsafe { uart = PI4_UART; }
+        // GPIO 14 and 15 to their alternate function 0, TXD0 and RXD0
+        // (three bits a pin in GPFSEL1), with no pull-up or -down (two bits
+        // a pin in GPIO_PUP_PDN_CNTRL_REG0).
+        var sel = r32(PI4_GPIO + 0x04);
+        sel &= ~(((7 as u32) << 12) | ((7 as u32) << 15));
+        sel |= (4 << 12) | (4 << 15);
+        w32(PI4_GPIO + 0x04, sel);
+        var pull = r32(PI4_GPIO + 0xE4);
+        pull &= ~(((3 as u32) << 28) | ((3 as u32) << 30));
+        w32(PI4_GPIO + 0xE4, pull);
+        // 115200 baud from the 48 MHz UART clock the firmware sets:
+        // 48000000 / (16 * 115200) = 26.0417, so 26 and 0.0417 * 64 = 3.
+        let u = unsafe { uart };
+        w32(u + CR, 0);
+        w32(u + ICR, 0x7FF);
+        w32(u + IBRD, 26);
+        w32(u + FBRD, 3);
+        w32(u + LCRH, (3 << 5) | (1 << 4));   // 8 bits, FIFOs on
+        w32(u + IMSC, 0);
+        w32(u + CR, (1 << 0) | (1 << 8) | (1 << 9));   // UART, transmit, receive on
+    }
+    unsafe { con_use(uart); }
+}
+
+pub fn serial_byte(b: u8) {
+    let u = unsafe { uart };
+    if (b == 10) { serial_raw(u, 13); }   // the terminal on the other end wants CR LF
+    serial_raw(u, b);
+}
+
+fn serial_raw(u: usize, b: u8) {
+    while ((r32(u + FR) & (1 << 5)) != 0) {}
+    w32(u + DR, b as u32);
+}
+
+// The generic timer's virtual count: 54 MHz on a Pi 4, 62.5 MHz in QEMU.
+pub fn clock() u64 { return unsafe { read_cntvct() }; }
+
+// The screen is the mailbox's framebuffer: not yet.
+pub fn banner(note: str) {}
+
+// Ends QEMU through semihosting with status (code << 1) | 1, as on x86:
+// 33 for 0x10. On a real board it stops the core.
+pub fn exit(code: u8) { unsafe { qemu_exit(code); } }
