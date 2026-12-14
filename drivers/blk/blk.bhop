@@ -1,0 +1,548 @@
+// Block devices: the disks on the two ATA (IDE) channels, read and written
+// by bus-master DMA when the kernel has found the controller's (else PIO),
+// the partitions in their MBR or GPT, and the disks other drivers
+// add: SATA (ahci) and USB sticks (usb), which io and flush hand on to. Sectors are 512 bytes; buffers are physical addresses,
+// reached here through the direct map.
+
+import "kernel/mm";
+import "drivers/usb";
+import "drivers/ahci";
+import "kernel/clock";
+
+extern fn outb(port: u16, value: u8);
+extern fn inb(port: u16) u8;
+extern fn outl(port: u16, value: u32);
+extern fn io_sleep(until: u64);         // the kernel's: until an interrupt, or then
+extern fn ins16(port: u16, buf: u64, count: u64);
+extern fn outs16(port: u16, buf: u64, count: u64);
+
+fn port_out(port: u16, v: u8) { unsafe { outb(port, v); } }
+fn port_in(port: u16) u8 { return unsafe { inb(port) }; }
+fn words_in(port: u16, at: u64, n: u64) { unsafe { ins16(port, at, n); } }
+fn words_out(port: u16, at: u64, n: u64) { unsafe { outs16(port, at, n); } }
+
+pub let MAX_DEVS: usize = 32;
+pub let ATA: u8 = 1;
+pub let USB: u8 = 2;                    // a USB stick: unit is usb's storage unit
+pub let SATA: u8 = 3;                   // a disk on an AHCI controller: unit is ahci's
+
+var dev_driver: [32]u8;
+var dev_unit: [32]usize;                // ATA: channel * 2 + drive
+var dev_start: [32]u64;                 // its first sector on the disk
+var dev_size: [32]u64;                  // in sectors
+var dev_disk: [32]usize;                // the whole disk of a partition, else itself
+var dev_bsize: [32]usize;               // its disk's logical block size: 512, 4096, ...
+var dev_name: [256]u8;                  // 8 bytes each
+var dev_name_len: [32]usize;
+var dev_count: usize;                   // devices ever made: below it, each LIVE, GONE or FREE
+var dev_state: [32]u8;
+let LIVE: u8 = 0;
+let GONE: u8 = 1;                       // its disk was unplugged: requests fail
+let FREE: u8 = 2;                       // and nothing refers to it: for the next one
+
+var ata_lba48: [4]bool;
+var ata_dma: [4]bool;                   // it does DMA (IDENTIFY word 49)
+var ata_transfers: [4]u64;              // DMA transfers done
+var ata_model: [160]u8;                 // 40 bytes each, padded with spaces
+
+pub fn count() usize { return unsafe { dev_count }; }
+pub fn live(d: usize) bool { return d < unsafe { dev_count } && unsafe { dev_state[d] } == LIVE; }
+pub fn exists(d: usize) bool { return d < unsafe { dev_count } && unsafe { dev_state[d] } != FREE; }
+pub fn gone(d: usize) bool { return d < unsafe { dev_count } && unsafe { dev_state[d] } == GONE; }
+
+// Disk d unplugged: it and its partitions gone, their requests failing.
+pub fn remove_disk(d: usize) {
+    for (k in 0..unsafe { dev_count }) {
+        if (unsafe { dev_disk[k] } == d && unsafe { dev_state[k] } == LIVE) { unsafe { dev_state[k] = GONE; } }
+    }
+}
+
+// A gone device nothing refers to any more: free for the next.
+pub fn release(d: usize) {
+    if (gone(d)) { unsafe { dev_state[d] = FREE; } }
+}
+pub fn size(d: usize) u64 { return unsafe { dev_size[d] }; }
+pub fn driver(d: usize) u8 { return unsafe { dev_driver[d] }; }
+pub fn unit(d: usize) usize { return unsafe { dev_unit[d] }; }
+pub fn start(d: usize) u64 { return unsafe { dev_start[d] }; }
+pub fn disk(d: usize) usize { return unsafe { dev_disk[d] }; }
+pub fn block_size(d: usize) usize { return unsafe { dev_bsize[d] }; }
+
+// Disk d's logical blocks are bytes long (a power of two from 512 to a
+// page): addresses here stay in 512-byte sectors, and are made its blocks
+// on the way to its driver.
+pub fn set_block_size(d: usize, bytes: usize) {
+    if (bytes >= 512 && bytes <= mm.PAGE && (bytes & (bytes - 1)) == 0) { unsafe { dev_bsize[d] = bytes; } }
+}
+
+// Its name ("hda", "hda1", "sda") into buf: the length.
+pub fn name(d: usize, buf: []mut u8) usize {
+    unsafe {
+        for (k in 0..dev_name_len[d]) { buf[k] = dev_name[8 * d + k]; }
+        return dev_name_len[d];
+    }
+}
+
+// The model of ATA disk u, without its padding, into buf: the length.
+pub fn model(u: usize, buf: []mut u8) usize {
+    var len: usize = 0;
+    unsafe {
+        for (k in 0..(40 as usize)) {
+            buf[k] = ata_model[40 * u + k];
+            if (buf[k] != 32) { len = k + 1; }
+        }
+    }
+    return len;
+}
+
+// A new device; its index, or MAX_DEVS when there is no room.
+pub fn add(drv: u8, u: usize, first: u64, sectors: u64, disk_of: usize, label: []u8) usize {
+    unsafe {
+        var d = dev_count;
+        for (k in 0..dev_count) {
+            if (dev_state[k] == FREE) {
+                d = k;
+                break;
+            }
+        }
+        if (d == MAX_DEVS) { return MAX_DEVS; }
+        dev_state[d] = LIVE;
+        dev_driver[d] = drv;
+        dev_unit[d] = u;
+        dev_start[d] = first;
+        dev_size[d] = sectors;
+        dev_disk[d] = if (disk_of == MAX_DEVS) d else disk_of;
+        dev_bsize[d] = if (disk_of == MAX_DEVS) 512 else dev_bsize[disk_of];
+        let len = if (label.len() > 8) 8 else label.len();
+        for (k in 0..len) { dev_name[8 * d + k] = label[k]; }
+        dev_name_len[d] = len;
+        if (d == dev_count) { dev_count = d + 1; }
+        return d;
+    }
+}
+
+// ---- ATA ----------------------------------------------------------------------
+
+fn base(ch: usize) u16 { return if (ch == 0) 0x1F0 else 0x170; }
+fn ctrl(ch: usize) u16 { return if (ch == 0) 0x3F6 else 0x376; }
+
+// The 400 ns a drive needs after it is selected: four reads of the
+// alternate status.
+fn settle(ch: usize) {
+    for (_ in 0..(4 as usize)) { _ = port_in(ctrl(ch)); }
+}
+
+// The status once the drive is not busy, or 0xFF if it stays busy.
+fn not_busy(ch: usize) u8 {
+    for (_ in 0..(10000000 as usize)) {
+        let s = port_in(base(ch) + 7);
+        if ((s & 0x80) == 0) { return s; }
+    }
+    return 0xFF;
+}
+
+// Waits for the drive to want data (DRQ): whether it did, without an error.
+fn data_ready(ch: usize) bool {
+    for (_ in 0..(10000000 as usize)) {
+        let s = port_in(base(ch) + 7);
+        if ((s & 0x80) != 0) { continue; }
+        if ((s & 0x21) != 0) { return false; }                 // ERR, DF
+        if ((s & 0x08) != 0) { return true; }
+    }
+    return false;
+}
+
+fn pick(ch: usize, drv: usize, bits: u8) {
+    port_out(base(ch) + 6, bits | ((drv as u8) << 4));
+    settle(ch);
+}
+
+// IDENTIFY DEVICE: whether an ATA disk is there; a CD (ATAPI) is not one.
+fn identify(ch: usize, drv: usize) bool {
+    let b = base(ch);
+    if (port_in(b + 7) == 0xFF) { return false; }                   // nothing on the channel
+    port_out(ctrl(ch), 2);                                          // nIEN: no interrupts, we poll
+    pick(ch, drv, 0xA0);
+    for (r in (2 as u16)..6) { port_out(b + r, 0); }
+    port_out(b + 7, 0xEC);
+    if (port_in(b + 7) == 0) { return false; }                      // no drive
+    if (not_busy(ch) == 0xFF) { return false; }
+    if (port_in(b + 4) != 0 || port_in(b + 5) != 0) { return false; }  // ATAPI or SATA signature
+    if (!data_ready(ch)) { return false; }
+    var id = [256]u16{};
+    words_in(b, unsafe { ptr_to_int(ptr_of(mut id)) } as u64, 256);
+    let u = ch * 2 + drv;
+    let lba48 = (id[83] & 0x400) != 0;
+    let sectors: u64 = if (lba48) (id[100] as u64) | ((id[101] as u64) << 16) | ((id[102] as u64) << 32) | ((id[103] as u64) << 48)
+                       else (id[60] as u64) | ((id[61] as u64) << 16);
+    if (sectors == 0) { return false; }
+    unsafe {
+        ata_lba48[u] = lba48;
+        ata_dma[u] = (id[49] & 0x100) != 0;
+        for (k in 0..(20 as usize)) {
+            ata_model[40 * u + 2 * k] = (id[27 + k] >> 8) as u8;
+            ata_model[40 * u + 2 * k + 1] = (id[27 + k] & 0xFF) as u8;
+        }
+    }
+    var label = [3]u8{ 104, 100, 97 + u as u8 };                // hda, hdb, ...
+    _ = add(ATA, u, 0, sectors, MAX_DEVS, label[..]);
+    return true;
+}
+
+// ---- bus-master DMA (the PCI IDE controller's) ---------------------------------------
+
+// Each channel's bus master registers at bm + 8 * ch: command (start,
+// direction), status (active, error, interrupt), and the physical address
+// of its table of regions (PRDT): 8 bytes each, an address and a length
+// (0: 64 KiB), none across 64 KiB, below 4 GiB, the last one flagged.
+// A transfer to or from memory above 4 GiB goes through the channel's
+// bounce buffer, which is below (as the tables are).
+var bm: u16;                            // 0: no bus master, PIO
+var prdt: [2]usize;                     // physical, a page each
+var bounce: [2]usize;                   // physical: BOUNCE_ORDER's pages each, below 4 GiB
+let BOUNCE_ORDER: usize = 5;            // 128 KiB: 256 sectors, the most one command moves
+var ide_irq: bool;                      // the channels interrupt: waits sleep
+var irq_seen: [2]bool;
+
+// The kernel found the controller: its bus master ports at port; whether
+// the drives' interrupts come (IRQ 14 and 15). Disks that can do DMA do.
+pub fn use_dma(port: u16, interrupts: bool) {
+    for (ch in 0..(2 as usize)) {
+        let page = mm.alloc_dma32(0);
+        let buf = mm.alloc_dma32(BOUNCE_ORDER);
+        if (page == 0 || buf == 0) { return; }
+        mm.zero(page, mm.PAGE);
+        unsafe {
+            prdt[ch] = page;
+            bounce[ch] = buf;
+        }
+    }
+    unsafe {
+        bm = port;
+        ide_irq = interrupts;
+    }
+    for (ch in 0..(2 as usize)) {
+        port_out(port + 8 * ch as u16 + 2, 6);              // error and interrupt cleared
+        if (interrupts) { port_out(ctrl(ch), 0); }          // nIEN off: the drive interrupts
+    }
+}
+
+pub fn dma(u: usize) bool { return unsafe { bm != 0 && ata_dma[u] }; }
+pub fn transfers(u: usize) u64 { return unsafe { ata_transfers[u] }; }
+
+// IRQ 14 (channel 0) or 15: the drive's interrupt taken (its status read)
+// for what waits on it.
+pub fn ide_interrupt(ch: usize) {
+    unsafe { irq_seen[ch] = true; }
+    _ = port_in(base(ch) + 7);
+    if (unsafe { bm } != 0) { port_out(unsafe { bm } + 8 * ch as u16 + 2, 4); }
+}
+
+// The regions of len bytes at pa into channel ch's table: whether they fit.
+fn fill_prdt(ch: usize, pa: usize, len: usize) bool {
+    if (pa + len > mm.DMA32_END) { return false; }          // 32-bit addresses
+    let t = mm.DIRECT + unsafe { prdt[ch] };
+    var at = pa;
+    var left = len;
+    var n: usize = 0;
+    while (left > 0) {
+        if (8 * (n + 1) > mm.PAGE) { return false; }
+        let piece = min_usize(left, 0x10000 - (at & 0xFFFF));
+        left -= piece;
+        unsafe {
+            *int_to_ptr[u32](t + 8 * n) = at as u32;
+            *int_to_ptr[u32](t + 8 * n + 4) = ((piece & 0xFFFF) | (if (left == 0) 0x80000000 as usize else 0)) as u32;
+        }
+        at += piece;
+        n += 1;
+    }
+    return true;
+}
+
+// count sectors (1 to 256) from lba of ATA disk u to or from pa by DMA:
+// whether it worked.
+fn ata_dma_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
+    let (ch, drv) = (u / 2, u % 2);
+    let b = base(ch);
+    let r = unsafe { bm } + 8 * ch as u16;
+    let lba48 = unsafe { ata_lba48[u] };
+    let len = 512 * count;
+    let high = pa + len > mm.DMA32_END;                     // through the bounce buffer
+    let at = if (high) unsafe { bounce[ch] } else pa;
+    if (high && len > (mm.PAGE << BOUNCE_ORDER)) { return false; }
+    if (high && write) { copy_phys(at, pa, len); }
+    if (!fill_prdt(ch, at, len)) { return false; }
+    if (not_busy(ch) == 0xFF) { return false; }
+    unsafe { outl(r + 4, prdt[ch] as u32); }
+    let dir: u8 = if (write) 0 else 8;                      // 8: to memory
+    port_out(r, dir);
+    port_out(r + 2, 6);
+    unsafe { irq_seen[ch] = false; }
+    if (lba48) {
+        pick(ch, drv, 0x40);
+        port_out(b + 2, ((count >> 8) & 0xFF) as u8);
+        port_out(b + 3, ((lba >> 24) & 0xFF) as u8);
+        port_out(b + 4, ((lba >> 32) & 0xFF) as u8);
+        port_out(b + 5, ((lba >> 40) & 0xFF) as u8);
+        port_out(b + 2, (count & 0xFF) as u8);
+        port_out(b + 3, (lba & 0xFF) as u8);
+        port_out(b + 4, ((lba >> 8) & 0xFF) as u8);
+        port_out(b + 5, ((lba >> 16) & 0xFF) as u8);
+        port_out(b + 7, if (write) 0x35 else 0x25);                 // WRITE/READ DMA EXT
+    } else {
+        if (lba + count as u64 > 0x10000000) { return false; }
+        pick(ch, drv, 0xE0 | ((lba >> 24) & 0x0F) as u8);
+        port_out(b + 2, (count & 0xFF) as u8);
+        port_out(b + 3, (lba & 0xFF) as u8);
+        port_out(b + 4, ((lba >> 8) & 0xFF) as u8);
+        port_out(b + 5, ((lba >> 16) & 0xFF) as u8);
+        port_out(b + 7, if (write) 0xCA else 0xC8);                 // WRITE/READ DMA
+    }
+    port_out(r, dir | 1);                                   // start
+    // Until the controller is done (no longer active, or interrupting) and
+    // the drive no longer busy: asleep, if the interrupt will wake us.
+    let until = clock.ns() + 5000000000;
+    var good = false;
+    while (clock.ns() < until) {
+        let s = port_in(r + 2);
+        if ((s & 2) != 0) { break; }                        // a bus error
+        if ((s & 1) == 0 || (s & 4) != 0 || unsafe { irq_seen[ch] }) {
+            let ds = port_in(ctrl(ch));                     // alternate status: no interrupt acknowledged
+            if ((ds & 0x80) == 0) {
+                good = (ds & 0x21) == 0;
+                break;
+            }
+        }
+        if (unsafe { ide_irq }) { unsafe { io_sleep(until); } }
+    }
+    port_out(r, dir);                                       // stopped
+    port_out(r + 2, 6);
+    _ = port_in(b + 7);                                     // the drive's interrupt acknowledged
+    if (good && high && !write) { copy_phys(pa, at, len); }
+    if (good) { unsafe { ata_transfers[u] += 1; } }
+    return good;
+}
+
+// len bytes (a multiple of 8) from physical from to physical to.
+fn copy_phys(to: usize, from: usize, len: usize) {
+    for (k in 0..(len >> 3)) {
+        unsafe { *int_to_ptr[u64](mm.DIRECT + to + 8 * k) = *int_to_ptr[u64](mm.DIRECT + from + 8 * k); }
+    }
+}
+
+// count sectors (1 to 256) from lba of ATA disk u to or from pa: by DMA
+// if it can, and by PIO if that fails.
+fn ata_io(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
+    if (dma(u) && ata_dma_io(u, lba, count, pa, write)) { return true; }
+    return ata_pio(u, lba, count, pa, write);
+}
+
+fn ata_pio(u: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
+    let (ch, drv) = (u / 2, u % 2);
+    let b = base(ch);
+    let lba48 = unsafe { ata_lba48[u] };
+    if (!lba48 && lba + count as u64 > 0x10000000) { return false; }
+    if (not_busy(ch) == 0xFF) { return false; }
+    if (lba48) {
+        pick(ch, drv, 0x40);
+        port_out(b + 2, ((count >> 8) & 0xFF) as u8);
+        port_out(b + 3, ((lba >> 24) & 0xFF) as u8);
+        port_out(b + 4, ((lba >> 32) & 0xFF) as u8);
+        port_out(b + 5, ((lba >> 40) & 0xFF) as u8);
+        port_out(b + 2, (count & 0xFF) as u8);
+        port_out(b + 3, (lba & 0xFF) as u8);
+        port_out(b + 4, ((lba >> 8) & 0xFF) as u8);
+        port_out(b + 5, ((lba >> 16) & 0xFF) as u8);
+        port_out(b + 7, if (write) 0x34 else 0x24);                 // WRITE/READ SECTORS EXT
+    } else {
+        pick(ch, drv, 0xE0 | ((lba >> 24) & 0x0F) as u8);
+        port_out(b + 2, (count & 0xFF) as u8);
+        port_out(b + 3, (lba & 0xFF) as u8);
+        port_out(b + 4, ((lba >> 8) & 0xFF) as u8);
+        port_out(b + 5, ((lba >> 16) & 0xFF) as u8);
+        port_out(b + 7, if (write) 0x30 else 0x20);
+    }
+    for (i in 0..count) {
+        if (!data_ready(ch)) { return false; }
+        let at = (mm.DIRECT + pa + 512 * i) as u64;
+        if (write) { words_out(b, at, 256); } else { words_in(b, at, 256); }
+    }
+    if (write) {
+        let s = not_busy(ch);
+        if (s == 0xFF || (s & 0x21) != 0) { return false; }
+    }
+    return true;
+}
+
+// FLUSH CACHE (EXT): what the disk has been given is on it.
+fn ata_flush(u: usize) bool {
+    let (ch, drv) = (u / 2, u % 2);
+    if (not_busy(ch) == 0xFF) { return false; }
+    pick(ch, drv, 0xA0);
+    port_out(base(ch) + 7, if (unsafe { ata_lba48[u] }) 0xEA else 0xE7);
+    let s = not_busy(ch);
+    return s != 0xFF && (s & 0x21) == 0;
+}
+
+// ---- reading and writing ----------------------------------------------------------
+
+// count sectors from sector lba of device d into (write: from) physical
+// memory at pa: whether it worked.
+pub fn io(d: usize, lba: u64, count: usize, pa: usize, write: bool) bool {
+    if (!live(d) || lba + count as u64 > size(d)) { return false; }
+    let at = start(d) + lba;
+    let k = (block_size(d) / 512) as u64;
+    if (k == 1) { return blocks(d, at, count, pa, write); }
+    if (at % k == 0 && (count as u64) % k == 0) { return blocks(d, at / k, count / k as usize, pa, write); }
+    // Not on the disk's blocks: through a bounce buffer, the blocks around
+    // it read, and for a write changed and written back.
+    let bs = block_size(d);
+    let bounce = mm.alloc_pages(4);
+    if (bounce == 0) { return false; }
+    let room = (mm.PAGE << 4) / bs;                         // blocks it holds
+    var done: usize = 0;
+    var good = true;
+    while (done < count && good) {
+        let s = at + done as u64;                           // sector
+        let first = s / k;                                  // its block
+        let skip = ((s % k) * 512) as usize;                // bytes into it
+        let n = min_usize(count - done, (room * bs - skip) / 512);
+        let nb = (skip + 512 * n + bs - 1) / bs;
+        good = blocks(d, first, nb, bounce, false);
+        if (good) {
+            if (write) {
+                copy_pa(bounce + skip, pa + 512 * done, 512 * n);
+                good = blocks(d, first, nb, bounce, true);
+            } else {
+                copy_pa(pa + 512 * done, bounce + skip, 512 * n);
+            }
+        }
+        done += n;
+    }
+    mm.free_pages(bounce, 4);
+    return good;
+}
+
+fn min_usize(a: usize, b: usize) usize { return if (a < b) a else b; }
+
+fn copy_pa(to: usize, from: usize, len: usize) {
+    unsafe { copy_bytes(mut raw_slice_mut(int_to_ptr[u8](mm.DIRECT + to), len), raw_slice(int_to_ptr[u8](mm.DIRECT + from), len)); }
+}
+
+fn copy_bytes(dst: []mut u8, src: []u8) {
+    for (i in 0..src.len()) { dst[i] = src[i]; }
+}
+
+// n of disk d's own blocks from block b, to or from physical memory at
+// pa, by its driver: whether it worked.
+fn blocks(d: usize, b: u64, n: usize, pa: usize, write: bool) bool {
+    unsafe {
+        if (dev_driver[d] == USB) { return usb.storage_io(dev_unit[d], b, n, pa, write); }
+        if (dev_driver[d] == SATA) { return ahci.io(dev_unit[d], b, n, pa, write); }
+        if (dev_driver[d] != ATA) { return false; }
+    }
+    var done: usize = 0;
+    while (done < n) {
+        let c = min_usize(n - done, 128);
+        if (!ata_io(unit(d), b + done as u64, c, pa + 512 * done, write)) { return false; }
+        done += c;
+    }
+    return true;
+}
+
+// Makes the disk of device d keep what it was given: whether it did.
+pub fn flush(d: usize) bool {
+    if (!live(d)) { return false; }
+    if (unsafe { dev_driver[d] } == USB) { return usb.storage_flush(unsafe { dev_unit[d] }); }
+    if (unsafe { dev_driver[d] } == SATA) { return ahci.flush(unsafe { dev_unit[d] }); }
+    if (unsafe { dev_driver[d] } != ATA) { return true; }
+    return ata_flush(unsafe { dev_unit[d] });
+}
+
+// Partition number k of disk d, sectors first to first + n - 1, as a device
+// of its own: hda1, hda12, ...
+fn add_partition(d: usize, k: usize, first: u64, n: u64) {
+    if (n == 0 || first == 0 || first + n > size(d)) { return; }
+    var label = [8]u8{};
+    var len = name(d, mut label[..]);
+    if (k >= 100) {
+        label[len] = 48 + (k / 100) as u8;
+        len += 1;
+    }
+    if (k >= 10) {
+        label[len] = 48 + (k / 10 % 10) as u8;
+        len += 1;
+    }
+    label[len] = 48 + (k % 10) as u8;
+    _ = add(driver(d), unit(d), start(d) + first, n, d, label[..len + 1]);
+}
+
+fn rd8(at: usize) u8 { return unsafe { *int_to_ptr[u8](at) }; }
+fn rd32(at: usize) u64 { return unsafe { *int_to_ptr[u32](at) } as u64; }
+fn rd64(at: usize) u64 { return unsafe { *int_to_ptr[u64](at) }; }
+
+// The partitions of disk d: those of its GPT if its MBR is a protective
+// one (type 0xEE), else the MBR's four (extended ones not followed). Both
+// count in the disk's own blocks.
+fn partitions(d: usize) {
+    let page = mm.alloc_page();
+    if (page == 0) { return; }
+    let at = mm.DIRECT + page;
+    let k = (block_size(d) / 512) as u64;
+    if (io(d, 0, k as usize, page, false) && rd8(at + 510) == 0x55 && rd8(at + 511) == 0xAA) {
+        var gpt = false;
+        for (i in 0..(4 as usize)) {
+            if (rd8(at + 446 + 16 * i + 4) == 0xEE) { gpt = true; }
+        }
+        if (gpt) {
+            gpt_partitions(d, page);
+        } else {
+            for (i in 0..(4 as usize)) {
+                let e = at + 446 + 16 * i;
+                let (boot, kind) = (rd8(e), rd8(e + 4));
+                if (kind == 0 || kind == 0x05 || kind == 0x0F || kind == 0x85) { continue; }   // empty, extended
+                if (boot != 0 && boot != 0x80) { continue; }
+                add_partition(d, i + 1, rd32(e + 8) * k, rd32(e + 12) * k);
+            }
+        }
+    }
+    mm.free_pages(page, 0);
+}
+
+// The GPT at block 1 of disk d, read through the page at page: its used
+// entries, numbered from 1 as they come.
+fn gpt_partitions(d: usize, page: usize) {
+    let at = mm.DIRECT + page;
+    let bs = block_size(d) as u64;
+    let k = bs / 512;
+    if (!io(d, k, k as usize, page, false)) { return; }
+    if (rd64(at) != 0x5452415020494645) { return; }          // "EFI PART"
+    let (table, count, esize) = (rd64(at + 72), rd32(at + 80), rd32(at + 84));
+    if (esize < 128 || esize > bs || (bs % esize) != 0 || count > 256) { return; }
+    let per = bs / esize;
+    var block: u64 = NO_SECTOR;
+    for (j in 0..(count as usize)) {
+        let want = table + (j as u64) / per;
+        if (want != block) {
+            if (!io(d, want * k, k as usize, page, false)) { return; }
+            block = want;
+        }
+        let e = at + (j % per as usize) * esize as usize;
+        if (rd64(e) == 0 && rd64(e + 8) == 0) { continue; }   // no type: unused
+        let (first, last) = (rd64(e + 32), rd64(e + 40));
+        if (last < first) { continue; }
+        add_partition(d, j + 1, first * k, (last - first + 1) * k);
+    }
+}
+
+let NO_SECTOR: u64 = 0xFFFFFFFFFFFFFFFF;
+
+// Finds the ATA disks and their partitions.
+pub fn init() {
+    for (u in 0..(4 as usize)) {
+        if (identify(u / 2, u % 2)) { partitions(unsafe { dev_count } - 1); }
+    }
+}
+
+// The partitions of a device another driver added.
+pub fn find_partitions(d: usize) { partitions(d); }

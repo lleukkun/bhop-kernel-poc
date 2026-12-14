@@ -163,7 +163,7 @@ exec "$d/firefox/firefox-bin" --no-remote --profile /tmp/ff-profile "$@"
 SH
 chmod +x "$tree/run-firefox"
 # Its icon at the panel's size, for /bin/desktop's launcher.
-python3 ../assets/pngscale.py "$tree/firefox/browser/chrome/icons/default/default32.png" 24 "$tree/firefox-24.png"
+python3 ../tools/pngscale.py "$tree/firefox/browser/chrome/icons/default/default32.png" 24 "$tree/firefox-24.png"
 size=$(du -sm "$tree" | cut -f1)
 rm -f "$img"
 mkfs.ext2 -q -F -b 4096 -L firefox -d "$tree" "$img" "$((size + size / 4 + 64))M"

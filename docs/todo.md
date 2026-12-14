@@ -1,32 +1,20 @@
 # To do
 
-## Organize the tree: drivers in `drivers/`, less at the top
+## Split `os.bhop`
 
-The top level has grown to some 50 entries: every module of the kernel is
-a directory of its own beside the demos, the test scripts and the tools.
-A layout to move to:
+The tree is organized (`arch/x86/`, `kernel/`, `drivers/`, `demos/`,
+`tests/`, `tools/`); `os.bhop` itself, at about 12 000 lines, is still one
+module: the console and terminal, processes and signals, files and
+`/proc`/`/sys`, sockets and netlink, DRM and evdev, sound, the splash
+screen. Splitting it is more than moving text: imports must not form
+cycles, and a module sees only another's `pub` declarations, while these
+parts call each other both ways (a system call reaches files, files reach
+sockets and pipes, all of them wait and wake through the scheduler). It
+wants layers, from the bottom: console output and the kernel's
+messages, user memory access (`user_ok`), waiting and waking (`block`,
+`wake`); then files and descriptors; then the kinds of file (pipes,
+sockets, DRM, evdev, `/dev/dsp`), each given its operations rather than
+called by name; the system call table on top.
 
-- `drivers/`: the device drivers, one directory each, as now:
-  `ahci`, `blk` (IDE), `bochs`, `e1000`, `usb` (xHCI), `vga`, `pci`. The
-  x86-only ones (`apic`, and the PIT, i8042 and CMOS code that is still
-  in `os.bhop`) under `arch/x86/` (or `drivers/x86/`), so that what an
-  arm64 kernel replaces is in one place.
-- The kernel's own modules (`mm`, `pages`, `elf`, `ext2`, `net`, `clock`,
-  `acpi`) under `kernel/`, or left at the top once the rest has moved.
-- `os.bhop` itself, at about 12 000 lines, split: the console and
-  terminal, processes and signals, files and `/proc`/`/sys`, sockets and
-  netlink, DRM and evdev, the splash screen.
-- `tests/`: the `os-*-test.sh` and `os-*-test.py` scripts (and
-  `os-screenshot.py`), with `os-test.sh` running them.
-- `demos/`: the mode 13h demos and their modules (`kernel.bhop`,
-  `demo.bhop`, `bunny.bhop`, `fbbunny.bhop`, `wlbunny.bhop`, `gfx/`,
-  `hop/`, `wayland/`), and `run.sh`, `record.py`, `screenshot.py`.
-- `tools/`: build helpers like `assets/png2bgra.py` and
-  `assets/pngscale.py`.
-
-`bhopc` takes a path: `import "drivers/hda"` finds `drivers/hda/` beside
-the root file, and the module in it still imports `"mm"` from beside the
-root file too, so moving a driver changes its importers' `import` lines
-and nothing else. `drivers/hda`, the sound card's, is the first one
-there. `build.sh`, `os-run.sh`, the tests and `user/*.sh` refer to the
-paths too.
+The x86-only code still in `os.bhop` (the PIT, the i8042 keyboard and
+mouse, CMOS, port I/O) belongs under `arch/x86/` too.

@@ -1,4 +1,4 @@
-// A hopping 3D bunny in VGA mode 13h, straight from the kernel: hop/hop.bhop
+// A hopping 3D bunny in VGA mode 13h, straight from the kernel: demos/hop
 // renders each frame, which is copied to video memory with volatile_store
 // (vga.blit).
 //
@@ -6,8 +6,8 @@
 // after one lap and `record` hands one lap, at 20 frames a second of exact
 // time (60 with `fps60`), to record.py.
 
-import "hop";
-import "vga";
+import "demos/hop";
+import "drivers/vga";
 
 extern fn qemu_exit(code: u8);
 

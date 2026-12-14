@@ -17,9 +17,9 @@
 // the start: `written` how far the ring has sound, `played` how far the
 // stream has read (from its link position, LPIB).
 
-import "mm";
-import "pci";
-import "clock";
+import "kernel/mm";
+import "drivers/pci";
+import "kernel/clock";
 
 fn r8(off: usize) usize { unsafe { return volatile_load(int_to_ptr[u8](regs + off)) as usize; } }
 fn r16(off: usize) usize { unsafe { return volatile_load(int_to_ptr[u16](regs + off)) as usize; } }

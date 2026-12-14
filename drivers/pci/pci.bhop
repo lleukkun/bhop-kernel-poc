@@ -1,0 +1,199 @@
+// The PCI devices: found by walking the buses from bus 0 through the
+// bridges, with their class, their memory and I/O regions (BARs) sized,
+// and memory decoding and bus mastering turned on for a driver that wants
+// them.
+//
+// Configuration space is read and written by cfg_read and cfg_write alone:
+// here through the PC's ports 0xCF8 and 0xCFC; on a machine without them
+// (arm64) through ECAM, memory where every function's 4 KiB of
+// configuration space is mapped, which those two would use instead.
+
+import "kernel/mm";
+
+extern fn outl(port: u16, value: u32);
+extern fn inl(port: u16) u32;
+
+fn cfg_read(bus: usize, dev: usize, fun: usize, off: usize) u32 {
+    let addr = 0x80000000 | (bus << 16) | (dev << 11) | (fun << 8) | (off & 0xFC);
+    unsafe {
+        outl(0xCF8, addr as u32);
+        return inl(0xCFC);
+    }
+}
+
+fn cfg_write(bus: usize, dev: usize, fun: usize, off: usize, v: u32) {
+    let addr = 0x80000000 | (bus << 16) | (dev << 11) | (fun << 8) | (off & 0xFC);
+    unsafe {
+        outl(0xCF8, addr as u32);
+        outl(0xCFC, v);
+    }
+}
+
+// ---- the devices ------------------------------------------------------------------
+
+pub let MAX: usize = 64;
+
+var p_bus: [64]u8;
+var p_dev: [64]u8;
+var p_fun: [64]u8;
+var p_id: [64]u32;                      // device << 16 | vendor
+var p_class: [64]u32;                   // class << 16 | subclass << 8 | prog-if
+var p_count: usize;
+
+pub fn count() usize { return unsafe { p_count }; }
+pub fn vendor(i: usize) usize { return unsafe { p_id[i] & 0xFFFF } as usize; }
+pub fn device(i: usize) usize { return unsafe { p_id[i] >> 16 } as usize; }
+pub fn class(i: usize) usize { return unsafe { p_class[i] } as usize; }
+
+// Where device i is: bus, device, function.
+pub fn location(i: usize) (usize, usize, usize) {
+    return unsafe { (p_bus[i] as usize, p_dev[i] as usize, p_fun[i] as usize) };
+}
+
+pub fn read32(i: usize, off: usize) u32 {
+    return unsafe { cfg_read(p_bus[i] as usize, p_dev[i] as usize, p_fun[i] as usize, off) };
+}
+
+pub fn write32(i: usize, off: usize, v: u32) {
+    unsafe { cfg_write(p_bus[i] as usize, p_dev[i] as usize, p_fun[i] as usize, off, v); }
+}
+
+// The first device from index from on with class code cls (class,
+// subclass and programming interface, 24 bits): its index, or MAX.
+pub fn find(cls: usize, from: usize) usize {
+    for (i in from..count()) {
+        if (class(i) == cls) { return i; }
+    }
+    return MAX;
+}
+
+// BAR k of device i: (its address, its size, whether it is I/O ports);
+// size 0 if it has none. A 64-bit BAR takes k and k + 1.
+pub fn bar(i: usize, k: usize) (usize, usize, bool) {
+    let off = 0x10 + 4 * k;
+    let lo = read32(i, off);
+    if ((lo & 1) != 0) {                                    // I/O ports
+        write32(i, off, 0xFFFFFFFF);
+        let mask = read32(i, off) & 0xFFFFFFFC;
+        write32(i, off, lo);
+        let size = ((~mask) & 0xFFFF) as usize + 1;
+        return ((lo & 0xFFFFFFFC) as usize, if (mask == 0) 0 else size, true);
+    }
+    let wide = ((lo >> 1) & 3) == 2;
+    var hi: u32 = 0;
+    if (wide) { hi = read32(i, off + 4); }
+    // Sizing: what stays set after writing ones. Decoding is off meanwhile.
+    let cmd = read32(i, 4);
+    write32(i, 4, cmd & ~(3 as u32));
+    write32(i, off, 0xFFFFFFFF);
+    var mask = (read32(i, off) & 0xFFFFFFF0) as u64;
+    write32(i, off, lo);
+    if (wide) {
+        write32(i, off + 4, 0xFFFFFFFF);
+        mask |= (read32(i, off + 4) as u64) << 32;
+        write32(i, off + 4, hi);
+    } else {
+        mask |= 0xFFFFFFFF00000000;
+    }
+    write32(i, 4, cmd);
+    if (mask == 0xFFFFFFFF00000000 || mask == 0) { return (0, 0, false); }
+    let addr = ((lo & 0xFFFFFFF0) as usize) | ((hi as usize) << 32);
+    return (addr, ((~mask) + 1) as usize, false);
+}
+
+// Lets device i answer at its memory regions and reach memory itself (DMA).
+pub fn enable(i: usize) {
+    write32(i, 4, (read32(i, 4) & 0xFFFF) | 0x6);         // memory space, bus master
+}
+
+// The capability id of device i, if it has one: its offset, or 0.
+fn capability(i: usize, id: usize) usize {
+    if ((read32(i, 4) & 0x100000) == 0) { return 0; }      // no capability list
+    var at = (read32(i, 0x34) & 0xFC) as usize;
+    var n: usize = 0;
+    while (at != 0 && n < 48) {
+        let h = read32(i, at);
+        if ((h & 0xFF) as usize == id) { return at; }
+        at = ((h >> 8) & 0xFC) as usize;
+        n += 1;
+    }
+    return 0;
+}
+
+// Makes device i interrupt by writing data to address (MSI, or the first
+// entry of MSI-X), its pin's interrupt off: whether it can. The address
+// and data are the machine's: what its interrupt controller takes.
+pub fn enable_msi(i: usize, address: usize, data: u32) bool {
+    let m = capability(i, 0x05);
+    if (m != 0) {
+        let control = read32(i, m) >> 16;
+        write32(i, m + 4, (address & 0xFFFFFFFF) as u32);
+        if ((control & 0x80) != 0) {                        // 64-bit addresses
+            write32(i, m + 8, (address >> 32) as u32);
+            write32(i, m + 12, data);
+        } else {
+            write32(i, m + 8, data);
+        }
+        let on = (control & ~(0x70 as u32)) | 1;            // one message, enabled
+        write32(i, m, (read32(i, m) & 0xFFFF) | (on << 16));
+        write32(i, 4, read32(i, 4) | 0x400);                // INTx off
+        return true;
+    }
+    let x = capability(i, 0x11);
+    if (x == 0) { return false; }
+    let t = read32(i, x + 4) as usize;
+    let (addr, size, io) = bar(i, t & 7);
+    if (io || size == 0) { return false; }
+    let table = mm.map_device(addr, size);
+    if (table == 0) { return false; }
+    let e = table + (t & ~(7 as usize));
+    unsafe {
+        volatile_store(int_to_ptr[u32](e), (address & 0xFFFFFFFF) as u32);
+        volatile_store(int_to_ptr[u32](e + 4), (address >> 32) as u32);
+        volatile_store(int_to_ptr[u32](e + 8), data);
+        volatile_store(int_to_ptr[u32](e + 12), 0);         // not masked
+    }
+    let control = (read32(i, x) >> 16) & ~(0x4000 as u32);  // the function not masked
+    write32(i, x, (read32(i, x) & 0xFFFF) | ((control | 0x8000) << 16));
+    write32(i, 4, read32(i, 4) | 0x400);
+    return true;
+}
+
+// ---- finding them -------------------------------------------------------------------
+
+fn add(bus: usize, dev: usize, fun: usize) {
+    unsafe {
+        if (p_count == MAX) { return; }
+        let n = p_count;
+        p_bus[n] = bus as u8;
+        p_dev[n] = dev as u8;
+        p_fun[n] = fun as u8;
+        p_id[n] = cfg_read(bus, dev, fun, 0);
+        p_class[n] = cfg_read(bus, dev, fun, 8) >> 8;
+        p_count = n + 1;
+    }
+}
+
+fn scan_bus(bus: usize, depth: usize) {
+    for (dev in 0..(32 as usize)) {
+        if ((cfg_read(bus, dev, 0, 0) & 0xFFFF) == 0xFFFF) { continue; }
+        let multi = ((cfg_read(bus, dev, 0, 0x0C) >> 16) & 0x80) != 0;
+        let funs: usize = if (multi) 8 else 1;
+        for (fun in 0..funs) {
+            let id = cfg_read(bus, dev, fun, 0);
+            if ((id & 0xFFFF) == 0xFFFF) { continue; }
+            add(bus, dev, fun);
+            let cls = cfg_read(bus, dev, fun, 8) >> 16;
+            let header = (cfg_read(bus, dev, fun, 0x0C) >> 16) & 0x7F;
+            if (cls == 0x0604 && header == 1 && depth < 8) {          // a PCI-to-PCI bridge
+                let secondary = ((cfg_read(bus, dev, fun, 0x18) >> 8) & 0xFF) as usize;
+                if (secondary > bus) { scan_bus(secondary, depth + 1); }
+            }
+        }
+    }
+}
+
+pub fn init() {
+    unsafe { p_count = 0; }
+    scan_bus(0, 0);
+}

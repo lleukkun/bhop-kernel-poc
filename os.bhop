@@ -4,9 +4,9 @@
 // each a task with its own kernel stack, switched round-robin when the
 // timer ends a time slice or the task blocks (see "tasks" below).
 //
-// - mm/mm.bhop: a buddy allocator for physical memory, and page tables;
-// - elf/elf.bhop: the ELF loader and the initial stack;
-// - vga/vga.bhop: the VGA registers, for /dev/fb0;
+// - kernel/mm: a buddy allocator for physical memory, and page tables;
+// - kernel/elf: the ELF loader and the initial stack;
+// - drivers/vga: the VGA registers, for /dev/fb0;
 // - here: the console, the files, the CPU tables, processes and tasks, the
 //   timer, the Linux system calls, exceptions, and a kernel monitor. os.S has the entry
 //   points the CPU jumps to.
@@ -18,21 +18,21 @@
 // console is the serial port, mirrored on the VGA text screen. At boot
 // /bin/sh runs, if there is one, and when it ends, the kernel monitor.
 
-import "mm";
-import "elf";
-import "vga";
-import "blk";
-import "ext2";
-import "pages";
-import "clock";
-import "pci";
-import "acpi";
-import "apic";
-import "usb";
-import "ahci";
-import "bochs";
-import "e1000";
-import "net";
+import "kernel/mm";
+import "kernel/elf";
+import "drivers/vga";
+import "drivers/blk";
+import "kernel/ext2";
+import "kernel/pages";
+import "kernel/clock";
+import "drivers/pci";
+import "kernel/acpi";
+import "arch/x86/apic";
+import "drivers/usb";
+import "drivers/ahci";
+import "drivers/bochs";
+import "drivers/e1000";
+import "kernel/net";
 import "drivers/hda";
 
 extern fn outb(port: u16, value: u8);

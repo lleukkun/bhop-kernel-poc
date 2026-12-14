@@ -1,0 +1,276 @@
+// png2bgra IN.png OUT: an 8-bit RGB or RGBA PNG (not interlaced) as the
+// kernel's splash screen takes a picture: its width and height (u32 each,
+// little endian), then a u32 0x00RRGGBB a pixel, row by row, blended over
+// black. Inflate (RFC 1951) and the PNG filters by hand, as BunnyHopper's
+// library has neither: so that the kernel builds where there is no Python,
+// on the OS too. Byte for byte what png2bgra.py makes.
+
+import "std/fs";
+import "std/io";
+import "std/os";
+
+fn die(msg: str) never {
+    io.eprint("png2bgra: {}\n", msg);
+    os.exit(1);
+}
+
+// ---- inflate ------------------------------------------------------------------
+
+// Where reading is in the compressed bytes: bits are taken from the low
+// end of each byte first.
+struct Bits {
+    pos: usize;
+    buf: u64;
+    cnt: u32;
+}
+
+fn bits(src: []u8, b: mut Bits, n: u32) u64 {
+    while (b.cnt < n) {
+        if (b.pos >= src.len()) { die("the compressed data ends early"); }
+        b.buf |= (src[b.pos] as u64) << (b.cnt as u64);
+        b.pos += 1;
+        b.cnt += 8;
+    }
+    let v = b.buf & (((1 as u64) << (n as u64)) - 1);
+    b.buf >>= n as u64;
+    b.cnt -= n;
+    return v;
+}
+
+// A canonical Huffman code: how many codes each length (1 to 15) has,
+// and the symbols in code order.
+struct Huff {
+    count: [16]u16;
+    sym: [320]u16;
+}
+
+// The code for the lengths of symbols 0..n (0: no code).
+fn build(h: mut Huff, lens: []u8) {
+    for (i in 0..(16 as usize)) { h.count[i] = 0; }
+    for (s in 0..lens.len()) { h.count[lens[s] as usize] += 1; }
+    var offs: [16]u16 = [16]u16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (len in 1..(15 as usize)) { offs[len + 1] = offs[len] + h.count[len]; }
+    for (s in 0..lens.len()) {
+        let len = lens[s] as usize;
+        if (len != 0) {
+            h.sym[offs[len] as usize] = s as u16;
+            offs[len] += 1;
+        }
+    }
+}
+
+fn decode(src: []u8, b: mut Bits, h: Huff) usize {
+    var code: i64 = 0;
+    var first: i64 = 0;
+    var index: i64 = 0;
+    for (len in 1..(16 as usize)) {
+        code |= bits(src, mut b, 1) as i64;
+        let count = h.count[len] as i64;
+        if (code - count < first) { return h.sym[(index + code - first) as usize] as usize; }
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+    die("a bad Huffman code");
+}
+
+let LBASE: [29]u16 = [29]u16{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+let LEXT: [29]u8 = [29]u8{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+let DBASE: [30]u16 = [30]u16{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+let DEXT: [30]u8 = [30]u8{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+// The order the code length code's lengths come in.
+let CLORDER: [19]u8 = [19]u8{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+
+// A block's symbols, with lit (literals and lengths) and dist.
+fn codes(src: []u8, b: mut Bits, out: mut List[u8], lit: Huff, dist: Huff) {
+    while (true) {
+        let s = decode(src, mut b, lit);
+        if (s < 256) {
+            out.push(s as u8);
+        } else if (s == 256) {
+            return;
+        } else {
+            let l = s - 257;
+            if (l >= 29) { die("a bad length"); }
+            let len = LBASE[l] as usize + bits(src, mut b, LEXT[l] as u32) as usize;
+            let d = decode(src, mut b, dist);
+            if (d >= 30) { die("a bad distance"); }
+            let back = DBASE[d] as usize + bits(src, mut b, DEXT[d] as u32) as usize;
+            if (back > out.len()) { die("a distance back past the start"); }
+            for (_ in 0..len) {
+                let v = out[out.len() - back];
+                out.push(v);
+            }
+        }
+    }
+}
+
+// The zlib stream src, inflated.
+fn inflate(src: []u8) List[u8] {
+    if (src.len() < 2 || (src[0] & 0x0F) != 8) { die("not zlib's deflate"); }
+    var b = Bits{ pos = 2, buf = 0, cnt = 0 };
+    var out = List[u8].new();
+    var lit = Huff{ count = [16]u16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, sym = [320]u16{} };
+    var dist = Huff{ count = [16]u16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, sym = [320]u16{} };
+    var lens: [320]u8 = [320]u8{};
+    var last = false;
+    while (!last) {
+        last = bits(src, mut b, 1) == 1;
+        let kind = bits(src, mut b, 2);
+        if (kind == 0) {                                    // stored: from the next byte
+            b.buf = 0;
+            b.cnt = 0;
+            if (b.pos + 4 > src.len()) { die("a stored block ends early"); }
+            let n = src[b.pos] as usize | (src[b.pos + 1] as usize << 8);
+            b.pos += 4;
+            if (b.pos + n > src.len()) { die("a stored block ends early"); }
+            for (k in 0..n) { out.push(src[b.pos + k]); }
+            b.pos += n;
+        } else if (kind == 1) {                             // the fixed codes
+            for (s in 0..(288 as usize)) { lens[s] = if (s < 144) 8 else if (s < 256) 9 else if (s < 280) 7 else 8; }
+            build(mut lit, lens[0..288]);
+            for (s in 0..(30 as usize)) { lens[s] = 5; }
+            build(mut dist, lens[0..30]);
+            codes(src, mut b, mut out, lit, dist);
+        } else if (kind == 2) {                             // codes of its own
+            let nlen = bits(src, mut b, 5) as usize + 257;
+            let ndist = bits(src, mut b, 5) as usize + 1;
+            let ncode = bits(src, mut b, 4) as usize + 4;
+            for (s in 0..(19 as usize)) { lens[s] = 0; }
+            for (k in 0..ncode) { lens[CLORDER[k] as usize] = bits(src, mut b, 3) as u8; }
+            var lencode = Huff{ count = [16]u16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, sym = [320]u16{} };
+            build(mut lencode, lens[0..19]);
+            var k: usize = 0;
+            while (k < nlen + ndist) {
+                let s = decode(src, mut b, lencode);
+                if (s < 16) {
+                    lens[k] = s as u8;
+                    k += 1;
+                } else {
+                    var v: u8 = 0;
+                    var n: usize = 0;
+                    if (s == 16) {
+                        if (k == 0) { die("a repeat with nothing before it"); }
+                        v = lens[k - 1];
+                        n = 3 + bits(src, mut b, 2) as usize;
+                    } else if (s == 17) {
+                        n = 3 + bits(src, mut b, 3) as usize;
+                    } else {
+                        n = 11 + bits(src, mut b, 7) as usize;
+                    }
+                    if (k + n > nlen + ndist) { die("too many lengths"); }
+                    for (_ in 0..n) {
+                        lens[k] = v;
+                        k += 1;
+                    }
+                }
+            }
+            build(mut lit, lens[0..nlen]);
+            var dlens: [32]u8 = [32]u8{};
+            for (d in 0..ndist) { dlens[d] = lens[nlen + d]; }
+            build(mut dist, dlens[0..ndist]);
+            codes(src, mut b, mut out, lit, dist);
+        } else {
+            die("a bad block type");
+        }
+    }
+    return move out;
+}
+
+// ---- PNG ----------------------------------------------------------------------
+
+fn be32(d: []u8, at: usize) usize {
+    return (d[at] as usize << 24) | (d[at + 1] as usize << 16) | (d[at + 2] as usize << 8) | d[at + 3] as usize;
+}
+
+fn paeth(a: i32, b: i32, c: i32) i32 {
+    let p = a + b - c;
+    let pa = if (p > a) p - a else a - p;
+    let pb = if (p > b) p - b else b - p;
+    let pc = if (p > c) p - c else c - p;
+    if (pa <= pb && pa <= pc) { return a; }
+    return if (pb <= pc) b else c;
+}
+
+fn put32(out: mut List[u8], v: usize) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+fn convert(data: []u8, out: mut List[u8]) {
+    if (data.len() < 8 || data[0] != 0x89 || data[1] != 80 || data[2] != 78 || data[3] != 71) { die("not a PNG"); }
+    var at: usize = 8;
+    var w: usize = 0;
+    var h: usize = 0;
+    var bpp: usize = 0;
+    var idat = List[u8].new();
+    while (at + 8 <= data.len()) {
+        let n = be32(data, at);
+        let kind = be32(data, at + 4);
+        if (at + 12 + n > data.len()) { die("a chunk past the end"); }
+        if (kind == 0x49484452) {                           // IHDR
+            w = be32(data, at + 8);
+            h = be32(data, at + 12);
+            let depth = data[at + 16];
+            let colour = data[at + 17];
+            if (depth != 8 || (colour != 2 && colour != 6) || data[at + 20] != 0) {
+                die("wants 8-bit RGB or RGBA, not interlaced");
+            }
+            bpp = if (colour == 6) 4 else 3;
+        } else if (kind == 0x49444154) {                    // IDAT
+            for (k in 0..n) { idat.push(data[at + 8 + k]); }
+        }
+        at += 12 + n;
+    }
+    if (bpp == 0) { die("no IHDR"); }
+    let raw = inflate(idat[..]);
+    let stride = w * bpp;
+    if (raw.len() < h * (stride + 1)) { die("too little image data"); }
+    var prev = List[u8].new();
+    var line = List[u8].new();
+    for (_ in 0..stride) {
+        prev.push(0);
+        line.push(0);
+    }
+    put32(mut out, w);
+    put32(mut out, h);
+    for (y in 0..h) {
+        let f = raw[y * (stride + 1)];
+        if (f > 4) { die("a bad filter"); }
+        for (i in 0..stride) {
+            let a: i32 = if (i >= bpp) line[i - bpp] as i32 else 0;
+            let b = prev[i] as i32;
+            let c: i32 = if (i >= bpp) prev[i - bpp] as i32 else 0;
+            let pred: i32 = match (f) { 0 => 0, 1 => a, 2 => b, 3 => (a + b) / 2, _ => paeth(a, b, c) };
+            line[i] = ((raw[y * (stride + 1) + 1 + i] as i32 + pred) & 0xFF) as u8;
+        }
+        for (x in 0..w) {
+            let r = line[x * bpp] as usize;
+            let g = line[x * bpp + 1] as usize;
+            let bl = line[x * bpp + 2] as usize;
+            let al: usize = if (bpp == 4) line[x * bpp + 3] as usize else 255;
+            put32(mut out, (r * al / 255) << 16 | (g * al / 255) << 8 | (bl * al / 255));
+        }
+        for (i in 0..stride) { prev[i] = line[i]; }
+    }
+}
+
+pub fn main() {
+    let args = os.args() catch (_) { die("arguments that aren't UTF-8"); };
+    if (args.len() != 3) {
+        io.eprint("usage: png2bgra IN.png OUT\n");
+        os.exit(2);
+    }
+    let data = fs.read(args[1]) catch (e) {
+        io.eprint("png2bgra: {}: {}\n", args[1], e);
+        os.exit(1);
+    };
+    var out = List[u8].new();
+    convert(data[..], mut out);
+    fs.write(args[2], out[..]) catch (e) {
+        io.eprint("png2bgra: {}: {}\n", args[2], e);
+        os.exit(1);
+    };
+}

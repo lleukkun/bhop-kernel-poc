@@ -1,5 +1,5 @@
 // The hopping bunny again, from a Linux program in user mode this time: it
-// renders with hop/hop.bhop into a frame of its own and copies each frame
+// renders with demos/hop into a frame of its own and copies each frame
 // to /dev/fb0, mapped with mmap, with the palette set by FBIOPUTCMAP and
 // each frame shown after FBIO_WAITFORVSYNC, as a program for Linux's fbdev
 // would. On BunnyHopper OS, /dev/fb0 is VGA mode 13h: 320x200 in 256
@@ -11,8 +11,8 @@
 import "std/io";
 import "std/os";
 import "std/time";
-import "gfx";
-import "hop";
+import "demos/gfx";
+import "demos/hop";
 
 extern fn open(path: cstr, flags: c_int, ..) c_int;
 extern fn ioctl(fd: c_int, request: c_ulong, ..) c_int;

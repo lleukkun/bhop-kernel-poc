@@ -1,11 +1,11 @@
 # A bare-metal x86-64 kernel in BunnyHopper (proof of concept)
 
-QEMU boots it with Multiboot. `boot.S` switches to 64-bit long mode and calls
-`kmain` in `kernel.bhop`, which runs with no OS, no libc and no BunnyHopper
+QEMU boots it with Multiboot. `arch/x86/boot.S` switches to 64-bit long
+mode and calls `kmain` in `kernel.bhop`, which runs with no OS, no libc and no BunnyHopper
 runtime:
 
 ```
-$ ./build.sh && ./run.sh
+$ ./build.sh && demos/run.sh
 Hello from BunnyHopper, in x86-64 long mode!
 primes below 200000: 17984 (3967194 cycles)
 sha256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
@@ -14,8 +14,8 @@ $ echo $?
 33
 ```
 
-It writes to the serial port and the VGA text screen (`screenshot.py` saves
-`build/screen.png`; below is one), counts primes with a sieve on the stack, and hashes with
+It writes to the serial port and the VGA text screen
+(`demos/screenshot.py` saves `build/screen.png`; below is one), counts primes with a sieve on the stack, and hashes with
 `pkg/digest` (a local copy of bhop-lang/bhop#10). An out-of-bounds write to
 the screen slice is caught and reported over serial:
 
@@ -54,15 +54,15 @@ frames.
 ```
 KERNEL=bunny ./build.sh
 qemu-system-x86_64 -accel kvm -kernel build/bunny.bin      # in a window, until closed
-KERNEL=bunny ./run.sh -append once                         # one lap, serial only
-KERNEL=bunny ./record.py                                   # build/bunny.gif
-KERNEL=bunny FORMAT=mp4 RECORD_ARGS=fps60 ./record.py      # build/bunny.mp4, needs ffmpeg
+KERNEL=bunny demos/run.sh -append once                         # one lap, serial only
+KERNEL=bunny demos/record.py                               # build/bunny.gif
+KERNEL=bunny FORMAT=mp4 RECORD_ARGS=fps60 demos/record.py  # build/bunny.mp4, needs ffmpeg
 ```
 
-`record.py` is a [uv](https://docs.astral.sh/uv/) script. It boots the kernel
+`demos/record.py` is a [uv](https://docs.astral.sh/uv/) script. It boots the kernel
 with `record` on its command line: the kernel then runs on exact time instead
 of the clock, announces each frame on the serial port and waits while
-`record.py` takes a screendump, so the GIF or video is one exact loop. The
+`demos/record.py` takes a screendump, so the GIF or video is one exact loop. The
 bunny's frames are 1/20 s apart, or 1/60 s with `fps60`; the plasma's are
 every fourth of its 256.
 
@@ -97,7 +97,7 @@ serial port, mirrored on the VGA text screen):
   `chdir`, `getcwd`, `openat` relative to a directory, `..`), `/tmp`,
   `/root` and `/dev/console`, `/dev/null`, `/dev/zero`, `/dev/urandom` and
   `/dev/fb0`. It lives in memory and can be written: a file's bytes are
-  pages of a page cache (`pages/`, a tree of two levels: up to 1 GiB a
+  pages of a page cache (`kernel/pages/`, a tree of two levels: up to 1 GiB a
   file with 4 KiB pages), holes take none, and a module's bytes are read
   where they were loaded until a page of them is written to, which copies
   that page; files and directories can be created, truncated, appended to,
@@ -111,7 +111,7 @@ serial port, mirrored on the VGA text screen):
   `FBIOGET_FSCREENINFO`, `FBIOPUTCMAP`, `FBIO_WAITFORVSYNC`, ...). When the
   program ends, the text screen comes back, font, palette and contents.
   `fbbunny` is the hopping bunny, as a program in user mode;
-- `mm/mm.bhop`: a buddy allocator for physical memory, from the Multiboot
+- `kernel/mm/mm.bhop`: a buddy allocator for physical memory, from the Multiboot
   memory map, and four-level page tables. Every physical page has an entry
   in one contiguous frame table, placed in RAM at boot (as zsos does it):
   whether it is RAM, whether it starts a free block and of what order, and
@@ -123,7 +123,7 @@ serial port, mirrored on the VGA text screen):
   is read in as it is touched (with the 16 pages around a page that the
   page cache has already), mapping the cache's pages, copy-on-write when
   writable, so that processes mapping one library share its pages. RAM above the 1 GiB
-  `boot.S` maps joins the direct map (2 MiB pages), all of it. Memory
+  `arch/x86/boot.S` maps joins the direct map (2 MiB pages), all of it. Memory
   below 4 GiB and above it are two zones: allocations take the memory
   above first, keeping the memory below for devices that reach only 32-bit
   addresses (`mm.alloc_dma32`: the IDE controller's tables and bounce
@@ -132,7 +132,7 @@ serial port, mirrored on the VGA text screen):
   virtual machine's host backs it only when it is used, and the kernel
   reaches its shell in a quarter of a second with 8 GiB as with 512 MiB.
   `MEM=8G ./os-run.sh` gives QEMU more than its default 512 MiB;
-- `elf/elf.bhop`: the ELF loader (`PT_LOAD`, `PT_INTERP`, position-independent
+- `kernel/elf/elf.bhop`: the ELF loader (`PT_LOAD`, `PT_INTERP`, position-independent
   files) and the initial stack with argv, envp and the auxiliary vector;
 - threads (`clone` with `CLONE_VM`, `CLONE_THREAD`, `CLONE_SETTLS`,
   `CLONE_CHILD_CLEARTID` and the rest that glibc's `pthread_create` asks
@@ -202,11 +202,11 @@ Tab completion, job control (Ctrl-C, Ctrl-Z, `bg`, `fg`, `jobs`, `kill
 redirection to files, scripts, `vi` and `less`, and its history file in
 `/root`, for as long as the machine runs. Type `zsh` at bsh's prompt, or
 boot into it with `INIT=/bin/zsh ./os-run.sh` (the kernel's `init=`
-option). `os-zsh-test.sh` boots into zsh and checks a session of it.
+option). `tests/os-zsh-test.sh` boots into zsh and checks a session of it.
 
 ### Disks and ext2
 
-`blk/` finds the disks on the two IDE channels (ATA) and the
+`drivers/blk/` finds the disks on the two IDE channels (ATA) and the
 partitions in their MBR or GPT. They are read and written by bus-master
 DMA when the kernel finds the PCI IDE controller (in legacy mode, as
 QEMU's PIIX is): a command moves up to 64 KiB straight to or from memory,
@@ -215,7 +215,7 @@ Without it, for a disk that can't, or with the kernel option `noidedma`,
 they go by PIO, which a failed DMA request also falls back to. On QEMU a
 40 MiB `dd` from `/dev/hda` takes 0.16 s by DMA and 3.7 s by PIO, 8 MiB to
 it 0.03 s and 22 s. The disks are `/dev/hda`, `/dev/hda1`, ...,
-`/dev/hdd`, which can be read, written and seeked as files. `ext2/` reads
+`/dev/hdd`, which can be read, written and seeked as files. `kernel/ext2/` reads
 and writes the second extended file system on any of them (revisions 0
 and 1, blocks of 1 to 4 KiB, single, double and triple indirect blocks;
 `filetype`, `sparse_super`, `large_file`; an indexed directory is read as
@@ -255,19 +255,19 @@ overwritten in place), its pages stay changed, and `fsync` says so; if writing m
 (and `date`).
 
 `DISK=FILE ./os-run.sh` makes FILE the first disk (`DISK2` to `DISK4` the
-others). `os-ext2-test.sh` makes four images with `mkfs.ext2`, one with
+others). `tests/os-ext2-test.sh` makes four images with `mkfs.ext2`, one with
 an MBR and one with a GPT, uses them from zsh (with a write that fails on
 purpose, through QEMU's `blkdebug`), and then checks them with `e2fsck`
 and `debugfs`.
 
 ### Interrupts and waiting for disks
 
-`apic/` enables the local APIC and, from ACPI's MADT (`acpi/` finds the
+`arch/x86/apic/` enables the local APIC and, from ACPI's MADT (`kernel/acpi/` finds the
 tables), the IO-APIC, which then takes the timer's and the PS/2
 keyboard's pins instead of the 8259 (masked): ISA IRQ 0 is input 2 on
 QEMU's PC, as the MADT's override says. Without an IO-APIC, or with the
 kernel option `noioapic` (`KARGS=noioapic ./os-run.sh`), the 8259 keeps
-them and comes through the local APIC (virtual wire). `apic/` is the x86
+them and comes through the local APIC (virtual wire). `arch/x86/apic/` is the x86
 part; an arm64 kernel would have its GIC's distributor and ITS instead.
 
 IDE's bus-master DMA takes 32-bit addresses, so a transfer to or from
@@ -293,7 +293,7 @@ be what the lock's holder waits for.
 
 ### SATA
 
-`ahci/` drives the disks on an AHCI controller by DMA: each port with a
+`drivers/ahci/` drives the disks on an AHCI controller by DMA: each port with a
 disk is given a command list, received-FIS area and command tables, and
 IDENTIFY tells its size, model and whether it can queue commands (NCQ).
 One that can gets a request bigger than one command (64 KiB) as several
@@ -304,13 +304,13 @@ partitions. Reading and writing a disk device goes through a buffer of up
 to 1 MiB, so `dd bs=1M` reaches a SATA disk as 16 queued commands at once;
 the kernel monitor's `disks` says how many it has queued at most.
 `SATA=FILE ./os-run.sh` adds QEMU's AHCI controller with FILE on it;
-`os-sata-test.sh` checks files, raw megabytes and the queue.
+`tests/os-sata-test.sh` checks files, raw megabytes and the queue.
 
 ### USB
 
-`pci/` finds the PCI devices (through the bridges too) and sizes their
+`drivers/pci/` finds the PCI devices (through the bridges too) and sizes their
 memory regions; `mm.map_device` maps a device's registers, uncached, where
-the direct map would have them. `usb/` drives an xHCI controller: it is
+the direct map would have them. `drivers/usb/` drives an xHCI controller: it is
 reset, given its command ring, event ring and device contexts, and the
 devices on its ports are reset, addressed, their descriptors read, and
 configured. Its events come by interrupt (by the timer without MSI).
@@ -322,7 +322,7 @@ Two kinds of device are driven:
 - mass storage (USB sticks), bulk-only transport with SCSI commands
   (INQUIRY, READ CAPACITY, READ and WRITE (10), SYNCHRONIZE CACHE): each
   is a block device, `/dev/sda`, with its MBR or GPT partitions, which
-  ext2 mounts like any other. Sticks with 4 KiB sectors work too: `blk/`
+  ext2 mounts like any other. Sticks with 4 KiB sectors work too: `drivers/blk/`
   counts in 512-byte sectors for everything above it and in the disk's
   own blocks for its driver, reads partition tables in those, and goes
   through a buffer, reading the blocks around and writing them back, for
@@ -337,17 +337,17 @@ its nodes made in `/dev`) and takes away what was pulled out. A stick's
 disk and partitions go from `/dev` and their requests fail with EIO, a
 file system mounted from it included, until `umount` lets it go; once
 nothing refers to them their numbers and name are free for the next.
-`os-hotplug-test.py` plugs sticks and a keyboard in and out through
+`tests/os-hotplug-test.py` plugs sticks and a keyboard in and out through
 QEMU's monitor (`device_add`, `device_del`).
 
 `USB=1 ./os-run.sh` adds QEMU's xHCI controller and USB keyboard,
-`USBDISK=FILE` a USB stick, `USBBS=4096` with 4 KiB sectors. `os-usb-test.sh` copies megabytes to a stick
-and back and checks it with `e2fsck`; `os-keys-test.py` types on the USB
+`USBDISK=FILE` a USB stick, `USBBS=4096` with 4 KiB sectors. `tests/os-usb-test.sh` copies megabytes to a stick
+and back and checks it with `e2fsck`; `tests/os-keys-test.py` types on the USB
 keyboard too.
 
 ### The network: TCP/IP
 
-`e1000/` drives Intel's 8254x and 82574L Ethernet cards, which are QEMU's
+`drivers/e1000/` drives Intel's 8254x and 82574L Ethernet cards, which are QEMU's
 `e1000` and `e1000e`. Each card gets 128 receive and 128 transmit
 descriptors with 2 KiB buffers. It interrupts by MSI if it has MSI (the
 e1000e), otherwise by its PCI pin through the IO-APIC, on the line the
@@ -358,7 +358,7 @@ answers a SYN once its own connection on the host is made, which its
 main loop notices only when something wakes it, half a second later
 otherwise; the card's throttling timer does (Linux's driver throttles by
 default). Each new connection, and each DNS question, waited that half
-second before. `net/` is the IPv4 stack:
+second before. `kernel/net/` is the IPv4 stack:
 
 - ARP, with a table of 32 addresses and room for 8 frames waiting for an
   answer. After DHCP the stack announces its address.
@@ -393,9 +393,9 @@ way, and no notifications are sent.
 
 The boot tree has BusyBox's `wget`, `nc`, `httpd`, `nslookup` and
 `telnet`, plus an `/etc/hosts`. `user/inet.c` checks the stack over
-loopback, 33 checks in `os-test.sh`; with an `ADDRESS:PORT` argument it
+loopback, 33 checks in `tests/os-test.sh`; with an `ADDRESS:PORT` argument it
 fetches a page over HTTP. `user/resolve.c`, built against glibc, prints
-what `getifaddrs` and `getaddrinfo` see. `os-net-test.sh` boots with each card on QEMU's
+what `getifaddrs` and `getaddrinfo` see. `tests/os-net-test.sh` boots with each card on QEMU's
 user network, with a web server on the host:
 
 - the guest fetches a page and 8 MiB from the host (checked by SHA-256),
@@ -431,22 +431,22 @@ BHOPC=... user/build.sh            # the programs, into the file tree build/root
 ./os-run.sh                        # the console on this terminal; exit, then halt, to stop
 INIT=/bin/zsh ./os-run.sh          # zsh instead of bsh
 KEYMAP=fi ./os-run.sh -display gtk # the screen in a window, a Finnish keyboard
-./os-test.sh                       # a scripted session, checked, then the two below
-./os-zsh-test.sh                   # a zsh session over the serial port
-./os-ext2-test.sh                  # disks and ext2, checked with e2fsck
-./os-usb-test.sh                   # a USB stick, checked with e2fsck
-./os-sata-test.sh                  # a SATA disk: files, raw dd, NCQ
-./os-hotplug-test.py               # USB sticks and a keyboard plugged in and out
-./os-net-test.sh                   # TCP/IP: both ways between the host and the guest, both cards
+tests/os-test.sh                   # a scripted session, checked, then the two below
+tests/os-zsh-test.sh               # a zsh session over the serial port
+tests/os-ext2-test.sh              # disks and ext2, checked with e2fsck
+tests/os-usb-test.sh               # a USB stick, checked with e2fsck
+tests/os-sata-test.sh              # a SATA disk: files, raw dd, NCQ
+tests/os-hotplug-test.py           # USB sticks and a keyboard plugged in and out
+tests/os-net-test.sh               # TCP/IP: both ways between the host and the guest, both cards
 HOSTFWD=tcp:127.0.0.1:8080-:80 ./os-run.sh   # the host's port 8080 to the guest's 80
 SATA=disk.img ./os-run.sh          # disk.img on an AHCI controller, as /dev/sda
 USB=1 USBDISK=stick.img ./os-run.sh   # a USB keyboard, and stick.img as /dev/sda
 DISK=disk.img ./os-run.sh          # disk.img as /dev/hda: mount -t ext2 /dev/hda /mnt
 user/firefox.sh                    # Firefox on a disk of its own, build/firefox.img (below)
 ./os-desktop.sh            # straight into Weston and Firefox, behind the splash screen
-./os-keys-test.py                  # typing on the PS/2 keyboard: to bsh, then to zsh
-./os-screenshot.py                 # build/os-screen.png and build/os-fb.png
-./os-screenshot.py raw:zsh shot:4:z 'raw:ls /bin' shot:1:zsh   # zsh, as build/zsh.png
+tests/os-keys-test.py              # typing on the PS/2 keyboard: to bsh, then to zsh
+tests/os-screenshot.py             # build/os-screen.png and build/os-fb.png
+tests/os-screenshot.py raw:zsh shot:4:z 'raw:ls /bin' shot:1:zsh   # zsh, as build/zsh.png
 ```
 
 ```
@@ -537,7 +537,7 @@ what `os.Command` doesn't offer: signal dispositions for the child and
 descriptors for pipelines (`ls | upper`; builtins in a pipeline run in a
 `fork` of the shell).
 
-To make room for programs in the lower half, `boot.S` maps physical memory
+To make room for programs in the lower half, `arch/x86/boot.S` maps physical memory
 three times (identity, a direct map at `0xFFFF800000000000`, and the
 kernel's own addresses at `0xFFFFFFFF80000000`, where everything is linked
 now), and the image is a flat binary that the Multiboot header describes,
@@ -569,7 +569,7 @@ and `/bin/pulse` to start it; the desktop starts it. Firefox plays to
 it, from its parent process: its content processes reach that over
 AudioIPC, Rust's mio on a socket pair, edge-triggered epoll and all.
 
-`os-sound-test.sh` records what the card plays to a WAV file and checks
+`tests/os-sound-test.sh` records what the card plays to a WAV file and checks
 each sound's length, pitch and smoothness: tones of `tone`'s at 48 and
 44.1 kHz, mono and stereo, one that leaves the card waiting, one through
 PulseAudio, and an 8 s video with sound in Firefox, to its end. (Firefox
@@ -595,7 +595,7 @@ hello from BunnyHopper, built on BunnyHopper OS
 
 `hello` builds in a tenth of a second; `bsh` too, and the kernel's
 `os.bhop` compiles in 1.5 s, to the same machine code as on the host.
-`os-toolchain-test.sh` checks those.
+`tests/os-toolchain-test.sh` checks those.
 
 `/proc/tasks` lists every thread: its pid and process, whether it runs
 or waits (and on what), its last system call and its name (`prctl
@@ -603,25 +603,35 @@ PR_SET_NAME`, which Firefox gives its threads).
 
 ## How
 
+The tree: `arch/x86/` holds what an arm64 port would replace, `kernel/`
+the kernel's own modules, `drivers/` a directory for each driver,
+`demos/` the demos' modules and tools, `tests/` the tests, `tools/` build
+helpers, and `user/` the programs the OS runs and the scripts that build
+its file tree and disks. The programs' root files (`os.bhop`,
+`kernel.bhop`, the demos') stay at the top: `bhopc` finds imports from
+the root file's directory (`import "drivers/vga"`), and the kernel and
+the demos share `drivers/vga`.
+
 | File | Role |
 |---|---|
-| `boot.S` | Multiboot header; maps 1 GiB three times (above), enables SSE and no-execute, enters long mode with an 8 MiB stack, calls `kmain` with the Multiboot information |
+| `arch/x86/boot.S` | Multiboot header; maps 1 GiB three times (above), enables SSE and no-execute, enters long mode with an 8 MiB stack, calls `kmain` with the Multiboot information |
 | `kernel.bhop` | the kernel: `@export("kmain")`, MMIO through `int_to_ptr` and `raw_slice_mut`, port I/O through `extern fn` |
-| `shims.c` | what BunnyHopper can't express or would get from its runtime: `inb`/`outb`/`rdtsc`, `bhop_panic`, stubs for `@export`'s enter/leave, the allocator and formatting, and `memcpy` & co. |
-| `linker.ld` | the boot code at 1 MiB, the rest at `0xFFFFFFFF80100000` |
-| `build.sh` | `bhopc build --emit-obj`, `cc -ffreestanding -mcmodel=kernel`, `ld`, then `objcopy` to a flat `build/$KERNEL.bin`; `KERNEL=bunny`, `demo` or `os` builds another kernel, with `$KERNEL.S` if there is one |
+| `arch/x86/shims.c` | what BunnyHopper can't express or would get from its runtime: `inb`/`outb`/`rdtsc`, `bhop_panic`, stubs for `@export`'s enter/leave, the allocator and formatting, and `memcpy` & co. |
+| `arch/x86/linker.ld` | the boot code at 1 MiB, the rest at `0xFFFFFFFF80100000` |
+| `build.sh` | `bhopc build --emit-obj`, `cc -ffreestanding -mcmodel=kernel`, `ld`, then `objcopy` to a flat `build/$KERNEL.bin`; `KERNEL=bunny`, `demo` or `os` builds another kernel, with `arch/x86/$KERNEL.S` if there is one |
 | `bunny.bhop`, `demo.bhop` | the mode 13h demos (above) |
-| `hop/hop.bhop`, `gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
-| `os.bhop`, `os.S`, `mm/`, `elf/` | the OS kernel (above); `os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
-| `blk/blk.bhop`, `ext2/ext2.bhop` | block devices (ATA disks by DMA or PIO, MBR and GPT partitions, 4 KiB sectors, hotplug) and the ext2 file system on them |
-| `pci/pci.bhop`, `ahci/ahci.bhop`, `usb/usb.bhop`, `clock/clock.bhop` | the PCI bus and MSI; SATA (AHCI, DMA, NCQ); USB (xHCI, keyboards, sticks, hotplug); the time since boot, for drivers' delays |
-| `acpi/acpi.bhop`, `apic/apic.bhop` | ACPI's tables; the local APIC and IO-APICs (x86) |
-| `pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |
-| `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `hop` and `gfx` |
-| `os-run.sh`, `os-test.sh`, `os-keys-test.py`, `os-zsh-test.sh`, `os-ext2-test.sh`, `os-screenshot.py` | run it, test it (the keyboard too, through QEMU's `sendkey`, and zsh), picture it |
-| `vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
-| `run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success |
-| `screenshot.py`, `record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |
+| `demos/hop/hop.bhop`, `demos/gfx/gfx.bhop` | the bunny's renderer, and drawing with the 5x7 font: pure computation, shared by `bunny.bhop` in the kernel and `fbbunny.bhop` in user mode |
+| `os.bhop`, `arch/x86/os.S`, `kernel/mm/`, `kernel/elf/` | the OS kernel (above); `arch/x86/os.S` has the system call, exception and interrupt entry points and the task switch (`switch_stack`) |
+| `drivers/blk/blk.bhop`, `kernel/ext2/ext2.bhop` | block devices (ATA disks by DMA or PIO, MBR and GPT partitions, 4 KiB sectors, hotplug) and the ext2 file system on them |
+| `drivers/pci/pci.bhop`, `drivers/ahci/ahci.bhop`, `drivers/usb/usb.bhop`, `kernel/clock/clock.bhop` | the PCI bus and MSI; SATA (AHCI, DMA, NCQ); USB (xHCI, keyboards, sticks, hotplug); the time since boot, for drivers' delays |
+| `kernel/acpi/acpi.bhop`, `arch/x86/apic/apic.bhop` | ACPI's tables; the local APIC and IO-APICs (x86) |
+| `kernel/pages/pages.bhop` | the page cache's tree of a file's pages, with their changed bits: nothing in it but `mm.PAGE` and `mm.DIRECT` |
+| `user/`, `fbbunny.bhop` | the programs it runs (`bsh.bhop` is the shell), and `build.sh` for them; `fbbunny.bhop` is at the top to import `demos/hop` and `demos/gfx` |
+| `os-run.sh`, `os-desktop.sh`, `tests/` | run it (or straight into the desktop), test it (`tests/os-test.sh` runs every test; the keyboard too, through QEMU's `sendkey`), picture it (`tests/os-screenshot.py`) |
+| `tools/` | `png2bgra.bhop`, the splash screen's logo for the kernel (by `build.sh`, here and on the OS); `pngscale.py`, the panel's icon |
+| `drivers/vga/vga.bhop` | what the kernels share: mode 13h and text mode, serial, timing, `volatile_store` to the screen, the command line and the recording handshake |
+| `demos/run.sh` | QEMU (KVM if it can) with serial on stdout and `isa-debug-exit`; status 33 is success |
+| `demos/screenshot.py`, `demos/record.py` | a PNG of the screen, or a GIF of one loop, through QEMU's monitor |
 
 Requires `qemu-system-x86_64`, GCC, binutils and a `bhopc` built from
 https://github.com/bhop-lang/bhop with bhop-lang/bhop#15 (`volatile_store`,
@@ -631,12 +641,12 @@ on top. Older compilers miscompile the OS kernel (bhop-lang/bhop#26, below).
 the compiler, by default `bhopc` on `PATH`:
 
 ```
-BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && ./run.sh
+BHOPC=path/to/bhop/bootstrap/build/bhopc ./build.sh && demos/run.sh
 ```
 
 ### The display: DRM
 
-`bochs/` drives QEMU's standard VGA, the Bochs display (PCI 1234:1111),
+`drivers/bochs/` drives QEMU's standard VGA, the Bochs display (PCI 1234:1111),
 through its memory regions only (no port I/O): its video memory in BAR 0,
 its mode registers in BAR 2. The kernel offers it as `/dev/dri/card0`
 with the DRM ioctls libdrm and Weston use: the card's resources, one
@@ -719,8 +729,8 @@ there are no Compose files: the warnings about them are harmless. `kill
 
 #### wlbunny: the bunny as a Wayland client
 
-`wlbunny.bhop` is `fbbunny` in a window: `hop/hop.bhop` renders each frame
-as before, and `wayland/wayland.bhop`, a Wayland library in BunnyHopper,
+`wlbunny.bhop` is `fbbunny` in a window: `demos/hop/hop.bhop` renders each frame
+as before, and `demos/wayland/wayland.bhop`, a Wayland library in BunnyHopper,
 shows it. The library speaks the wire protocol itself, with no libwayland:
 it connects to `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, puts requests together
 and sends them with `sendmsg` (a descriptor, such as a `wl_shm` pool's
@@ -750,7 +760,7 @@ small however long it runs.
 
 ![wlbunny: the bunny in its own decorated window under Weston's desktop shell](docs/os-wlbunny.png)
 
-`os-weston-test.sh` counts the frames `weston-simple-shm` gets through
+`tests/os-weston-test.sh` counts the frames `weston-simple-shm` gets through
 headless Weston in three seconds (about 110), and the ones `wlbunny` draws,
 checks that Weston quits on
 `SIGTERM` (through its `signalfd`) and that every page comes back; then
@@ -855,7 +865,7 @@ until it's done.
   docs. The object refers to a handful of runtime functions: `bhop_panic`,
   `bhop_export_enter`/`leave` (around every `@export` call), formatting, and,
   because every function of an imported module is in the object whether
-  used or not, the allocator and string buffers. `shims.c` stubs them all.
+  used or not, the allocator and string buffers. `arch/x86/shims.c` stubs them all.
 - No inline assembly: every privileged instruction is a C function.
 - `volatile_load` and `volatile_store` are new in bhop-lang/bhop#15.
   `kernel.bhop` still writes the text screen with ordinary stores, which
@@ -863,7 +873,7 @@ until it's done.
   anything guarantees it; the demo uses `volatile_store`.
 - No freestanding target, no way to replace the allocator, no sections or
   interrupt-handler functions. CPU exceptions and interrupts reach
-  BunnyHopper through `os.S`, which saves the registers, SSE included,
+  BunnyHopper through `arch/x86/os.S`, which saves the registers, SSE included,
   since generated code uses them. In the OS kernel interrupts are on only
   in user mode and while idle; the other kernels keep them off.
 - Codegen assumptions (red zone, SSE use, code model) are unchecked. Linking
@@ -880,9 +890,8 @@ until it's done.
   `user_new_path`, at `--opt=2` and above (bhop-lang/bhop#26, fixed by
   da3cb9c), so new files got garbage paths.
 
-The tree is due a reorganization (drivers in `drivers/`, where
-`drivers/hda` is already, tests in `tests/`, the demos in `demos/`): see
-[docs/todo.md](docs/todo.md).
+`os.bhop` is still one module of 12 000 lines, due a split into layers:
+see [docs/todo.md](docs/todo.md).
 
 ## Related
 

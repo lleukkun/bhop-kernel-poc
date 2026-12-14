@@ -8,8 +8,8 @@
 // it likes, and copied to video memory with volatile_store (spec 13.1), so
 // that every word reaches the device.
 
-import "gfx";
-import "vga";
+import "demos/gfx";
+import "drivers/vga";
 
 extern fn qemu_exit(code: u8);
 

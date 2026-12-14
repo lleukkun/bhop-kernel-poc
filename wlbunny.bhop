@@ -1,5 +1,5 @@
-// The hopping bunny as a Wayland client: hop/hop.bhop renders each frame,
-// as in the kernel demo and fbbunny, and wayland/wayland.bhop (Wayland's
+// The hopping bunny as a Wayland client: demos/hop renders each frame,
+// as in the kernel demo and fbbunny, and demos/wayland (Wayland's
 // wire protocol in BunnyHopper, no libwayland) shows it in a window of its
 // own: a wl_shm pool with two buffers in it, a frame drawn each time the
 // compositor's frame callback says it is time.
@@ -20,9 +20,9 @@
 import "std/io";
 import "std/os";
 import "std/time";
-import "gfx";
-import "hop";
-import "wayland";
+import "demos/gfx";
+import "demos/hop";
+import "demos/wayland";
 
 let MAX_W: usize = 2560;                // the largest window drawn (a bigger one is cut)
 let MAX_H: usize = 1600;
