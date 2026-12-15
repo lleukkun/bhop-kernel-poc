@@ -29,9 +29,10 @@ See [arm64.md](arm64.md). Done: the SD card, the framebuffer (console
 and DRM), USB on the DWC2 (keyboards, mice, hubs, sticks, hotplug), the
 network on a USB Ethernet adapter, sound on a USB speaker, glibc's
 programs and zsh, BunnyHopper's own programs (bsh, wlbunny), Weston,
-PulseAudio, up to 8 GiB of RAM (QEMU patched for it), and
-the I-cache kept coherent with what the kernel writes into a program's
-code (QEMU doesn't need it, a real Pi does). Next: DMA and interrupts
-for the SD card and the DWC2, and the DWC2's split transactions;
-Firefox in Weston, and its test (it runs headless); with QEMU 11.2,
-PCIe, xHCI and HD audio.
+PulseAudio, Firefox (headless and in Weston, with sound), up to 8 GiB of
+RAM (QEMU patched for it), the SD card by DMA and the SD card and the DWC2
+on their interrupts, and the I-cache kept coherent with what the kernel
+writes into a program's code (QEMU doesn't need it, a real Pi does).
+Next: the DWC2's split transactions (QEMU has none to test them on);
+Firefox's sound on the Pi, which comes in pieces on the emulated CPU;
+with QEMU 11.2, PCIe, xHCI and HD audio.
