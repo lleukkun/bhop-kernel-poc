@@ -73,7 +73,8 @@ else echo "FAIL  arm64 pi.elf: exit status $code, not 33"; status=1; fi
 # The OS kernel (src/os.bhop, KERNEL=os): typed into busybox's shell once its
 # prompt is there, one line; then the USB keyboard and mouse, through QEMU's
 # monitor (on a pipe), and a stick pulled out and a mouse plugged in; and
-# at the end exit and halt.
+# at the end exit, the kernel monitor's disks (the SD card's and the
+# DWC2's interrupts) and halt.
 mkfifo "$work/in" "$work/mon.in" "$work/mon.out"
 mkdir "$work/sd" "$work/stick"
 echo "hello from the SD card" > "$work/sd/note.txt"
@@ -120,6 +121,8 @@ if [ -x build/arm64/root/usr/bin/pulseaudio ]; then     # and through PulseAudio
 fi
 printf 'exit\n' >&3
 sleep 2
+printf 'disks\n' >&3
+sleep 1
 printf 'halt\n' >&3
 exec 3>&- 4>&-
 wait $qemu_pid
@@ -148,7 +151,13 @@ check 'kernel monitor: type help'
 check 'kms: ok version: simpledrm'
 check 'kms: ok page flips at 60 a second, each with its event'
 check 'kms: all ok'
-check 'sd: mmcblk0, 64 MiB, by DMA'
+check 'sd: mmcblk0, 64 MiB, by DMA, on its interrupt (SPI 126)'
+sd_irqs=$(sed -n 's/^interrupts: .*, sd \([0-9]*\),.*$/\1/p' "$work/out")
+if [ "${sd_irqs:-0}" -gt 0 ]; then echo "ok    arm64 os.elf: the SD card's interrupts came ($sd_irqs)"
+else echo "FAIL  arm64 os.elf: the SD card's interrupts came: $(grep '^interrupts: usb' "$work/out")"; status=1; fi
+usb_irqs=$(sed -n 's/^interrupts: .*, usb transfers \([0-9]*\)$/\1/p' "$work/out")
+if [ "${usb_irqs:-0}" -gt 0 ]; then echo "ok    arm64 os.elf: USB transfers slept on the DWC2's interrupt ($usb_irqs)"
+else echo "FAIL  arm64 os.elf: USB transfers slept on the DWC2's interrupt: $(grep '^interrupts: usb' "$work/out")"; status=1; fi
 check 'mmcblk0p1: 63 MiB'
 check '179,   1'
 check 'hello from the SD card'

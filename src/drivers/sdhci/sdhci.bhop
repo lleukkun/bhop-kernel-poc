@@ -3,8 +3,10 @@
 // real Pi and the card's on QEMU's raspi4b. Read and written by the
 // controller's own DMA (ADMA2, 32-bit) where its capabilities say it has
 // it, as the EMMC2 has, through a bounce buffer for memory above what it
-// reaches; else a word at a time through its data port. Polled (no
-// interrupts yet), sectors of 512 bytes.
+// reaches; else a word at a time through its data port. Sectors of 512
+// bytes. Polled as the cards start; then, with enable_interrupts, a
+// request sleeps until the controller's interrupt (the two share one) or
+// its time is up.
 //
 // The registers are only ever touched 32 bits at a time, as the BCM2835's
 // controller needs and Linux does for these: the 16-bit transfer mode
@@ -12,6 +14,8 @@
 
 import "kernel/clock";
 import "kernel/mm";
+
+extern fn io_sleep(until: u64);         // the kernel's: until an interrupt, or then
 
 const DIRECT: usize = 0xFFFF800000000000;  // kernel/mm's direct map: devices too, on a Pi
 
@@ -33,7 +37,7 @@ let HAS_ADMA2: u32 = 0x80000;           // in the capabilities
 let SELECT_ADMA2: u32 = 0x10;           // host control 1's DMA select: ADMA2, 32-bit addresses
 let DMA: u32 = 0x01;                    // the transfer mode's: by DMA
 let MOST: usize = 256;                  // blocks in one transfer
-let PIECE: usize = 0x8000;              // bytes one descriptor moves, at most
+let PIECE: usize = 0x1000;              // bytes one descriptor moves, at most: a page
 
 // STATUS's bits.
 let DONE: u32 = 1;                      // the command
@@ -41,6 +45,7 @@ let XFER_DONE: u32 = 2;
 let WRITE_READY: u32 = 0x10;
 let READ_READY: u32 = 0x20;
 let ERROR: u32 = 0x8000;
+let ERRORS: u32 = 0xFFFF0000;           // the error bits, which SIGNAL_ON's top half signals
 
 // The command register's: the response's kind, its checks, and data.
 let R_NONE: u32 = 0;
@@ -66,18 +71,47 @@ var response: [4]u32;
 var adma: [2]bool;
 var table: usize;                       // physical: the descriptors, then the bounce buffer
 var bounce: usize;
+var irq: bool;
+var irqs: u64;                          // interrupts taken
 
 fn rd(u: usize, r: usize) u32 { unsafe { return volatile_load(int_to_ptr[u32](regs[u] + r)); } }
 fn wr(u: usize, r: usize, v: u32) { unsafe { volatile_store(int_to_ptr[u32](regs[u] + r), v); } }
 
-// Waits up to ms for (rd(u, r) & mask) to be want: whether it came.
+// Waits up to ms for (rd(u, r) & mask) to be want: whether it came. For
+// STATUS, with interrupts: asleep, the bits waited for (and the errors)
+// signalled until they come; an error ends it.
 fn wait(u: usize, r: usize, mask: u32, want: u32, ms: u64) bool {
     let until = clock.ns() + ms * 1000000;
+    let sleeps = r == STATUS && unsafe { irq };
     while ((rd(u, r) & mask) != want) {
         if (clock.ns() > until) { return false; }
+        if (sleeps) {
+            if ((rd(u, STATUS) & ERROR) != 0) { return false; }
+            wr(u, SIGNAL_ON, (mask & 0xFFFF & ~ERROR) | ERRORS);
+            if ((rd(u, r) & mask) != want) { unsafe { io_sleep(until); } }   // (no interrupt comes in between: the kernel runs with them off)
+            wr(u, SIGNAL_ON, 0);
+        }
     }
     return true;
 }
+
+// From then on requests sleep while they wait (the controllers' interrupt
+// taken by the kernel).
+pub fn enable_interrupts() {
+    for (u in 0..unsafe { count_ }) { wr(u, SIGNAL_ON, 0); }
+    unsafe { irq = true; }
+}
+
+// The controllers' interrupt: what was signalled no longer is, so that the
+// line drops; the request it was for, woken by the kernel, looks.
+pub fn interrupt() {
+    unsafe { irqs += 1; }
+    for (u in 0..unsafe { count_ }) {
+        if ((rd(u, STATUS) & rd(u, SIGNAL_ON)) != 0) { wr(u, SIGNAL_ON, 0); }
+    }
+}
+
+pub fn interrupts() u64 { return unsafe { irqs }; }
 
 // Resets the controller's command and data lines (bits 1 and 2) or all of
 // it (bit 0).
@@ -96,6 +130,19 @@ fn failed(u: usize) bool {
 // Command index with arg, its response's kind and (with data) its transfer
 // mode: whether the card answered, its answer in response.
 fn command(u: usize, index: u32, arg: u32, kind: u32, mode: u32) bool {
+    if (!send(u, index, arg, kind, mode)) { return false; }
+    if (!wait(u, STATUS, DONE | ERROR, DONE, 1000) || (rd(u, STATUS) & ERROR) != 0) { return failed(u); }
+    wr(u, STATUS, DONE);
+    unsafe { for (k in (0 as usize)..4) { response[k] = rd(u, RESPONSE + 4 * k); } }
+    if ((kind & 3) == 3) {
+        if (!wait(u, STATUS, XFER_DONE | ERROR, XFER_DONE, 1000)) { return failed(u); }
+        wr(u, STATUS, XFER_DONE);
+    }
+    return true;
+}
+
+// The same, sent and not waited for: whether the lines were free for it.
+fn send(u: usize, index: u32, arg: u32, kind: u32, mode: u32) bool {
     let busy = if ((kind & WITH_DATA) != 0 || (kind & 3) == 3) (3 as u32) else 1;
     if (!wait(u, STATE, busy, 0, 500)) {
         _ = reset(u, 6);
@@ -104,13 +151,6 @@ fn command(u: usize, index: u32, arg: u32, kind: u32, mode: u32) bool {
     wr(u, STATUS, 0xFFFFFFFF);
     wr(u, ARGUMENT, arg);
     wr(u, COMMAND, (((index << 8) | kind) << 16) | mode);
-    if (!wait(u, STATUS, DONE | ERROR, DONE, 1000) || (rd(u, STATUS) & ERROR) != 0) { return failed(u); }
-    wr(u, STATUS, DONE);
-    unsafe { for (k in (0 as usize)..4) { response[k] = rd(u, RESPONSE + 4 * k); } }
-    if ((kind & 3) == 3) {
-        if (!wait(u, STATUS, XFER_DONE | ERROR, XFER_DONE, 1000)) { return failed(u); }
-        wr(u, STATUS, XFER_DONE);
-    }
     return true;
 }
 
@@ -292,9 +332,23 @@ fn by_dma(u: usize, index: u32, arg: u32, mode: u32, len: usize, pa: usize, writ
     mm.dma_sync(at, len);
     wr(u, ADMA_ADDRESS, unsafe { table } as u32);
     wr(u, ADMA_ADDRESS + 4, 0);
-    if (!command(u, index, arg, R_48 | WITH_DATA, mode | DMA)) { return false; }
+    if (unsafe { irq }) {
+        // Asleep from the command on, as Linux is, the transfer's end (or
+        // an error) signalled: not a look at the controller first, which
+        // on QEMU finishes the transfer then and there (it does five
+        // descriptors at a time, the rest on its timer, or at a look).
+        wr(u, SIGNAL_ON, XFER_DONE | ERRORS);
+        if (!send(u, index, arg, R_48 | WITH_DATA, mode | DMA)) {
+            wr(u, SIGNAL_ON, 0);
+            return false;
+        }
+        unsafe { io_sleep(clock.ns() + 5000000000); }
+        wr(u, SIGNAL_ON, 0);
+    } else if (!command(u, index, arg, R_48 | WITH_DATA, mode | DMA)) {
+        return false;
+    }
     if (!wait(u, STATUS, XFER_DONE | ERROR, XFER_DONE, 5000)) { return failed(u); }
-    wr(u, STATUS, XFER_DONE | 8);                          // and the DMA interrupt, if it came
+    wr(u, STATUS, XFER_DONE | DONE | 8);                   // and the command's, and the DMA interrupt, if they came
     if (!write) {
         mm.dma_sync(at, len);
         if (through) { copy(pa, at, len); }

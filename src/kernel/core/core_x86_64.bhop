@@ -842,6 +842,7 @@ fn sysfs_display() {
 
 // The machine's own disks, past PCI's: none on a PC.
 fn machine_disks() {}
+fn machine_interrupts() {}              // the PC's are all above
 
 // The xHCI controller, its interrupt (MSI) first, as the devices are found
 // by interrupts too: whether it started.

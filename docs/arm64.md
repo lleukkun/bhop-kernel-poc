@@ -118,30 +118,42 @@ page flips and the splash screen are the PC's code on both.
   x and y offset. That is how a mode and a page flip become an offset and
   a pitch. DRM gets the 8 MiB that every mode can reach.
 
-SD cards are `drivers/sdhci`, a standard SD Host Controller 3.0 driver,
-polled. It looks on EMMC2, the Pi 4's card slot, then on EMMC, where an
+SD cards are `drivers/sdhci`, a standard SD Host Controller 3.0 driver.
+It looks on EMMC2, the Pi 4's card slot, then on EMMC, where an
 unpatched QEMU puts the card (`-drive if=sd`, its size a power of two).
 Where the controller has ADMA2, as the EMMC2 has, it moves the data by
-DMA: up to 256 blocks a command, a descriptor for each 32 KiB, through a
+DMA: up to 256 blocks a command, a descriptor for each 4 KiB page, through a
 bounce buffer in the first GiB for memory above it, with the data cache
 cleaned and invalidated around it (`mm.dma_sync`). Else a word at a time
 through its data port. Cards are `mmcblk0` with `mmcblk0p1` and on,
 major 179, as on Linux. QEMU itself reads its image 512 bytes at a time:
 by DMA, about 5 MB/s, against 3.5 through the data port.
 
+The cards start polled. Then a request sleeps on the controllers'
+interrupt, SPI 126, which EMMC and EMMC2 share, as the PC's SATA disks do
+on theirs. A DMA transfer sleeps from its command on, with its end and
+the errors signalled, without reading the controller first, as Linux
+does. On QEMU that matters: its ADMA does five descriptors and the rest
+on a timer, but any read of the controller finishes the transfer at
+once. The kernel monitor's `disks` counts the interrupts.
+
 USB is `drivers/usb` as on the PC, its host controller the SoC's DWC2
 (`usb_aarch64.bhop`; the PC's xHCI is `usb_x86_64.bhop`). What is above
 the controller is shared: addressing and configuring devices, keyboards,
 mice, sticks, hubs and hotplug. The DWC2 has one port, a Pi 4's USB-C
 port, and QEMU puts a hub on it, with the devices on the hub: ports are
-named 1.1, 1.2 and on. It is polled: one channel does every transfer, and
-from the timer it tries the keyboards', mice's and hubs' interrupt
-endpoints every 8 ms. Its DMA reaches only the first GiB of RAM, at bus
-address 0xC0000000 + pa, so `mm`'s low zone (`DMA32_END`) is 1 GiB on
-AArch64, and the driver bounces transfers from above it. Not done yet:
-split transactions (a full- or low-speed device on a high-speed hub,
-which a real Pi needs for a keyboard behind a USB 2 hub), and the
-controller's interrupt.
+named 1.1, 1.2 and on. One channel does every transfer. A task's
+transfer (a stick's, a request to a device) sleeps until the channel
+halts, on the controller's interrupt (SPI 73), as the SD card's do; from
+the timer, which can't sleep, it tries the keyboards', mice's and hubs'
+interrupt endpoints every 2 ms, and looks at the root port. The kernel
+monitor's `disks` counts the transfers that slept. Its DMA reaches only
+the first GiB of RAM, at bus address 0xC0000000 + pa, so `mm`'s low zone
+(`DMA32_END`) is 1 GiB on AArch64, and the driver bounces transfers from
+above it, with the data cache cleaned and invalidated around them, as the
+SD card's. Not done yet: split transactions (a full- or low-speed device
+on a high-speed hub, which a real Pi needs for a keyboard behind a USB 2
+hub). QEMU has none: its hub takes any speed.
 
 The network goes through a USB Ethernet adapter, CDC ECM (QEMU's
 `usb-net`; many real adapters too), as QEMU 11.1's raspi4b has no GENET,
@@ -358,10 +370,11 @@ The order I'd take:
   Linux does; fork's shared pages are left alone (`st_known`). EL0 may do
   the same itself (SCTLR's UCI and UCT), as a JIT does: `user/jit.c`.
   QEMU's caches are coherent, so only a real Pi shows the difference;
-- the SD card and ext2: done, by DMA, polled; its interrupt next;
+- the SD card and ext2: done, by DMA, on its interrupt;
 - the framebuffer: done, with DRM;
-- USB through the SoC's DWC2 controller: done, polled (keyboards, mice,
-  sticks, hubs, hotplug); split transactions and its interrupt next;
+- USB through the SoC's DWC2 controller: done (keyboards, mice, sticks,
+  hubs, hotplug), a task's transfers on its interrupt; split transactions
+  next, untested on QEMU, which has none;
 - the network: done, on a USB Ethernet adapter (CDC ECM); GENET, the
   Pi 4's own, when QEMU has it;
 - sound: done, on a USB speaker; the Pi's own (its PWM jack, HDMI)
@@ -369,10 +382,11 @@ The order I'd take:
 - glibc's dynamic programs and zsh: done, from Ubuntu's arm64 packages;
 - Weston: done, from Ubuntu's arm64 packages, on the framebuffer with
   USB input; PulseAudio, on the USB speaker;
-- Firefox: runs, headless (`ARCH=arm64 user/firefox.sh`: Mozilla's
-  aarch64 tarball on an SD card's image, GTK from Ubuntu's arm64
-  packages), its screenshot of the test page in about 2 minutes; in
-  Weston, and a test, next;
+- Firefox: done (`ARCH=arm64 user/firefox.sh`: Mozilla's aarch64 tarball
+  on an SD card's image, GTK from Ubuntu's arm64 packages), headless and
+  in Weston, a video and its sound through PulseAudio on the USB speaker
+  (`tests/arm64-firefox-test.sh`). On the emulated CPU its sound comes in
+  pieces, more or less, run to run;
 - with QEMU 11.2: PCIe, then xHCI (keyboards, sticks) and HD audio.
 
 ## Raspberry Pi 5

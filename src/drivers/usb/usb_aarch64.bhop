@@ -8,10 +8,12 @@
 // One channel does every transfer, from a task, or from the timer when
 // none is under way: then the endpoints listened on (interrupt, or a bulk
 // in) are tried, every 2 ms, a NAK meaning nothing new (an error, 100 ms later: the device may be gone, and
-// is let go when its hub says so). Data toggles are counted here. Not done: split
-// transactions (a full- or low-speed device on a high-speed hub), the
-// controller's interrupt, cache maintenance for the DMA (QEMU has none to
-// maintain; a Pi has).
+// is let go when its hub says so). Data toggles are counted here. With
+// enable_interrupts, a task's transfer sleeps until the channel halts (its
+// interrupt, SPI 73); the timer's polls, and the root port's changes, are
+// still looked at. The data cache is cleaned and invalidated around the
+// DMA (mm.dma_sync; QEMU's is coherent, a Pi's isn't). Not done: split
+// transactions (a full- or low-speed device on a high-speed hub).
 //
 // A device's handle is its address, 1 to 31.
 
@@ -26,6 +28,9 @@ let GRSTCTL: usize = 0x010;
 let GUSBCFG: usize = 0x00C;
 let GAHBCFG: usize = 0x008;
 let GINTMSK: usize = 0x018;
+let HAINTMSK: usize = 0x418;
+let HCHINT: u32 = 0x2000000;            // GINTSTS's and GINTMSK's: a channel's interrupt
+let HALTED: usize = 2;                  // HCINT's and HCINTMSK's
 let GSNPSID: usize = 0x040;
 let HCFG: usize = 0x400;
 let HFNUM: usize = 0x408;
@@ -52,6 +57,8 @@ var dev_speed: [32]usize;
 var dev_mps0: [32]usize;
 var ep_mps: [1024]u16;                  // [address * 32 + DCI]
 var ep_toggle: [1024]u8;
+var irq: bool;
+var irqs: u64;
 
 fn reg(off: usize) usize { return unsafe { regs } + off; }
 fn chan(off: usize) usize { return unsafe { regs } + 0x500 + off; }   // channel 0
@@ -75,6 +82,7 @@ fn run(h: usize, ep: usize, kind: usize, pid: usize, pa: usize, len: usize, poll
     let through = len == 0 || pa + len > dma_end() || (pa & 3) != 0;   // a ZLP: any address it can reach
     let at = if (through) unsafe { bounce } else pa;
     if (through && !input) { copy_pa(at, pa, len); }
+    if (len > 0) { mm.dma_sync(at, len); }                  // out of the cache for the controller, as the SD card's
     let p = if (pid == TOGGLE) (if (unsafe { ep_toggle[e] } != 0) DATA1 else DATA0) else pid;
     let packets = if (len == 0) 1 else (len + mps - 1) / mps;
     let low = unsafe { dev_speed[h & 31] } == LOW;
@@ -83,9 +91,10 @@ fn run(h: usize, ep: usize, kind: usize, pid: usize, pa: usize, len: usize, poll
     let deadline = clock.ns() + (if (poll) 3000000 else 1000000000) as u64;
     var code: usize = 2;
     var moved: usize = 0;
+    let sleeps = unsafe { irq } && !poll;                   // a task's: not the timer's
     while (true) {
         w32(chan(8), 0x7FF);                                // HCINT cleared
-        w32(chan(0xC), 0x7FF);
+        w32(chan(0xC), if (sleeps) HALTED as u32 else 0);   // its halt signalled, for a task asleep
         w32(chan(4), 0);                                    // HCSPLT: none
         w32(chan(0x10), (len | (packets << 19) | (p << 29)) as u32);
         w32(chan(0x14), (BUS + at) as u32);
@@ -93,6 +102,7 @@ fn run(h: usize, ep: usize, kind: usize, pid: usize, pa: usize, len: usize, poll
         w32(chan(0), (mps | ((ep & 15) << 11) | (if (input) (1 as usize) << 15 else 0)
                       | (if (low) (1 as usize) << 17 else 0) | (kind << 18) | (1 << 20)
                       | ((h & 127) << 22) | (odd << 29) | (1 << 31)) as u32);
+        if (sleeps && (r32(chan(8)) as usize & HALTED) == 0) { unsafe { io_sleep(deadline); } }
         var hi: usize = 0;
         while (clock.ns() < deadline) {
             hi = r32(chan(8)) as usize;
@@ -121,6 +131,7 @@ fn run(h: usize, ep: usize, kind: usize, pid: usize, pa: usize, len: usize, poll
         let sent = if (input) (if (moved == 0) 1 else (moved + mps - 1) / mps) else packets;
         unsafe { ep_toggle[e] ^= (sent & 1) as u8; }
     }
+    if (code == 0 && input && moved > 0) { mm.dma_sync(at, moved); }   // what the controller wrote, not old lines
     if (code == 0 && through && input) { copy_pa(pa, at, moved); }
     return (code, moved);
 }
@@ -349,5 +360,22 @@ fn hc_start() bool {
 }
 
 pub fn narrow_only() bool { return false; }
-pub fn enable_interrupts() {}
-pub fn interrupt() {}
+
+// From then on a task's transfer sleeps until its channel halts (the
+// controller's interrupt taken by the kernel).
+pub fn enable_interrupts() {
+    w32(chan(0xC), 0);
+    w32(reg(HAINTMSK), 1);                                  // channel 0's
+    w32(reg(GINTMSK), HCHINT);
+    w32(reg(GAHBCFG), 0x21);                                // DMA, and the interrupt
+    unsafe { irq = true; }
+}
+
+// The controller's interrupt: the channel's halt no longer signalled, so
+// that the line drops (its HCINT kept, for the task the kernel wakes).
+pub fn interrupt() {
+    unsafe { irqs += 1; }
+    w32(chan(0xC), 0);
+}
+
+pub fn interrupts() u64 { return unsafe { irqs }; }

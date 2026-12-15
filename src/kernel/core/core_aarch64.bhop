@@ -165,6 +165,8 @@ fn sysfs_display() {
 
 let HZ: u64 = 1000;                     // as the PC's PIT
 let TIMER_PPI: u32 = 27;                // the EL1 virtual timer's
+let SD_SPI: u32 = 32 + 126;             // the EMMC and EMMC2's, shared
+let USB_SPI: u32 = 32 + 73;             // the DWC2's
 var timer_reload: u64;
 
 fn counter_per_ms() u64 { return unsafe { read_cntfrq() } / 1000; }
@@ -203,7 +205,7 @@ fn legacy_ide_interrupts() bool { return false; }
 fn device_eoi() {}
 
 // An interrupt, in the kernel or in a program (from_user), its registers
-// at frame: the timer's tick, so far.
+// at frame: the timer's tick, the SD cards', or the DWC2's.
 @export("kirq")
 fn kirq(frame: usize, from_user: bool) {
     if (from_user) { charge(true); }
@@ -212,6 +214,14 @@ fn kirq(frame: usize, from_user: bool) {
     if (line != gic.SPURIOUS) {
         let tick = line == TIMER_PPI;
         if (tick) { unsafe { timer_start(timer_reload); } }
+        if (line == SD_SPI) {
+            sdhci.interrupt();                              // its line down before the end
+            wake(CH_DISK);
+        }
+        if (line == USB_SPI) {
+            usb.interrupt();
+            wake(CH_DISK);                                  // a transfer's task, asleep in io_sleep
+        }
         gic.eoi(iar);
         if (tick) { timer_tick(from_user); }
         if (from_user) { after_interrupt(frame, tick); }
@@ -594,22 +604,42 @@ fn user_pages(space: usize) bool {
     return true;
 }
 
-// The machine's own disks: SD cards, mmcblk0 and on, as Linux names them.
+// The machine's own disks: SD cards, mmcblk0 and on, as Linux names them;
+// their interrupt from then on.
 fn machine_disks() {
     let n = sdhci.init();
+    if (n > 0) {
+        sdhci.enable_interrupts();
+        gic.enable(SD_SPI);
+    }
     for (u in 0..n) {
         var label = [8]u8{ 109, 109, 99, 98, 108, 107, 48 + u as u8, 0 };   // mmcblkN
         say("sd: mmcblk");
         say_u64(u as u64);
         say(", ");
         say_u64(sdhci.sectors(u) / 2048);
-        say(if (sdhci.dma(u)) " MiB, by DMA\n" else " MiB\n");
+        say(if (sdhci.dma(u)) " MiB, by DMA" else " MiB");
+        say(", on its interrupt (SPI 126)\n");
         add_named_disk(blk.SD, u, sdhci.sectors(u), 512, label[..7]);
     }
 }
 
-// The DWC2 controller, polled: whether it started.
-fn usb_start() bool { return usb.init(); }
+// The interrupts the kernel monitor's disks shows, the Pi's own.
+fn machine_interrupts() {
+    say(", sd ");
+    if (sdhci.count() > 0) { say_u64(sdhci.interrupts()); } else { say("none"); }
+    say(", usb transfers ");
+    if (usb.found()) { say_u64(usb.interrupts()); } else { say("none"); }
+}
+
+// The DWC2 controller, polled as it starts; then a task's transfers sleep
+// on its interrupt: whether it started.
+fn usb_start() bool {
+    if (!usb.init()) { return false; }
+    usb.enable_interrupts();
+    gic.enable(USB_SPI);
+    return true;
+}
 
 // The sound card: a USB speaker, fed from the timer; /dev/dsp.
 fn sound_init() {

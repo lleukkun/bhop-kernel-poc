@@ -10126,6 +10126,7 @@ fn say_disks() {
     if (unsafe { sata_irq }) { say_u64(unsafe { irq_count[1] }); } else { say("none, polled"); }
     say(", ide ");
     if (unsafe { ide_irq }) { say_u64(unsafe { irq_count[2] }); } else { say("none, polled"); }
+    machine_interrupts();
     say("\n");
     for (d in 0..blk.count()) {
         if (!blk.exists(d)) { continue; }
