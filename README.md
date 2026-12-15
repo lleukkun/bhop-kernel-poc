@@ -93,8 +93,8 @@ serial port, mirrored on the VGA text screen):
   a program's time slice every 10 ms, and a task waiting for a child, a
   key or the clock blocks until it comes. A thread that lowers its nice
   (`setpriority`, as PulseAudio does) runs first when it is ready, from
-  the next tick, until it uses a whole slice without blocking; then it
-  takes its turn with the rest. The kernel itself is never
+  the next tick, on a budget: half the CPU at most. The rest take their
+  turns as before, the one it cut short going on first. The kernel itself is never
   preempted: it runs with interrupts off, and halts when nothing is ready;
 - a file tree from the Multiboot modules (QEMU's `-initrd`), each given
   its path (and more paths, as links), with directories (`getdents64`,
@@ -624,7 +624,9 @@ are the same byte for byte, and boots the one built on the OS
 
 `/proc/tasks` lists every thread: its pid and process, whether it runs
 or waits (and on what), its last system call and its name (`prctl
-PR_SET_NAME`, which Firefox gives its threads).
+PR_SET_NAME`, which Firefox gives its threads). Ctrl-T on the console has
+the kernel print the same, and who holds the kernel lock, from the timer's
+tick: for a system whose shell is stuck (Linux has SysRq-t).
 
 CPU time is counted as Linux counts it, per thread, in nanoseconds: in
 its program (user time) where it enters the kernel, and in the kernel

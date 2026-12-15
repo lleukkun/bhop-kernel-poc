@@ -722,6 +722,37 @@ fn tty_cook() {
     }
 }
 
+// Every task on the console, as /proc/tasks has them (pid, process,
+// running or blocked and on what, its last system call, its name), and
+// who holds the kernel lock: for a system that hangs, from the keyboard.
+fn say_tasks() {
+    say("\ntasks: current ");
+    say_u64(unsafe { current } as u64);
+    say(", the lock ");
+    say_u64(unsafe { lock_owner } as u64);
+    say(" (task + 1)\n");
+    for (k in (0 as usize)..MAX_TASKS) {
+        if (!alive(k)) { continue; }
+        let p = proc_of(k);
+        say_u64(k as u64);
+        say(": ");
+        say_u64(p.pid as u64);
+        say(" ");
+        say_u64(p.tgid as u64);
+        unsafe {
+            say(if (t_state[k] == BLOCKED) " B " else if (t_state[k] == READY) " R " else " r ");
+            say_hex(if (t_state[k] == BLOCKED) t_chan[k] as u64 else 0);
+            if (t_state[k] == BLOCKED && t_deadline[k] != 0) { say(" (timed)"); }
+            if (t_iowait[k]) { say(" (iowait)"); }
+            say(" ");
+            say_u64(t_nr[k]);
+        }
+        say(" ");
+        write_bytes(p.name[..min_u(p.name_len, 32)], KERNEL);
+        say("\n");
+    }
+}
+
 // Looked at on each interrupt and system call. In canonical mode keys are
 // not taken while a line waits to be read: a Ctrl-C typed after it is for
 // the program that reads it.
@@ -735,6 +766,10 @@ fn poll_keys() {
             return;
         }
         let c = take_key();
+        if (c == 20) {                                      // Ctrl-T: the tasks, as Linux's SysRq-t
+            say_tasks();
+            continue;
+        }
         if (!canonical || is_signal_key(c)) {
             tty_input(c);
         } else {
@@ -1829,6 +1864,8 @@ var t_nice: [512]i64;            // its nice (setpriority), -20 to 19
 var t_budget: [512]u64;          // a negative nice's time ahead of the rest: ticks, doubled
 var t_budget_at: [512]u64;       // when it was last topped up (ticks)
 var urgent: bool;                // a task ahead of the rest became ready
+var turn: usize;                 // whose turn it is with the rest
+var turned: bool;                // and whether it has had it (its slice, a yield)
 var current: usize;
 var ticks: u64;
 
@@ -2055,15 +2092,23 @@ fn run_next() {
         while (true) {
             urgent = false;
             // Those with a negative nice and budget left first; then all,
-            // in turn.
-            for (level in (0 as usize)..2) {
-                for (i in (1 as usize)..(MAX_TASKS + 1)) {
-                    let k = (current + i) % MAX_TASKS;
-                    if ((t_state[k] == READY || (k == current && t_state[k] == RUNNING))
-                        && (level == 1 || favoured(k))) {
-                        switch_to(k);
-                        return;
-                    }
+            // in turn. The turn goes on from the task whose turn it is, not
+            // from the one that ran ahead: the one it cut short goes on.
+            for (i in (1 as usize)..(MAX_TASKS + 1)) {
+                let k = (current + i) % MAX_TASKS;
+                if ((t_state[k] == READY || (k == current && t_state[k] == RUNNING)) && favoured(k)) {
+                    switch_to(k);
+                    return;
+                }
+            }
+            let from: usize = if (turned) 1 else 0;
+            for (i in from..(MAX_TASKS + from)) {
+                let k = (turn + i) % MAX_TASKS;
+                if (t_state[k] == READY || (k == current && t_state[k] == RUNNING)) {
+                    turn = k;
+                    turned = false;
+                    switch_to(k);
+                    return;
                 }
             }
             charge(false);
@@ -3377,6 +3422,7 @@ fn syscall(frame: usize, nr: u64, a: usize, b: usize, c: usize, d: usize, e: usi
         22 => sys_pipe2(a, 0),
         23 => sys_select(a, b, c, d, deadline_tv(e)),
         24 => {                                             // sched_yield
+            unsafe { turned = true; }
             schedule();
             0
         },
@@ -7999,24 +8045,38 @@ fn thread_count(tgid: usize) usize {
 
 // The pages process task k has there (its resident set).
 fn resident_pages(k: usize) usize {
-    let space = proc_of(k).space;
-    return if (space == 0) 0 else mm.present_pages(unsafe { s_root[space] });
+    let (_, r) = page_counts(k);
+    return r;
 }
 
 // The pages process task k has mapped, there or to be made when touched.
 fn mapped_pages(k: usize) usize {
+    let (m, _) = page_counts(k);
+    return m;
+}
+
+// Both, (mapped, resident). Counting them takes a while for a big program
+// (a quarter of a second for a Firefox on an emulated Pi, with interrupts
+// off), and each of its threads' stat asks, and its statm and status: the
+// counts are kept for a second after they are made.
+var counted_space: usize;
+var counted_at: u64;
+var counted_m: usize;
+var counted_r: usize;
+
+fn page_counts(k: usize) (usize, usize) {
     let space = proc_of(k).space;
-    if (space == 0) { return 0; }
-    let root = unsafe { s_root[space] };
-    var n: usize = 0;
-    var at: usize = 0;
-    while (true) {
-        let (a, b, _) = mm.next_region(root, at);
-        if (b == 0) { break; }
-        n += (b - a) / mm.PAGE;
-        at = b;
+    if (space == 0) { return (0, 0); }
+    unsafe {
+        if (space != counted_space || nanos() > counted_at + 1000000000) {
+            let (m, r) = mm.page_counts(s_root[space]);
+            counted_m = m;
+            counted_r = r;
+            counted_space = space;
+            counted_at = nanos();
+        }
+        return (counted_m, counted_r);
     }
-    return n;
 }
 
 // Removes the nodes under dir (dir included when itself).
@@ -8087,7 +8147,11 @@ fn proc_task_file(path: []u8, what: usize, k: usize, tid: usize) {
             l = put_dec(mut b[..], l, clock_ticks(v));
             l = put_s(mut b[..], l, " ");
         }
-        l = put_s(mut b[..], l, "20 0 ");
+        let nice = unsafe { t_nice[k] };                     // the priority, 20 + nice, and the nice
+        l = put_dec(mut b[..], l, (20 + nice) as usize);
+        l = put_s(mut b[..], l, if (nice < 0) " -" else " ");
+        l = put_dec(mut b[..], l, (if (nice < 0) -nice else nice) as usize);
+        l = put_s(mut b[..], l, " ");
         l = put_dec(mut b[..], l, threads);
         l = put_s(mut b[..], l, " 0 ");
         l = put_dec(mut b[..], l, clock_ticks(unsafe { t_born[k] }));
@@ -8415,9 +8479,12 @@ fn proc_synth(path: usize, len: usize) {
         var d = [192]u8{};
         for (j in 0..(base + 5)) { d[j] = p[j]; }
         _ = add_node(d[..(base + 5)], DIR, 0, 0);
-        // threads gone go; the live ones are there
+        // threads gone go; the live ones are there (the directory found
+        // once: find_cached goes through all the nodes, and with
+        // Firefox's files there are thousands)
+        let dir = find_cached(d[..(base + 5)]);
         for (m in (1 as usize)..unsafe { node_count }) {
-            if (unsafe { node_kind[m] } != DIR || unsafe { node_parent[m] } != find_cached(d[..(base + 5)])) { continue; }
+            if (unsafe { node_kind[m] } != DIR || unsafe { node_parent[m] } != dir) { continue; }
             var tid: usize = 0;
             for (j in (base + 6)..unsafe { node_len[m] }) { tid = tid * 10 + (unsafe { node_path[PATH_MAX * m + j] } - 48) as usize; }
             let tk = find_task(tid);
@@ -11303,6 +11370,7 @@ fn sys_getres(a: usize, b: usize, c: usize) i64 {
 // time slice if that was the timer's tick, and its signals.
 fn after_interrupt(frame: usize, tick: bool) {
     lock_take();
+    if (tick && unsafe { ticks } % SLICE_TICKS == 0) { unsafe { turned = true; } }
     if (tick && (unsafe { ticks } % SLICE_TICKS == 0 || unsafe { urgent })) { schedule(); }
     check_signals();
     interrupt_signals(frame);

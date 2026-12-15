@@ -467,7 +467,8 @@ pub fn next_region(root: usize, from: usize) (usize, usize, u64) {
     var start: usize = 0;
     var kind: u64 = 0;
     var found = false;
-    while (va < USER_END) {
+    var done = false;
+    while (va < USER_END && !done) {
         var table = root;
         var gap: usize = 0;                 // the size of the absent table met, or 0
         for (shift in [3]usize{ 39, 30, 21 }) {
@@ -476,43 +477,71 @@ pub fn next_region(root: usize, from: usize) (usize, usize, u64) {
                 if ((v & PRESENT) == 0) { gap = (1 as usize) << shift; } else { table = frame_of(v); }
             }
         }
-        var e: u64 = 0;
-        if (gap == 0) {
-            e = ld(slot(table, (va >> 12) & 511));
-            if (!mapped(e)) { gap = PAGE; }
-        }
         if (gap != 0) {
             if (found) { break; }
             va = (va & ~(gap - 1)) + gap;
             continue;
         }
-        var k = e & (WRITABLE | NO_EXEC);
-        if ((e & COW) != 0) { k |= WRITABLE; }
-        if (!found) {
-            found = true;
-            start = va;
-            kind = k;
-        } else if (k != kind) {
-            break;
+        // The rest of this last-level table, in place: a walk from the
+        // root for each page would take minutes over the gigabytes a
+        // program like Firefox reserves, with interrupts off.
+        var i = (va >> 12) & 511;
+        let at = DIRECT + table;
+        while (i < 512) {
+            let raw = unsafe { *int_to_ptr[u64](at + 8 * i) };    // as stored: see page_counts
+            let e = if ((raw & (PRESENT | LAZY)) != 0) ld(slot(table, i)) else 0;
+            if (mapped(e)) {
+                var k = e & (WRITABLE | NO_EXEC);
+                if ((e & COW) != 0) { k |= WRITABLE; }
+                if (!found) {
+                    found = true;
+                    start = va;
+                    kind = k;
+                } else if (k != kind) {
+                    done = true;
+                    break;
+                }
+            } else if (found) {
+                done = true;
+                break;
+            }
+            va += PAGE;
+            i += 1;
         }
-        va += PAGE;
     }
     if (!found) { return (0, 0, 0); }
     return (start, va, kind);
 }
 
-// How many pages root's lower half has there, not counting those still to
-// be made (LAZY): its resident set.
-pub fn present_pages(root: usize) usize { return present_level(root, 3, 256); }
+// How many pages root's lower half has, (mapped, resident): all it has
+// mapped, those still to be made (LAZY) too, and its resident set. The
+// last level's entries are tested as they are stored, not as ld has them:
+// PRESENT is bit 0 of a Pi's descriptor too, and LAZY is only ever stored
+// in one not present. (A Firefox has some 300,000 pages mapped.)
+pub fn page_counts(root: usize) (usize, usize) { return counts_level(root, 3, 256); }
 
-fn present_level(table: usize, level: usize, entries: usize) usize {
-    var n: usize = 0;
-    for (i in 0..entries) {
-        let v = if (level == 0) ld(slot(table, i)) else tld(slot(table, i));
-        if ((v & PRESENT) == 0) { continue; }
-        n += if (level == 0) 1 else present_level(frame_of(v), level - 1, 512);
+fn counts_level(table: usize, level: usize, entries: usize) (usize, usize) {
+    var m: usize = 0;
+    var r: usize = 0;
+    if (level == 0) {
+        let at = DIRECT + table;
+        for (i in 0..entries) {
+            let raw = unsafe { *int_to_ptr[u64](at + 8 * i) };     // as stored: see page_counts
+            if ((raw & (PRESENT | LAZY)) != 0) {
+                m += 1;
+                if ((raw & PRESENT) != 0) { r += 1; }
+            }
+        }
+        return (m, r);
     }
-    return n;
+    for (i in 0..entries) {
+        let v = tld(slot(table, i));
+        if ((v & PRESENT) == 0) { continue; }
+        let (a, b) = counts_level(frame_of(v), level - 1, 512);
+        m += a;
+        r += b;
+    }
+    return (m, r);
 }
 
 // Maps fresh zeroed pages over [start, end) where nothing is mapped yet;
