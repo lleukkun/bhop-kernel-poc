@@ -564,17 +564,20 @@ renderer runs in user mode as `fbbunny` (on `/dev/fb0`) and `wlbunny`
 
 ## Requirements
 
-- `qemu-system-x86_64`, GCC and binutils.
-- A `bhopc` built from https://github.com/bhop-lang/bhop at da3cb9c or
-  later, with `volatile_load` and `volatile_store` (bhop-lang/bhop#15).
-  `BHOPC` selects it; `bhopc` on `PATH` by default.
+- `qemu-system-x86_64`, GCC and binutils (or `clang`, `lld`, and
+  `llvm-objcopy` via `CC`, `LD`, and `OBJCOPY`).
+- The standard `bhopc` compiler built from
+  https://github.com/bhop-lang/bhop (`main`, commit `bc2425c` or later),
+  which includes freestanding targets (`--target=x86_64-none` and
+  `--target=aarch64-none`), `volatile_load`/`volatile_store`, inline `asm`,
+  and target-based `_x86_64`/`_aarch64` file selection — no custom compiler
+  fork is needed. `BHOPC` selects it; `bhopc` on `PATH` by default.
 - For the user programs: zig 0.13.0's C compiler (run through `uvx
   --from ziglang==0.13.0`, pinned) for musl, and the build machine's `cc`
   and glibc. The trees copy the build machine's libraries and expect
   Ubuntu 24.04.
-- For AArch64: clang, `llvm-objcopy-18`, zig's lld, QEMU from
-  `tools/build-qemu.sh`, and a `bhopc` that picks a module's `_aarch64`
-  files by `--target` rather than by the host (see
+- For AArch64: clang, `llvm-objcopy-18` (or `OBJCOPY=llvm-objcopy`), zig's
+  lld (`ZIG=zig` or `uvx`), and QEMU from `tools/build-qemu.sh` (see
   [docs/arm64.md](docs/arm64.md)).
 
 ## Tests
@@ -606,24 +609,24 @@ runs its own session and then the PC's other tests and
 ## Limits
 
 - One CPU; the other cores are left parked.
-- BunnyHopper has no inline assembly yet, so every privileged instruction
-  is a C function in `shims.c`. It has no freestanding target either:
-  `bhopc build --emit-obj` makes an object that refers to a few runtime
-  functions (`bhop_panic`, `@export`'s enter and leave, the allocator,
-  formatting), which `src/arch/runtime.c` provides or stubs.
-- Codegen assumptions (no red zone, SSE use, the kernel code model) are
-  not checked by the compiler. Exceptions and interrupts reach
-  BunnyHopper through `os.S`, which saves every register, SSE/FP
-  included.
+- The kernels build with `bhopc`'s freestanding targets
+  (`--target=x86_64-none --code-model=kernel` and `--target=aarch64-none`),
+  which enforce `--no-red-zone`, `--no-simd` (except `demo` and `bunny`,
+  which pass `--allow-simd`), dead-function pruning, and plain C-ABI
+  `@export` symbols with no hosted runtime hooks. `src/arch/runtime.c`
+  supplies only the freestanding panic hooks (`bhop_panic`,
+  `bhop_panic_index`, `bhop_panic_slice`, `bhop_panic_str`) and standard
+  memory routines (`memcpy`, `memmove`, `memset`, `memcmp`).
+- Boot entry, exception/IRQ trampolines, and context switches stay in
+  `boot.S` and `os.S`, saving all registers (including FP/SIMD) around
+  `@export` BunnyHopper handlers; single-instruction CPU/MMU/timer register
+  accesses in `arch/machine`, `kernel/clock`, `kernel/mm`, and `kernel/core`
+  use inline `asm volatile`, while shared driver helpers remain in
+  `shims.c`.
 - The small kernel writes the VGA text screen with ordinary stores; the
   drivers use `volatile_load` and `volatile_store`.
-- `mm.zero` uses `n >> 3` instead of `n / 8`: the native backend loses a
-  quotient used as `raw_slice`'s length (bhop-lang/bhop#17).
 - `kernel/core` is one module of about 13 000 lines, due a split into
   layers: see [docs/todo.md](docs/todo.md).
 
-Related upstream issues and pull requests: bhop-lang/bhop#13 (freestanding
-builds), #14 (inline assembly, draft spec), #15 (`volatile_load` and
-`volatile_store`), #17 (the `raw_slice` length miscompile). `pkg/digest`
-is a copy of bhop-lang/bhop#10, under BunnyHopper's license
+`pkg/digest` is a copy of bhop-lang/bhop#10, under BunnyHopper's license
 (`src/pkg/digest/README.md`).

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Privileged instructions: BunnyHopper has no inline assembly. */
+/* Port I/O and TSC helpers shared across drivers. */
 void outb(uint16_t port, uint8_t value) { __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port)); }
 uint8_t inb(uint16_t port)
 {

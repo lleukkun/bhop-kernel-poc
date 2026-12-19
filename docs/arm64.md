@@ -201,12 +201,11 @@ through the vDSO's `__kernel_rt_sigreturn`. Here a "sigpage" stands in for
 that: one read-only page above every program's stack, with
 `mov x8, #139; svc #0`.
 
-The AArch64 OS found a bhopc bug. Its AArch64 backend folded `~t` into a
-`bic` when an AND with an immediate mask used it (`~t & 0xFFFF`, the
-checksum's `fold`), but it never put the mask in a register. So every
-packet on the loopback failed its checksum, and `inet` hung in `connect`.
-The fix is on the `target-sources` branch, with a driver test
-(`native-arm64-not-and-immediate`).
+The AArch64 OS originally caught a bhopc bug where the AArch64 backend folded
+`~t` into a `bic` when an AND with an immediate mask used it (`~t & 0xFFFF`,
+the checksum's `fold`), without loading the mask into a register — causing
+loopback checksums to fail and `inet` to hang in `connect`. This is fixed in
+standard upstream `bhopc`.
 
 ### The address space
 
@@ -241,14 +240,11 @@ to read and write one. `kernel/elf` has its machine and platform in
   `tools/qemu-raspi4b-emmc2.patch` (applied by `build-qemu.sh`) puts the
   card there, with that DMA in its capabilities.
 - The C and assembly are compiled by clang (`--target=aarch64-none-elf`),
-  linked by the lld in zig 0.13.0 (from `uvx`, as `user/build.sh` uses it),
-  and made flat by `llvm-objcopy-18`. bhopc compiles the BunnyHopper with
-  its native AArch64 backend (`--target=aarch64-linux --emit-obj`).
-- bhopc needs a fix for this. It chose a module's `_x86_64` or `_aarch64`
-  files (spec 10.7) by the host, not by `--target`. So an AArch64 build got
-  `arch/machine`'s x86 file, and std's `target.ARCH` said `X86_64`. Branch
-  `target-sources` (on `volatile-access`) selects by the native backend's
-  target. x86 builds are byte-identical with it.
+  linked by the lld in zig (via `ZIG` or `uvx --from ziglang==0.13.0`),
+  and made flat by `llvm-objcopy-18` (or `OBJCOPY=llvm-objcopy`). Standard
+  upstream `bhopc` compiles the BunnyHopper directly with its freestanding
+  AArch64 target (`--target=aarch64-none --emit-obj`), selecting each
+  module's `_aarch64` files automatically by `--target`.
 
 ## The layout
 

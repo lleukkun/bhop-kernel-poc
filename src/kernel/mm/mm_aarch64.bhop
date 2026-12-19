@@ -21,13 +21,29 @@
 // it but bit 0. TTBR0 holds a program's half of the address space and
 // TTBR1 the kernel's, so a new space starts empty.
 
-extern fn read_ttbr0() usize;
-extern fn write_ttbr0(root: usize);
-extern fn read_ttbr1() usize;
-extern fn tlb_flush();
-extern fn pte_sync();
 extern fn sync_icache(va: usize, len: usize);
 extern fn dcache_flush(va: usize, len: usize);
+
+fn read_ttbr0() usize {
+    var v: usize = 0;
+    unsafe { asm volatile ("mrs {v}, ttbr0_el1", out(reg) mut v); }
+    return v;
+}
+fn read_ttbr1() usize {
+    var v: usize = 0;
+    unsafe { asm volatile ("mrs {v}, ttbr1_el1", out(reg) mut v); }
+    return v;
+}
+fn tlb_flush() {
+    unsafe { asm volatile ("dsb ishst\ntlbi vmalle1\ndsb ish\nisb", clobber("memory")); }
+}
+fn write_ttbr0(root: usize) {
+    unsafe { asm volatile ("dsb ishst\nmsr ttbr0_el1, {root}\nisb", in(reg) root, clobber("memory")); }
+    tlb_flush();
+}
+fn pte_sync() {
+    unsafe { asm volatile ("dsb ishst", clobber("memory")); }
+}
 
 pub let BOOT_MAPPED: usize = 0x400000000; // what boot.S maps as RAM: 16 GiB
 pub let DMA32_END: usize = 0x40000000;    // what the Pi's DMA (USB's, the DMA engines') reaches: 1 GiB

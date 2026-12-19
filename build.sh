@@ -21,36 +21,44 @@ case $ARCH in
 x86)
     out=build
     mkdir -p $out
-    "$BHOPC" build --opt="$OPT" --emit-obj "$out/$KERNEL.o" "src/$KERNEL.bhop"
+    simd=""
+    case $KERNEL in demo|bunny) simd="--allow-simd" ;; esac
+    "$BHOPC" build --opt="$OPT" --target=x86_64-none --code-model=kernel $simd --emit-obj "$out/$KERNEL.o" "src/$KERNEL.bhop"
+    cc=${CC:-cc}
+    ld=${LD:-ld}
+    objcopy=${OBJCOPY:-objcopy}
+    case $ld in *lld*) ldflags=${LDFLAGS:-} ;; *) ldflags=${LDFLAGS:---no-warn-rwx-segments} ;; esac
     cflags="-m64 -mcmodel=kernel -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra"
-    cc -c $cflags -o $out/shims.o $a/shims.c
-    cc -c $cflags -o $out/runtime.o src/arch/runtime.c
-    cc -c -m64 -o $out/boot.o $a/boot.S
+    $cc -c $cflags -o $out/shims.o $a/shims.c
+    $cc -c $cflags -o $out/runtime.o src/arch/runtime.c
+    $cc -c -m64 -o $out/boot.o $a/boot.S
     objs="$out/boot.o $out/shims.o $out/runtime.o $out/$KERNEL.o"
     if [ "$KERNEL" = os ]; then                  # the splash screen's logo, for os.S
         [ build/png2bgra -nt tools/png2bgra.bhop ] || "$BHOPC" build --opt=3 -o build/png2bgra tools/png2bgra.bhop
         build/png2bgra assets/oslogo.png build/oslogo.bgra
     fi
     if [ -f "$a/$KERNEL.S" ]; then
-        cc -c -m64 -o "$out/${KERNEL}-asm.o" "$a/$KERNEL.S"
+        $cc -c -m64 -o "$out/${KERNEL}-asm.o" "$a/$KERNEL.S"
         objs="$objs $out/${KERNEL}-asm.o"
     fi
-    ld -n -nostdlib -static --no-warn-rwx-segments -T $a/linker.ld -o "$out/$KERNEL.elf" $objs
-    objcopy -O binary "$out/$KERNEL.elf" "$out/$KERNEL.bin"
+    $ld -n -nostdlib -static $ldflags -T $a/linker.ld -o "$out/$KERNEL.elf" $objs
+    $objcopy -O binary "$out/$KERNEL.elf" "$out/$KERNEL.bin"
     echo "built $out/$KERNEL.bin"
     ;;
 arm64)
     out=build/arm64
     mkdir -p $out
-    "$BHOPC" build --opt="$OPT" --target=aarch64-linux --emit-obj "$out/$KERNEL.o" "src/$KERNEL.bhop"
-    cc="clang --target=aarch64-none-elf"
+    "$BHOPC" build --opt="$OPT" --target=aarch64-none --emit-obj "$out/$KERNEL.o" "src/$KERNEL.bhop"
+    cc="${CC:-clang --target=aarch64-none-elf}"
+    objcopy=${OBJCOPY:-llvm-objcopy-18}
+    zig_cmd=${ZIG:-uvx --from ziglang==0.13.0 python -m ziglang}
     cflags="-ffreestanding -fno-pic -fno-stack-protector -mgeneral-regs-only -O2 -Wall -Wextra"
     $cc -c $cflags -o $out/shims.o $a/shims.c
     $cc -c $cflags -o $out/runtime.o src/arch/runtime.c
     $cc -c -o $out/boot.o $a/boot.S
     objs="$out/boot.o $out/shims.o $out/runtime.o $out/$KERNEL.o"
     if [ "$KERNEL" = pi ]; then                  # the program it runs, for pi.S
-        uvx --from ziglang==0.13.0 python -m ziglang cc -target aarch64-linux-musl -static -O2 -Wall -Wextra \
+        $zig_cmd cc -target aarch64-linux-musl -static -O2 -Wall -Wextra \
             -o $out/hello user/hello.c
     fi
     if [ "$KERNEL" = os ]; then                  # the splash screen's logo, for os.S, and the files
@@ -68,9 +76,9 @@ arm64)
         $cc -c -o "$out/${KERNEL}-asm.o" "$a/$KERNEL.S"
         objs="$objs $out/${KERNEL}-asm.o"
     fi
-    uvx --from ziglang==0.13.0 python -m ziglang ld.lld -nostdlib -static -T $a/linker.ld \
+    $zig_cmd ld.lld -nostdlib -static -T $a/linker.ld \
         -o "$out/$KERNEL.elf" $objs
-    llvm-objcopy-18 -O binary "$out/$KERNEL.elf" "$out/${KERNEL}8.img"
+    $objcopy -O binary "$out/$KERNEL.elf" "$out/${KERNEL}8.img"
     echo "built $out/$KERNEL.elf and $out/${KERNEL}8.img"
     ;;
 *)

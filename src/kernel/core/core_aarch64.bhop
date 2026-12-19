@@ -16,14 +16,38 @@ import "drivers/blk";
 import "drivers/usb";
 import "drivers/sound";
 
-extern fn read_tpidr() u64;
-extern fn write_tpidr(v: u64);
-extern fn read_esr() u64;
-extern fn read_far() usize;
-extern fn read_cntfrq() u64;
-extern fn timer_start(ticks: u64);
 extern fn modules_table() usize;
 extern fn modules_count() usize;
+
+fn read_tpidr() u64 {
+    var v: u64 = 0;
+    unsafe { asm volatile ("mrs {v}, tpidr_el0", out(reg) mut v); }
+    return v;
+}
+fn write_tpidr(v: u64) {
+    unsafe { asm volatile ("msr tpidr_el0, {v}", in(reg) v); }
+}
+fn read_esr() u64 {
+    var v: u64 = 0;
+    unsafe { asm volatile ("mrs {v}, esr_el1", out(reg) mut v); }
+    return v;
+}
+fn read_far() usize {
+    var v: usize = 0;
+    unsafe { asm volatile ("mrs {v}, far_el1", out(reg) mut v); }
+    return v;
+}
+fn read_cntfrq() u64 {
+    var v: u64 = 0;
+    unsafe { asm volatile ("mrs {v}, cntfrq_el0", out(reg) mut v); }
+    return v;
+}
+fn timer_start(ticks: u64) {
+    let ctl: u64 = 1;
+    unsafe {
+        asm volatile ("msr cntv_tval_el0, {ticks}\nmsr cntv_ctl_el0, {ctl}\nisb", in(reg) ticks, in(reg) ctl);
+    }
+}
 
 // uname's machine, and /proc/cpuinfo.
 let MACHINE: str = "aarch64";

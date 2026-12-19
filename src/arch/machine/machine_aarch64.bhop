@@ -10,10 +10,20 @@
 //                   connector between the HDMI ports) at 0x107D001000. The
 //                   GPIO header's UARTs are on RP1, behind PCIe.
 
-extern fn read_midr() u64;
-extern fn read_cntvct() u64;
 extern fn con_use(base: usize);
 extern fn qemu_exit(code: u8);
+
+fn read_midr() u64 {
+    var v: u64 = 0;
+    unsafe { asm volatile ("mrs {v}, midr_el1", out(reg) mut v); }
+    return v;
+}
+
+fn read_cntvct() u64 {
+    var v: u64 = 0;
+    unsafe { asm volatile ("isb\nmrs {v}, cntvct_el0", out(reg) mut v); }
+    return v;
+}
 
 pub let NAME: str = "AArch64 EL1";
 pub let CLOCK_UNIT: str = "timer ticks";

@@ -2,11 +2,24 @@
 // VGA text screen, the TSC, and QEMU's isa-debug-exit. bhopc takes this
 // file for an x86-64 target and machine_aarch64.bhop for an AArch64 one.
 
-// Privileged instructions live in shims.c: BunnyHopper has no inline assembly.
-extern fn outb(port: u16, value: u8);
-extern fn inb(port: u16) u8;
-extern fn rdtsc() u64;
 extern fn qemu_exit(code: u8);
+
+fn outb(port: u16, value: u8) {
+    unsafe { asm volatile ("out dx, al", in("dx") port, in("al") value); }
+}
+
+fn inb(port: u16) u8 {
+    var v: u8 = 0;
+    unsafe { asm volatile ("in al, dx", in("dx") port, out("al") mut v); }
+    return v;
+}
+
+fn rdtsc() u64 {
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    unsafe { asm volatile ("rdtsc", out("eax") mut lo, out("edx") mut hi); }
+    return ((hi as u64) << 32) | (lo as u64);
+}
 
 pub let NAME: str = "x86-64 long mode";
 pub let CLOCK_UNIT: str = "cycles";

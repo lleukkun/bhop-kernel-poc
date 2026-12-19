@@ -1,5 +1,10 @@
 // The x86 time stamp counter; its rate is measured at boot (vga.tsc_per_ms).
 
-extern fn rdtsc() u64;
-
-fn counter() u64 { return unsafe { rdtsc() }; }
+fn counter() u64 {
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    unsafe {
+        asm volatile ("rdtsc", out("eax") mut lo, out("edx") mut hi);
+    }
+    return ((hi as u64) << 32) | (lo as u64);
+}

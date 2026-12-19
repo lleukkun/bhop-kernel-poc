@@ -1,8 +1,14 @@
 // x86-64's side of mm's page tables: its entries are mm's format as they
 // are, and CR3 holds the address space, both halves of it.
 
-extern fn read_cr3() usize;
-extern fn write_cr3(root: usize);
+fn read_cr3() usize {
+    var v: usize = 0;
+    unsafe { asm volatile ("mov {v}, cr3", out(reg) mut v); }
+    return v;
+}
+fn write_cr3(root: usize) {
+    unsafe { asm volatile ("mov cr3, {root}", in(reg) root, clobber("memory")); }
+}
 
 pub let BOOT_MAPPED: usize = 0x40000000;   // what boot.S maps: 1 GiB
 pub let DMA32_END: usize = 0x100000000;    // what devices with 32-bit DMA addresses (IDE's) reach

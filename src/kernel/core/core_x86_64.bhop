@@ -12,18 +12,36 @@ import "drivers/hda";
 
 extern fn outb(port: u16, value: u8);
 extern fn inb(port: u16) u8;
-extern fn read_cr2() usize;
-extern fn ltr(selector: u16);
 extern fn lidt(base: usize, limit: u16);
-extern fn cpu_relax();
 extern fn tss_address() usize;
 extern fn idt_address() usize;
 extern fn gdt_address() usize;
 extern fn isr_address(n: usize) usize;
 extern fn syscall_entry_address() usize;
 extern fn set_full_return(rcx: u64, r11: u64);
-extern fn wrmsr(msr: u32, value: u64);
-extern fn rdmsr(msr: u32) u64;
+
+fn read_cr2() usize {
+    var v: usize = 0;
+    unsafe { asm volatile ("mov {v}, cr2", out(reg) mut v); }
+    return v;
+}
+fn ltr(selector: u16) {
+    unsafe { asm volatile ("ltr {selector}", in(reg) selector); }
+}
+fn cpu_relax() {
+    unsafe { asm volatile ("pause"); }
+}
+fn rdmsr(msr: u32) u64 {
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    unsafe { asm volatile ("rdmsr", in("ecx") msr, out("eax") mut lo, out("edx") mut hi); }
+    return ((hi as u64) << 32) | (lo as u64);
+}
+fn wrmsr(msr: u32, value: u64) {
+    let lo = (value & 0xFFFFFFFF) as u32;
+    let hi = (value >> 32) as u32;
+    unsafe { asm volatile ("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, clobber("memory")); }
+}
 
 // uname's machine, and /proc/cpuinfo.
 let MACHINE: str = "x86_64";

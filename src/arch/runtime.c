@@ -1,6 +1,6 @@
-/* The C side of the runtime, for every architecture: what the BunnyHopper
- * object calls that its runtime would normally supply, and what any
- * freestanding C or compiler-generated code may call. The architecture's
+/* The C side of the freestanding runtime, for every architecture: the panic
+ * hooks and standard memory routines that freestanding BunnyHopper code
+ * (--target=*-none) or compiler-generated code may call. The architecture's
  * shims.c gives it con_put (the serial line) and qemu_exit. */
 #include <stddef.h>
 #include <stdint.h>
@@ -14,9 +14,9 @@ static void serial_puts(const char *s)
         con_put(*s++);
 }
 
-static void serial_dec(uint32_t n)
+static void serial_dec(uint64_t n)
 {
-    char buf[11];
+    char buf[20];
     int i = 0;
     do {
         buf[i++] = (char)('0' + n % 10);
@@ -25,11 +25,6 @@ static void serial_dec(uint32_t n)
     while (i)
         con_put(buf[--i]);
 }
-
-/* Runtime entry points the object refers to. @export wraps each call in
- * enter/leave to attach a foreign thread; a kernel has no threads to attach. */
-int bhop_export_enter(void) { return 0; }
-void bhop_export_leave(int token) { (void)token; }
 
 _Noreturn void bhop_panic(const char *kind, const char *msg, const char *file, uint32_t line, uint32_t col)
 {
@@ -47,27 +42,54 @@ _Noreturn void bhop_panic(const char *kind, const char *msg, const char *file, u
     qemu_exit(2);
 }
 
-/* Formatting (io.print, panic messages with values) needs the runtime. */
-static _Noreturn void unsupported(const char *what)
+_Noreturn void bhop_panic_index(uint64_t index, uint64_t len, const char *file, uint32_t line, uint32_t col)
 {
-    serial_puts("\nunsupported runtime call: ");
-    serial_puts(what);
+    serial_puts("\nKERNEL PANIC [index-out-of-bounds]: index ");
+    serial_dec(index);
+    serial_puts(" out of bounds for length ");
+    serial_dec(len);
+    serial_puts("\n  at ");
+    serial_puts(file);
+    con_put(':');
+    serial_dec(line);
+    con_put(':');
+    serial_dec(col);
     con_put('\n');
-    qemu_exit(3);
+    qemu_exit(2);
 }
-void bhop_fmt_print(void) { unsupported("bhop_fmt_print"); }
-void bhop_fmt_u128(void) { unsupported("bhop_fmt_u128"); }
-void bhop_fmt_write(void) { unsupported("bhop_fmt_write"); }
 
-/* Heap and string-buffer entry points. kmain never allocates, but every
- * function of an imported module is in the object (no dead-code removal),
- * and pkg/digest's hex() and Hasher.finish() allocate. */
-void bhop_buf_resize(void) { unsupported("bhop_buf_resize"); }
-void bhop_buf_free(void) { unsupported("bhop_buf_free"); }
-void bhop_str_part(void) { unsupported("bhop_str_part"); }
-void bhop_str_take_bytes(void) { unsupported("bhop_str_take_bytes"); }
-void bhop_str_release_buf(void) { unsupported("bhop_str_release_buf"); }
-void bhop_scalar_offset(void) { unsupported("bhop_scalar_offset"); }
+_Noreturn void bhop_panic_slice(uint64_t start, uint64_t end, uint64_t len, const char *file, uint32_t line, uint32_t col)
+{
+    serial_puts("\nKERNEL PANIC [index-out-of-bounds]: slice ");
+    serial_dec(start);
+    serial_puts("..");
+    serial_dec(end);
+    serial_puts(" out of bounds for length ");
+    serial_dec(len);
+    serial_puts("\n  at ");
+    serial_puts(file);
+    con_put(':');
+    serial_dec(line);
+    con_put(':');
+    serial_dec(col);
+    con_put('\n');
+    qemu_exit(2);
+}
+
+_Noreturn void bhop_panic_str(const char *msg, uint64_t len, const char *file, uint32_t line, uint32_t col)
+{
+    serial_puts("\nKERNEL PANIC [panic]: ");
+    for (uint64_t i = 0; i < len; i++)
+        con_put(msg[i]);
+    serial_puts("\n  at ");
+    serial_puts(file);
+    con_put(':');
+    serial_dec(line);
+    con_put(':');
+    serial_dec(col);
+    con_put('\n');
+    qemu_exit(2);
+}
 
 /* What any freestanding C or compiler-generated code may call. */
 void *memcpy(void *d, const void *s, size_t n)
