@@ -16,6 +16,7 @@
 // spaces in one, and `|` and `&` in one too. `sh -c LINE` and `sh FILE`
 // run commands without a prompt, as scripts.
 
+import "std/fmt";
 import "std/fs";
 import "std/io";
 import "std/os";
@@ -34,7 +35,6 @@ extern fn sigemptyset(set: *u64) c_int;
 extern fn sigaddset(set: *u64, sig: c_int) c_int;
 extern fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
 extern fn kill(pid: c_int, sig: c_int) c_int;
-extern fn bhop_std_os_environ_at(i: c_size_t) ?cstr;
 extern fn posix_spawn_file_actions_init(fa: *u64) c_int;
 extern fn posix_spawn_file_actions_adddup2(fa: *u64, fd: c_int, to: c_int) c_int;
 extern fn posix_spawn_file_actions_destroy(fa: *u64) c_int;
@@ -209,12 +209,17 @@ fn launch(words: []str, background: bool, input: c_int, output: c_int) i32 {
     for (i in 0..args.len()) {
         if (i < 63) { argv[i] = args[i].as_cstr(); }
     }
+    var env_strs = List[CString].new();
     var envp = [64]?cstr{};
-    var n: usize = 0;
-    while (n < 63) {
-        let e = unsafe { bhop_std_os_environ_at(n) } ?? break;
-        envp[n] = e;
-        n += 1;
+    for (k, v in os.env_all()) {
+        if (env_strs.len() < 63) {
+            if let (c = CString.from(fmt.str("{}={}", k, v))) {
+                env_strs.push(move c);
+            }
+        }
+    }
+    for (i in 0..env_strs.len()) {
+        envp[i] = env_strs[i].as_cstr();
     }
     var attr = [64]u64{};                                   // posix_spawnattr_t
     var actions = [16]u64{};                                // posix_spawn_file_actions_t
