@@ -566,12 +566,13 @@ renderer runs in user mode as `fbbunny` (on `/dev/fb0`) and `wlbunny`
 
 - `qemu-system-x86_64`, GCC and binutils (or `clang`, `lld`, and
   `llvm-objcopy` via `CC`, `LD`, and `OBJCOPY`).
-- The standard `bhopc` compiler built from
-  https://github.com/bhop-lang/bhop (`main`, commit `bc2425c` or later),
-  which includes freestanding targets (`--target=x86_64-none` and
-  `--target=aarch64-none`), `volatile_load`/`volatile_store`, inline `asm`,
-  and target-based `_x86_64`/`_aarch64` file selection — no custom compiler
-  fork is needed. `BHOPC` selects it; `bhopc` on `PATH` by default.
+- The standard `bhopc` compiler from https://github.com/bhop-lang/bhop
+  (`main`, commit `f175233` or later, or a nightly release), which includes
+  freestanding targets (`--target=x86_64-none` and `--target=aarch64-none`),
+  `volatile_load`/`volatile_store`, inline `asm`, target-based
+  `_x86_64`/`_aarch64` file selection, and native cross-linking for non-host
+  Linux targets (`--target=aarch64-linux`) — no custom compiler fork is
+  needed. `BHOPC` selects it; `bhopc` on `PATH` by default.
 - For the user programs: zig 0.13.0's C compiler (run through `uvx
   --from ziglang==0.13.0`, pinned) for musl, and the build machine's `cc`
   and glibc. The trees copy the build machine's libraries and expect

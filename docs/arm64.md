@@ -56,12 +56,11 @@ into busybox's shell. Its tree comes from `ARCH=arm64 user/build.sh`, in
 - glibc's dynamic programs, as on the PC: `hello-glibc` and `resolve`,
   built by zig against glibc 2.39, with Ubuntu's loader and libraries;
 - zsh, with its modules, as on the PC;
-- with `BHOPC`, BunnyHopper's own: `bhello`, `capture` and the shell,
-  `bsh`, as `/bin/bsh`. bhopc's native backend makes AArch64 objects but
-  links only the host's programs, so these come from its C backend
-  (`--backend=c --target=aarch64-linux`), with zig as `CC`: against glibc
-  2.39, with zig's libunwind for the runtime, and an empty `libatomic.a`,
-  as zig has its atomics built in;
+- with `BHOPC`, BunnyHopper's own: `bhello`, `capture`, `wlbunny`, and the
+  shell, `bsh`, as `/bin/bsh`. `bhopc`'s native backend cross-compiles and
+  cross-links them directly (`--target=aarch64-linux`) against glibc 2.39
+  using its self-hosted runtime and zig as `CC` (no `--backend=c` or stub
+  libraries needed);
 - Ubuntu 24.04's static busybox, with its shell as `/bin/sh` (bsh isn't
   POSIX, and the tests type into it as into a POSIX shell).
 

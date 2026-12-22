@@ -65,9 +65,10 @@ APPLETS="ash awk base64 basename bc cal cat chmod chown clear cmp cp cut date dc
 if [ "${ARCH:-x86}" = arm64 ]; then
     root=../build/arm64/root
     lib=aarch64-linux-gnu
+    zig_cmd=${ZIG:-uvx --from ziglang==0.13.0 python -m ziglang}
     rm -rf "$root"
     mkdir -p "$root/bin" "$root/etc" "$root/lib/$lib"
-    CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target aarch64-linux-musl -static -O2 -Wall -Wextra"
+    CC="$zig_cmd cc -target aarch64-linux-musl -static -O2 -Wall -Wextra"
     for p in hello upper crash fork spin unix inet kms evtest pty tone epollet cputime jit; do
         $CC -o "$root/bin/$p" "$p.c"
     done
@@ -77,7 +78,7 @@ if [ "${ARCH:-x86}" = arm64 ]; then
     # its shell as /bin/sh.
     ../tools/fetch-arm64-debs.sh
     debs=../build/arm64/debs
-    GCC="uvx --from ziglang==0.13.0 python -m ziglang cc -target aarch64-linux-gnu.2.39 -O2 -Wall -Wextra"
+    GCC="$zig_cmd cc -target aarch64-linux-gnu.2.39 -O2 -Wall -Wextra"
     $GCC -o "$root/bin/hello-glibc" hello.c
     $GCC -o "$root/bin/resolve" resolve.c
     cp -L "$debs/libc6/usr/lib/ld-linux-aarch64.so.1" "$root/lib/"
@@ -86,20 +87,13 @@ if [ "${ARCH:-x86}" = arm64 ]; then
              libcap2/usr/lib/$lib/libcap.so.2 libtinfo6/usr/lib/$lib/libtinfo.so.6; do
         cp -L "$debs/$l" "$root/lib/$lib/"
     done
-    # BunnyHopper's programs, with BHOPC: its C backend's, compiled and
-    # linked by zig against the same glibc (bhopc's native backend makes
-    # AArch64 objects, but links only the host's programs). zig's own
-    # unwinder for the runtime's, and an empty libatomic, as zig has its
-    # atomics built in. bsh as /bin/bsh: /bin/sh stays busybox's, POSIX.
+    # BunnyHopper's programs, with BHOPC: natively cross-compiled and
+    # cross-linked against glibc 2.39 using bhopc's self-hosted runtime and
+    # zig as CC. bsh as /bin/bsh: /bin/sh stays busybox's, POSIX.
     if [ -n "${BHOPC:-}" ]; then
-        stub=../build/arm64/stub
-        mkdir -p "$stub"
-        rm -f "$stub/libatomic.a"
-        ar rcs "$stub/libatomic.a"
-        stub=$(cd "$stub" && pwd)
         bc() {          # output, source
-            CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target aarch64-linux-gnu.2.39 -L$stub -lunwind" \
-                "$BHOPC" build --opt=3 --backend=c --target=aarch64-linux -o "$1" "$2"
+            CC="$zig_cmd cc -target aarch64-linux-gnu.2.39" \
+                "$BHOPC" build --opt=3 --target=aarch64-linux -o "$1" "$2"
         }
         bc "$root/bin/bsh" bsh.bhop
         bc "$root/bin/bhello" bhello.bhop
@@ -125,9 +119,10 @@ if [ "${ARCH:-x86}" = arm64 ]; then
     exit 0
 fi
 root=../build/root
+zig_cmd=${ZIG:-uvx --from ziglang==0.13.0 python -m ziglang}
 rm -rf "$root"
 mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu"
-CC="uvx --from ziglang==0.13.0 python -m ziglang cc -target x86_64-linux-musl -static -O2 -Wall -Wextra"
+CC="$zig_cmd cc -target x86_64-linux-musl -static -O2 -Wall -Wextra"
 for p in hello upper crash fork spin unix inet kms evtest pty tone epollet cputime jit; do
     $CC -o "$root/bin/$p" "$p.c"
 done
