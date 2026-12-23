@@ -798,14 +798,14 @@ pub fn ethernet_mac(k: usize) u8 { return unsafe { eth_mac[k] }; }
 pub fn ethernet_counts() (u64, u64, u64) { return unsafe { (eth_received, eth_sent, eth_dropped) }; }
 
 // The next frame received, into out: its length, or 0.
-pub fn next_frame(out: []mut u8) usize {
+pub fn next_frame(out_v: []mut u8) usize {
     if (unsafe { rx_count } == 0) {
         if (!unsafe { busy }) { hc_poll(); }
         if (unsafe { rx_count } == 0) { return 0; }
     }
     let slot = unsafe { rx_head };
-    let len = min_u(unsafe { rx_len[slot] }, out.len());
-    for (k in 0..len) { out[k] = m8(rx_pa(slot) + k) as u8; }
+    let len = min_u(unsafe { rx_len[slot] }, out_v.len());
+    for (k in 0..len) { out_v[k] = m8(rx_pa(slot) + k) as u8; }
     unsafe {
         rx_head = (rx_head + 1) % QUEUE;
         rx_count -= 1;
@@ -916,11 +916,11 @@ pub fn storage_sectors(u: usize) u64 { return unsafe { st_sectors[u] }; }
 pub fn storage_block_size(u: usize) usize { return unsafe { st_bsize[u] }; }
 
 // Its vendor and product from INQUIRY, without padding, into out: the length.
-pub fn storage_name(u: usize, out: []mut u8) usize {
+pub fn storage_name(u: usize, out_v: []mut u8) usize {
     var len: usize = 0;
-    for (k in 0..min_u(32, out.len())) {
-        out[k] = unsafe { st_name[32 * u + k] };
-        if (out[k] != 32 && out[k] != 0) { len = k + 1; }
+    for (k in 0..min_u(32, out_v.len())) {
+        out_v[k] = unsafe { st_name[32 * u + k] };
+        if (out_v[k] != 32 && out_v[k] != 0) { len = k + 1; }
     }
     return len;
 }

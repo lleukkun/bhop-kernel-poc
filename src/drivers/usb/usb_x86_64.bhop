@@ -290,21 +290,21 @@ fn hc_address(root: usize, route: usize, speed: usize, tt_h: usize, tt_port: usi
         _ = command(0, 0, (10 << 10) | (slot << 24));
         return 0;
     }
-    let out = mm.alloc_page();
-    if (out == 0) {
+    let out_v = mm.alloc_page();
+    if (out_v == 0) {
         hc_free(slot);
         return 0;
     }
     let mps0: usize = if (speed == SUPER) 512 else if (speed == HIGH) 64 else 8;
     unsafe {
-        slot_out[slot] = out;
+        slot_out[slot] = out_v;
         slot_root[slot] = root;
         slot_route[slot] = route;
         slot_speed[slot] = speed;
         slot_tt[slot] = tt_h | (tt_port << 8);
         slot_mps0[slot] = mps0;
     }
-    set64(unsafe { dcbaa } + 8 * slot, out);
+    set64(unsafe { dcbaa } + 8 * slot, out_v);
     clear_input();
     set32(ctx(0) + 4, 3);                                   // add the slot and endpoint 0
     slot_context(slot, 1, 0);

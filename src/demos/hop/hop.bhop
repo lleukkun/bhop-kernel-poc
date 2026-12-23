@@ -261,7 +261,7 @@ fn pose_at(s: f64) Pose {
 }
 
 // Transforms, lights and projects every vertex of m for pose b.
-fn project(m: Mesh, b: Pose, out: mut Proj) {
+fn project(m: Mesh, b: Pose, out_v: mut Proj) {
     let cp = 8.5 / math.sqrt(8.5 * 8.5 + 1.6 * 1.6);   // camera pitch, towards (0, 1, 0)
     let sp = 1.6 / math.sqrt(8.5 * 8.5 + 1.6 * 1.6);
     let cy = cos(b.yaw);
@@ -340,17 +340,17 @@ fn project(m: Mesh, b: Pose, out: mut Proj) {
         let rim = rim0 * rim0 * rim0 * 0.3;
         var light = 0.14 + 0.72 * (if (diff > 0.0) diff else 0.0) + shine * spec + rim;
         light *= 0.55 + 0.45 * clamp01(wy / 0.6);     // darker where it meets the floor
-        out.i[v] = clamp01(light);
+        out_v.i[v] = clamp01(light);
         // Camera, then screen.
         let ry = wy - EYE_Y;
         let rz = wz - EYE_Z;
         let yc = ry * cp + rz * sp;
         let zc = -ry * sp + rz * cp;
-        out.ok[v] = zc > 0.5;
+        out_v.ok[v] = zc > 0.5;
         if (zc > 0.5) {
-            out.x[v] = 160.0 + F * wx / zc;
-            out.y[v] = 100.0 - F * yc / zc;
-            out.iz[v] = 1.0 / zc;
+            out_v.x[v] = 160.0 + F * wx / zc;
+            out_v.y[v] = 100.0 - F * yc / zc;
+            out_v.iz[v] = 1.0 / zc;
         }
     }
 }

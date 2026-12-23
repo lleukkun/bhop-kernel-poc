@@ -82,11 +82,11 @@ let DEXT: [30]u8 = [30]u8{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 
 let CLORDER: [19]u8 = [19]u8{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
 
 // A block's symbols, with lit (literals and lengths) and dist.
-fn codes(src: []u8, b: mut Bits, out: mut List[u8], lit: Huff, dist: Huff) {
+fn codes(src: []u8, b: mut Bits, out_v: mut List[u8], lit: Huff, dist: Huff) {
     while (true) {
         let s = decode(src, mut b, lit);
         if (s < 256) {
-            out.push(s as u8);
+            out_v.push(s as u8);
         } else if (s == 256) {
             return;
         } else {
@@ -96,10 +96,10 @@ fn codes(src: []u8, b: mut Bits, out: mut List[u8], lit: Huff, dist: Huff) {
             let d = decode(src, mut b, dist);
             if (d >= 30) { die("a bad distance"); }
             let back = DBASE[d] as usize + bits(src, mut b, DEXT[d] as u32) as usize;
-            if (back > out.len()) { die("a distance back past the start"); }
+            if (back > out_v.len()) { die("a distance back past the start"); }
             for (_ in 0..len) {
-                let v = out[out.len() - back];
-                out.push(v);
+                let v = out_v[out_v.len() - back];
+                out_v.push(v);
             }
         }
     }
@@ -109,7 +109,7 @@ fn codes(src: []u8, b: mut Bits, out: mut List[u8], lit: Huff, dist: Huff) {
 fn inflate(src: []u8) List[u8] {
     if (src.len() < 2 || (src[0] & 0x0F) != 8) { die("not zlib's deflate"); }
     var b = Bits{ pos = 2, buf = 0, cnt = 0 };
-    var out = List[u8].new();
+    var out_v = List[u8].new();
     var lit = Huff{ count = [16]u16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, sym = [320]u16{} };
     var dist = Huff{ count = [16]u16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, sym = [320]u16{} };
     var lens: [320]u8 = [320]u8{};
@@ -124,14 +124,14 @@ fn inflate(src: []u8) List[u8] {
             let n = src[b.pos] as usize | (src[b.pos + 1] as usize << 8);
             b.pos += 4;
             if (b.pos + n > src.len()) { die("a stored block ends early"); }
-            for (k in 0..n) { out.push(src[b.pos + k]); }
+            for (k in 0..n) { out_v.push(src[b.pos + k]); }
             b.pos += n;
         } else if (kind == 1) {                             // the fixed codes
             for (s in 0..(288 as usize)) { lens[s] = if (s < 144) 8 else if (s < 256) 9 else if (s < 280) 7 else 8; }
             build(mut lit, lens[0..288]);
             for (s in 0..(30 as usize)) { lens[s] = 5; }
             build(mut dist, lens[0..30]);
-            codes(src, mut b, mut out, lit, dist);
+            codes(src, mut b, mut out_v, lit, dist);
         } else if (kind == 2) {                             // codes of its own
             let nlen = bits(src, mut b, 5) as usize + 257;
             let ndist = bits(src, mut b, 5) as usize + 1;
@@ -169,12 +169,12 @@ fn inflate(src: []u8) List[u8] {
             var dlens: [32]u8 = [32]u8{};
             for (d in 0..ndist) { dlens[d] = lens[nlen + d]; }
             build(mut dist, dlens[0..ndist]);
-            codes(src, mut b, mut out, lit, dist);
+            codes(src, mut b, mut out_v, lit, dist);
         } else {
             die("a bad block type");
         }
     }
-    return move out;
+    return move out_v;
 }
 
 // ---- PNG ----------------------------------------------------------------------
@@ -192,14 +192,14 @@ fn paeth(a: i32, b: i32, c: i32) i32 {
     return if (pb <= pc) b else c;
 }
 
-fn put32(out: mut List[u8], v: usize) {
-    out.push((v & 0xFF) as u8);
-    out.push(((v >> 8) & 0xFF) as u8);
-    out.push(((v >> 16) & 0xFF) as u8);
-    out.push(((v >> 24) & 0xFF) as u8);
+fn put32(out_v: mut List[u8], v: usize) {
+    out_v.push((v & 0xFF) as u8);
+    out_v.push(((v >> 8) & 0xFF) as u8);
+    out_v.push(((v >> 16) & 0xFF) as u8);
+    out_v.push(((v >> 24) & 0xFF) as u8);
 }
 
-fn convert(data: []u8, out: mut List[u8]) {
+fn convert(data: []u8, out_v: mut List[u8]) {
     if (data.len() < 8 || data[0] != 0x89 || data[1] != 80 || data[2] != 78 || data[3] != 71) { die("not a PNG"); }
     var at: usize = 8;
     var w: usize = 0;
@@ -234,8 +234,8 @@ fn convert(data: []u8, out: mut List[u8]) {
         prev.push(0);
         line.push(0);
     }
-    put32(mut out, w);
-    put32(mut out, h);
+    put32(mut out_v, w);
+    put32(mut out_v, h);
     for (y in 0..h) {
         let f = raw[y * (stride + 1)];
         if (f > 4) { die("a bad filter"); }
@@ -251,7 +251,7 @@ fn convert(data: []u8, out: mut List[u8]) {
             let g = line[x * bpp + 1] as usize;
             let bl = line[x * bpp + 2] as usize;
             let al: usize = if (bpp == 4) line[x * bpp + 3] as usize else 255;
-            put32(mut out, (r * al / 255) << 16 | (g * al / 255) << 8 | (bl * al / 255));
+            put32(mut out_v, (r * al / 255) << 16 | (g * al / 255) << 8 | (bl * al / 255));
         }
         for (i in 0..stride) { prev[i] = line[i]; }
     }
@@ -267,9 +267,9 @@ pub fn main() {
         io.eprint("png2bgra: {}: {}\n", args[1], e);
         os.exit(1);
     };
-    var out = List[u8].new();
-    convert(data[..], mut out);
-    fs.write(args[2], out[..]) catch (e) {
+    var out_v = List[u8].new();
+    convert(data[..], mut out_v);
+    fs.write(args[2], out_v[..]) catch (e) {
         io.eprint("png2bgra: {}: {}\n", args[2], e);
         os.exit(1);
     };

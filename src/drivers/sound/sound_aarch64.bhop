@@ -129,14 +129,14 @@ pub fn tick() bool {
     let due = ((clock.ns() - unsafe { started }) / 1000000) as usize + LEAD;
     if (due > unsafe { sent } + 64) { unsafe { sent = due - LEAD; } }   // far behind: skipped
     let base = mm.DIRECT + unsafe { ring };
-    let out = mm.DIRECT + unsafe { packet };
+    let out_v = mm.DIRECT + unsafe { packet };
     var period = false;
     var n: usize = 0;
     while (unsafe { sent } < due && n < 16) {
         let from = unsafe { played } % RING;
         unsafe {
             for (k in 0..(PACKET / 4)) {
-                volatile_store(int_to_ptr[u32](out + 4 * k), volatile_load(int_to_ptr[u32](base + (from + 4 * k) % RING)));
+                volatile_store(int_to_ptr[u32](out_v + 4 * k), volatile_load(int_to_ptr[u32](base + (from + 4 * k) % RING)));
             }
         }
         if (!usb.speaker_send(unsafe { packet }, PACKET)) { break; }

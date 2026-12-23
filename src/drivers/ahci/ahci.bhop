@@ -51,11 +51,11 @@ pub fn queue_depth(u: usize) usize { return unsafe { d_depth[u] }; }
 pub fn most_queued(u: usize) usize { return unsafe { d_most[u] }; }
 
 // Its model, without padding, into out: the length.
-pub fn model(u: usize, out: []mut u8) usize {
+pub fn model(u: usize, out_v: []mut u8) usize {
     var len: usize = 0;
-    for (k in 0..min_u(40, out.len())) {
-        out[k] = unsafe { d_model[40 * u + k] };
-        if (out[k] != 32 && out[k] != 0) { len = k + 1; }
+    for (k in 0..min_u(40, out_v.len())) {
+        out_v[k] = unsafe { d_model[40 * u + k] };
+        if (out_v[k] != 32 && out_v[k] != 0) { len = k + 1; }
     }
     return len;
 }

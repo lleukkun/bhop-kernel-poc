@@ -32,16 +32,16 @@ pub fn main() {
     }
     var cmd = os.Command.new(args[1]);
     cmd.args(args[2..]);
-    let out = cmd.output() catch (e) {
+    let out_v = cmd.output() catch (e) {
         io.eprint("capture: {}: {}\n", args[1], e);
         os.exit(1);
     };
-    show("out", out.stdout[..]);
-    show("err", out.stderr[..]);
-    io.print("captured {} bytes of output and {} of errors; ", out.stdout.len(), out.stderr.len());
-    if let (sig = out.status.signal()) {
+    show("out", out_v.stdout[..]);
+    show("err", out_v.stderr[..]);
+    io.print("captured {} bytes of output and {} of errors; ", out_v.stdout.len(), out_v.stderr.len());
+    if let (sig = out_v.status.signal()) {
         io.print("killed by signal {}\n", sig);
     } else {
-        io.print("exit status {}\n", out.status.code() ?? -1);
+        io.print("exit status {}\n", out_v.status.code() ?? -1);
     }
 }

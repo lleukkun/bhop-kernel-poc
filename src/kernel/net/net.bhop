@@ -154,7 +154,7 @@ var my_ip: usize;                       // 0 until DHCP gives it
 var my_mask: usize;
 var my_gw: usize;
 var my_dns: usize;
-var out: usize;                         // kernel address: packets are built here, IP's header at out + 14
+var out_v: usize;                         // kernel address: packets are built here, IP's header at out + 14
 var inbuf: usize;                       // a loopback packet, taken out of the ring to be read
 var loq: usize;                         // the loopback's ring of packets: 4 bytes of length, the packet, to 4 bytes
 var loq_head: usize;
@@ -196,7 +196,7 @@ pub fn init(has_card: bool, m0: u8, m1: u8, m2: u8, m3: u8, m4: u8, m5: u8) bool
     let p = alloc(2048 * PENDING);
     if (o == 0 || ib == 0 || q == 0 || p == 0) { return false; }
     unsafe {
-        out = o;
+        out_v = o;
         inbuf = ib;
         loq = q;
         pq = p;
@@ -236,7 +236,7 @@ fn mtu_for(dst: usize) usize { return if (is_local(dst)) LO_MTU else ETH_MTU; }
 // out + 34: its header put before it, and the Ethernet header before
 // that (or into the loopback's ring). False if it couldn't go.
 fn ip_send(src: usize, dst: usize, proto: usize, len: usize) bool {
-    let h = unsafe { out } + 14;
+    let h = unsafe { out_v } + 14;
     let total = 20 + len;
     p8(h, 0x45);
     p8(h + 1, 0);
@@ -253,7 +253,7 @@ fn ip_send(src: usize, dst: usize, proto: usize, len: usize) bool {
     unsafe { packets_out += 1; }
     if (is_local(dst)) { return loq_put(h, total); }
     if (!unsafe { eth }) { return false; }
-    let f = unsafe { out };
+    let f = unsafe { out_v };
     p16(f + 12, 0x0800);
     for (k in 0..(6 as usize)) { p8(f + 6 + k, unsafe { my_mac[k] } as usize); }
     if (dst == 0xFFFFFFFF) {
@@ -494,7 +494,7 @@ fn icmp_input(src: usize, dst: usize, p: usize, n: usize, broadcast: bool) {
     if (n < 8 || fold(sum(p, n, 0)) != 0) { return; }
     let kind = g8(p);
     if (kind == 8 && !broadcast && n + 34 <= OUT_SIZE) {     // echo request: the reply
-        let o = unsafe { out } + 34;
+        let o = unsafe { out_v } + 34;
         copy(o, p, n);
         p8(o, 0);
         p16(o + 2, 0);
@@ -524,7 +524,7 @@ fn unreachable(h: usize) {
     let hl = (g8(h) & 15) * 4;
     let src = g32(h + 12);
     let dst = g32(h + 16);
-    let o = unsafe { out } + 34;
+    let o = unsafe { out_v } + 34;
     p8(o, 3);
     p8(o + 1, 3);
     p16(o + 2, 0);
@@ -868,7 +868,7 @@ fn rcv_window(s: usize) usize {
 // send ring (from its first unacknowledged byte, off bytes on); the MSS
 // option with a SYN.
 fn segment(s: usize, seq: usize, flags: usize, off: usize, len: usize) {
-    let t = unsafe { out } + 34;
+    let t = unsafe { out_v } + 34;
     let opt: usize = if ((flags & F_SYN) != 0) 4 else 0;
     let hl = 20 + opt;
     p16(t, unsafe { k_lport[s] });
@@ -900,7 +900,7 @@ fn send_syn(s: usize, ack: bool) {
 
 // A reset for a segment nothing here takes: from dst:dport to src:sport.
 fn reset_reply(src: usize, sport: usize, dst: usize, dport: usize, seq: usize, ack: usize, flags: usize, seglen: usize) {
-    let t = unsafe { out } + 34;
+    let t = unsafe { out_v } + 34;
     p16(t, dport);
     p16(t + 2, sport);
     if ((flags & F_ACK) != 0) {
@@ -1565,7 +1565,7 @@ pub fn sendto(s: usize, src: usize, len: usize, ip: usize, port: usize) i64 {
             let r = bind(s, 0, 0);
             if (r < 0) { return r; }
         }
-        let u = out + 34;
+        let u = out_v + 34;
         p16(u, k_lport[s]);
         p16(u + 2, dport);
         p16(u + 4, 8 + len);
@@ -1641,7 +1641,7 @@ fn dhcp_start() {
 fn dhcp_send() {
     let st = unsafe { dhcp_state };
     if (st != D_DISCOVER && st != D_REQUEST) { return; }
-    let u = unsafe { out } + 34;
+    let u = unsafe { out_v } + 34;
     let b = u + 8;
     fill(b, 0, 300);
     p8(b, 1);                                               // BOOTREQUEST
